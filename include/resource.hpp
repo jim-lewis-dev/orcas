@@ -161,8 +161,9 @@ public:
 
 class ResourceTimeline {
 public:
-	// Levels at discrete boundaries: L[0]..L[T], where T = simulation_duration (final level after T seconds).
-	// levels[resource_id] is a vector<int> of size T+1 ( [0-T] ).
+	//	Levels at discrete boundaries: L[0]..L[T+1], where T = simulation_duration.
+	//	The extra final entry captures any end-of-horizon boundary deltas.
+	//	levels[resource_id] is a vector<int> of size T+2 (indices 0..T+1).
 	int simulation_duration = 0;
 	std::map<int, std::vector<int>> levels;
 
@@ -170,9 +171,9 @@ public:
 	explicit ResourceTimeline(int sim_dur) : simulation_duration(sim_dur) {}
 
 	// JSON: {
-	//	"simulation_duration": T,
-	//	"levels": { "1":[L0..LT], "2":[...], ... }
-	// }
+	//	  "simulation_duration": T,
+	//	  "levels": { "1":[L0..L(T+1)], "2":[...], ... }
+	//	}
 	json11::Json to_json() const {
 		using json11::Json;
 		Json::object obj_levels;
@@ -231,11 +232,12 @@ public:
 				return false;
 			}
 			const auto &arr = val.array_items();
-			if (static_cast<int>(arr.size()) != T + 1) {
+			if (static_cast<int>(arr.size()) != T + 2) {
 				err = "ResourceTimeline::from_json(..):  levels[" + k + "] length " + std::to_string(arr.size())
-					+ " != simulation_duration+1 " + std::to_string(T + 1);
+					+ " != simulation_duration+2 " + std::to_string(T + 2);
 				return false;
 			}
+
 			std::vector<int> vec;
 			vec.reserve(arr.size());
 			for (const auto &x : arr) {
@@ -346,16 +348,14 @@ public:
 			}
 		}
 
-		// Build levels: L[0] = initial; L[t+1] = L[t] + c[t]
+		// Build levels: L[0] = initial; L[t+1] = L[t] + c[t], for t=0..T
 		ResourceTimeline rt(T);
 		for (const auto &kv : rinfo) {
 			int resource_id = kv.first;
-			std::vector<int> L(static_cast<size_t>(T + 1), 0);
+			std::vector<int> L(static_cast<size_t>(T + 2), 0);
 			L[0] = initial_levels.at(resource_id);
-			for (int t = 0; t < T; ++t) {
-				long next = static_cast<long>(L[static_cast<size_t>(t)]) +
-							static_cast<long>(c[resource_id][static_cast<size_t>(t)]);
-				// Defensive overflow check.
+			for (int t = 0; t <= T; ++t) {
+				long next = static_cast<long>(L[static_cast<size_t>(t)]) + static_cast<long>(c[resource_id][static_cast<size_t>(t)]);
 				if (next < INT_MIN || next > INT_MAX) {
 					err = "ResourceTimeline::build(..):  level overflow for resource " + std::to_string(resource_id) + " at t=" + std::to_string(t);
 					return false;
@@ -386,13 +386,13 @@ public:
 				return false;
 			}
 			const auto &L = kv.second;
-			if (static_cast<int>(L.size()) != simulation_duration + 1) {
+			if (static_cast<int>(L.size()) != simulation_duration + 2) {
 				err = "ResourceTimeline::is_valid(..):  timeline levels size mismatch for resource " + std::to_string(resource_id);
 				return false;
 			}
 			const int lo = it->second.minv;
 			const int hi = it->second.maxv;
-			for (int t = 0; t <= simulation_duration; ++t) {
+			for (int t = 0; t <= simulation_duration + 1; ++t) {
 				int v = L[static_cast<size_t>(t)];
 				if (v < lo) {
 					err = "ResourceTimeline::is_valid(..):  resource " + std::to_string(resource_id) + " below min at t=" + std::to_string(t);
