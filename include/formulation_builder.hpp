@@ -50,8 +50,8 @@ struct ModelBuilder {
 
 		m.maps.L_vars.resize(m.R);
 		for (int r = 0; r < m.R; ++r) {
-			m.maps.L_vars[r].resize(m.T + 1);
-			for (int t = 0; t <= m.T; ++t) {
+			m.maps.L_vars[r].resize(m.T + 2);
+			for (int t = 0; t <= m.T + 1; ++t) {
 				VarId v{var_count++};
 				m.maps.L_vars[r][t] = v;
 				m.var_domain.push_back(Domain::Int);
@@ -77,8 +77,9 @@ struct ModelBuilder {
 		}
 
 		// Dynamics
+		// L[r][T+1] - L[r][T] = (event deltas that land at boundary T)
 		for (int r = 0; r < m.R; ++r) {
-			for (int t = 0; t < m.T; ++t) {
+			for (int t = 0; t <= m.T; ++t) {
 				LinearConstraint c;
 				c.sense = '=';
 				c.terms.push_back({m.maps.L_vars[r][t + 1], 1});
@@ -111,7 +112,7 @@ struct ModelBuilder {
 		// Envelope: min_r  <= L[r,t] <= max_r
 		for (int r = 0; r < m.R; ++r) {
 			const auto &res = rd.resources[r];
-			for (int t = 0; t <= m.T; ++t) {
+			for (int t = 0; t <= m.T + 1; ++t) {
 				m.constraints.push_back( {{{m.maps.L_vars[r][t], 1}}, res.max, '<'});
 				m.constraints.push_back( {{{m.maps.L_vars[r][t], 1}}, res.min, '>'});
 			}
