@@ -1,0 +1,429 @@
+#ifndef EVENT_HPP
+#define EVENT_HPP
+
+#include <map>
+#include <string>
+#include <vector>
+#include <cstdlib>
+#include <climits>
+#include <fstream>
+#include <sstream>
+#include <utility>
+#include <unordered_set>
+#include <unordered_map>
+#include "json11.hpp"
+
+class Event {
+public:
+	int id = 0;
+	std::string name;
+	int duration = 0;	// time units (e.g. seconds), >=1
+	int utility = 0;
+
+	// resource_id -> per-second deltas
+	// CONVENTION: size must be == event duration + 1
+	// indices 0..duration treated as real per-step contributions
+	std::map<int, std::vector<int>> resource_use;
+
+	Event() = default;
+	Event(int id, const std::string &name, int duration, int utility)
+		: id(id), name(name), duration(duration), utility(utility) {}
+
+	// Strict builder: validates duration and each per-second vector length.
+	// Mirrors the style of from_json (bool + err, no exceptions).
+	static bool make(int id,
+					 const std::string &name,
+					 int duration,
+					 int utility,
+					 const std::map<int, std::vector<int>> &resource_use_in,
+					 Event &out,
+					 std::string &err) {
+		if (duration <= 0) {
+			err = "Event::make(..):  event.duration must be >= 1";
+			return false;
+		}
+		Event ev(id, name, duration, utility);
+		for (const auto &kv : resource_use_in) {
+			const int resource_id = kv.first;
+			const auto &vec = kv.second;
+			if (static_cast<int>(vec.size()) != duration + 1) {
+				err = "Event::make(..):  resource_use[" + std::to_string(resource_id) + "] length "
+					+ std::to_string(vec.size()) + " != duration+1 "
+					+ std::to_string(duration + 1);
+				return false;
+			}
+			ev.resource_use.emplace(resource_id, vec);
+		}
+		out = std::move(ev);
+		return true;
+	}
+
+	json11::Json to_json() const {
+		using json11::Json;
+		Json::object ru_obj;
+		for (const auto &kv : resource_use) {
+			const int resource_id = kv.first;
+			const auto &deltas = kv.second;
+			json11::Json::array arr;
+			arr.reserve(deltas.size());
+			for (int v : deltas) arr.push_back(v);
+			ru_obj[std::to_string(resource_id)] = arr;
+		}
+		return Json::object{
+			{"id", id},
+			{"name", name},
+			{"duration", duration},
+			{"utility", utility},
+			{"resource_use", ru_obj}
+		};
+	}
+
+	// Strict parse: returns false and sets err on any violation.
+	// Requirements:
+	// - id/name/duration/utility present with correct types
+	// - duration >= 1
+	// - resource_use is an object keyed by integer resource ids (as strings)
+	// - each value is an array of integers with size == duration + 1
+	static bool from_json(const json11::Json &j, Event &out, std::string &err) {
+		using json11::Json;
+
+		// Basic fields
+		if (!j["id"].is_number()) {
+			err = "Event::from_json(..):  event.id missing/invalid";
+			return false;
+		}
+		if (!j["name"].is_string())	{
+			err = "Event::from_json(..):  event.name missing/invalid";
+			return false;
+		}
+		if (!j["duration"].is_number()) {
+			err = "Event::from_json(..):  event.duration missing/invalid";
+			return false;
+		}
+		if (!j["utility"].is_number()) {
+			err = "Event::from_json(..):  event.utility missing/invalid";
+			return false;
+		}
+
+		Event ev;
+		ev.id = j["id"].int_value();
+		ev.name = j["name"].string_value();
+		ev.duration = j["duration"].int_value();
+		ev.utility = j["utility"].int_value();
+
+		if (ev.duration <= 0) {
+			err = "Event::from_json(..):  event.duration must be >= 1";
+			return false;
+		}
+
+		// resource_use (optional; omissions allowed)
+		auto ru = j["resource_use"];
+		if (ru.is_null()) {
+			out = std::move(ev);
+			return true;
+		}
+		if (!ru.is_object()) {
+			err = "Event::from_json(..):  event.resource_use must be an object";
+			return false;
+		}
+
+		for (const auto &kv : ru.object_items()) {
+			// key must be integer (encoded as string)
+			const std::string &k = kv.first;
+			char *end = nullptr;
+			long resource_id_long = std::strtol(k.c_str(), &end, 10);
+			if (k.empty() || end != k.c_str() + k.size()) {
+				err = "Event::from_json(..): resource_use key is not an integer: '" + k + "'";
+				return false;
+			}
+			if (resource_id_long < INT_MIN || resource_id_long > INT_MAX) {
+				err = "Event::from_json(..): resource id out of int range: '" + k + "'";
+				return false;
+			}
+			int resource_id = static_cast<int>(resource_id_long);
+
+			const Json &val = kv.second;
+			if (!val.is_array()) {
+				err = "Event::from_json(..): resource_use[" + k + "] must be an array";
+				return false;
+			}
+
+			const auto &items = val.array_items();
+			if (static_cast<int>(items.size()) != ev.duration + 1) {
+				err = "Event::from_json(..): resource_use[" + k + "] length "
+					+ std::to_string(items.size())
+					+ " != duration+1 "
+					+ std::to_string(ev.duration + 1);
+				return false;
+			}
+
+			std::vector<int> deltas;
+			deltas.reserve(items.size());
+			for (const auto &x : items) {
+				if (!x.is_number()) {
+					err = "Event::from_json(..):  resource_use[" + k + "] contains non-integer";
+					return false;
+				}
+				deltas.push_back(x.int_value());
+			}
+			ev.resource_use.emplace(resource_id, std::move(deltas));
+		}
+
+		out = std::move(ev);
+		return true;
+	}
+};
+
+class EventDictionary {
+public:
+	std::vector<Event> events;
+
+	EventDictionary() = default;
+
+	json11::Json to_json() const {
+		json11::Json::array arr;
+		arr.reserve(events.size());
+		for (const auto &e : events) arr.push_back(e.to_json());
+		return json11::Json::object{{"events", arr}};
+	}
+
+	// strict variant: validates and reports errors
+	static bool from_json(const json11::Json &j, EventDictionary &out, std::string &err) {
+		const auto arr = j["events"];
+		if (!arr.is_array()) {
+			err = "EventDictionary::from_json(..):  events must be an array";
+			return false;
+		}
+
+		EventDictionary dict;
+		dict.events.reserve(arr.array_items().size());
+
+		std::unordered_set<int> seen_ids;
+		seen_ids.reserve(arr.array_items().size());
+
+		for (const auto &item : arr.array_items()) {
+			Event e;
+			std::string e2;
+			if (!Event::from_json(item, e, e2)) {
+				err = "EventDictionary::from_json(..):  invalid event: " + e2;
+				return false;
+			}
+			if (!seen_ids.insert(e.id).second) {
+				err = "EventDictionary::from_json(..):  duplicate event id " + std::to_string(e.id);
+				return false;
+			}
+			dict.events.push_back(std::move(e));
+		}
+		out = std::move(dict);
+		return true;
+	}
+
+
+	bool load_from_file(const std::string &path, std::string &err) {
+		std::ifstream ifs(path);
+		if (!ifs) {
+			err = "EventDictionary::load_from_file(..):  cannot open " + path;
+			return false;
+		}
+		std::ostringstream buf; buf << ifs.rdbuf();
+		std::string text = buf.str(); ifs.close();
+
+		auto j = json11::Json::parse(text, err);
+		if (!err.empty()) {
+			return false;
+		}
+		if (!from_json(j, *this, err)) {
+			return false;
+		}
+		return true;
+	}
+
+	bool save_to_file(const std::string &path, std::string &err) const {
+		std::ofstream ofs(path);
+		if (!ofs) {
+			err = "EventDictionary::save_to_file(..):  cannot open " + path + " for writing";
+			return false;
+		}
+		ofs << to_json().dump();
+		if (!ofs.good()) {
+			err = "EventDictionary::save_to_file(..):  write error on " + path;
+			return false;
+		}
+		ofs.close();
+		return true;
+	}
+};
+
+class EventTimeline {
+public:
+	// simulation_duration = number of discrete intervals (0..T-1).
+	// starts[t] = events whose interval [t, t+duration) lies within [0, T).
+
+	int simulation_duration = 0;
+	std::vector<std::vector<int>> starts;
+
+	EventTimeline() = default;
+	explicit EventTimeline(int sim_dur) : simulation_duration(sim_dur), starts(sim_dur) {}
+
+	json11::Json to_json() const {
+		using json11::Json;
+		Json::array arr;
+		arr.reserve(starts.size());
+		for (const auto &slot : starts) {
+			Json::array a;
+			a.reserve(slot.size());
+			for (int id : slot) a.push_back(id);
+			arr.push_back(a);
+		}
+		return Json::object{
+			{"simulation_duration", simulation_duration},
+			{"starts", arr}
+		};
+	}
+
+	// Strict parse: validates types and sizes; does NOT check against EventDictionary.
+	static bool from_json(const json11::Json &j, EventTimeline &out, std::string &err) {
+		using json11::Json;
+		if (!j["simulation_duration"].is_number()) {
+			err = "EventTimeline::from_json(..):  simulation_duration missing/invalid";
+			return false;
+		}
+		int sim_dur = j["simulation_duration"].int_value();
+		if (sim_dur < 0) {
+			err = "EventTimeline::from_json(..):  simulation_duration must be >= 0";
+			return false;
+		}
+
+		const auto js = j["starts"];
+		if (!js.is_array()) {
+			err = "EventTimeline::from_json(..):  starts must be an array";
+			return false;
+		}
+		if (static_cast<int>(js.array_items().size()) != sim_dur) {
+			err = "EventTimeline::from_json(..):  starts length " + std::to_string(js.array_items().size())
+				+ " != simulation_duration " + std::to_string(sim_dur);
+			return false;
+		}
+
+		EventTimeline tl(sim_dur);
+		for (int t = 0; t < sim_dur; ++t) {
+			const Json &slot = js.array_items()[static_cast<size_t>(t)];
+			if (!slot.is_array()) {
+				err = "EventTimeline::from_json(..):  starts[" + std::to_string(t) + "] must be an array";
+				return false;
+			}
+			std::vector<int> ids;
+			ids.reserve(slot.array_items().size());
+			for (const auto &v : slot.array_items()) {
+				if (!v.is_number()) {
+					err = "EventTimeline::from_json(..):  starts[" + std::to_string(t) + "] contains non-integer";
+					return false;
+				}
+				ids.push_back(v.int_value());
+			}
+			tl.starts[static_cast<size_t>(t)] = std::move(ids);
+		}
+
+		out = std::move(tl);
+		return true;
+	}
+
+	// Validation against an EventDictionary
+	// On first violation, returns false and sets err with a precise message.
+	bool is_valid(const EventDictionary &ed, std::string &err) const {
+		// Build a quick lookup: event id -> duration
+		std::unordered_map<int,int> dur;
+		dur.reserve(ed.events.size());
+		for (const auto &e : ed.events) {
+			dur.emplace(e.id, e.duration);
+		}
+
+		// Rule 1: all referenced events must exist
+		for (int t = 0; t < simulation_duration; ++t) {
+			for (int id : starts[static_cast<size_t>(t)]) {
+				if (!dur.count(id)) {
+					err = "EventTimeline::is_valid(..):  unknown event id " + std::to_string(id) + " at t=" + std::to_string(t);
+					return false;
+				}
+			}
+		}
+
+		// Rule 2: same event may not overlap itself
+		// Track when each event becomes available again.
+		std::unordered_map<int,int> next_ok_time; // default 0 if absent
+		next_ok_time.reserve(dur.size());
+
+		for (int t = 0; t < simulation_duration; ++t) {
+			// Optional: detect duplicate scheduling of the same event at the same time
+			std::unordered_set<int> seen;
+			seen.reserve(starts[static_cast<size_t>(t)].size());
+
+			for (int id : starts[static_cast<size_t>(t)]) {
+				if (!seen.insert(id).second) {
+					err = "EventTimeline::is_valid(..):  event id " + std::to_string(id) + " scheduled twice at t=" + std::to_string(t);
+					return false;
+				}
+
+				int d = dur[id];
+				// duration validity (defensive; Event already enforces >=1)
+				if (d <= 0) {
+					err = "EventTimeline::is_valid(..):  event id " + std::to_string(id) + " has non-positive duration " + std::to_string(d);
+					return false;
+				}
+
+				auto it = next_ok_time.find(id);
+				int ok = (it == next_ok_time.end()) ? 0 : it->second;
+				if (t < ok) {
+					err = "EventTimeline::is_valid(..):  event id " + std::to_string(id) + " starts at t=" + std::to_string(t)
+						+ " before it completes at t=" + std::to_string(ok);
+					return false;
+				}
+
+				// Rule 3: must complete by end of simulation
+				if (t + d > simulation_duration) {
+					err = "EventTimeline::is_valid(..):  event id " + std::to_string(id) + " at t=" + std::to_string(t)
+						+ " with duration " + std::to_string(d)
+						+ " exceeds simulation end " + std::to_string(simulation_duration);
+					return false;
+				}
+				next_ok_time[id] = t + d;
+			}
+		}
+		return true;
+	}
+
+	bool load_from_file(const std::string &path, std::string &err) {
+		std::ifstream ifs(path);
+		if (!ifs) {
+			err = "EventTimeline::load_from_file(..):  cannot open " + path;
+			return false;
+		}
+		std::ostringstream buf; buf << ifs.rdbuf();
+		std::string text = buf.str(); ifs.close();
+
+		auto j = json11::Json::parse(text, err);
+		if (!err.empty()) {
+			return false;
+		}
+		return from_json(j, *this, err);
+	}
+
+	bool save_to_file(const std::string &path, std::string &err) const {
+		std::ofstream ofs(path);
+		if (!ofs) {
+			err = "EventTimeline::save_to_file(..):  cannot open " + path + " for writing";
+			return false;
+		}
+		ofs << to_json().dump();
+		if (!ofs.good()) {
+			err = "EventTimeline::save_to_file(..):  write error on " + path;
+			return false;
+		}
+		ofs.close();
+		return true;
+	}
+};
+
+
+#endif
+

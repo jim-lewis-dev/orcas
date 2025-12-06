@@ -1,0 +1,35 @@
+# ------------------------------------------------------------
+# ORCAS: ignore generated and local-only artifacts
+# Keep the repo lean and reproducible for others.
+# ------------------------------------------------------------
+
+# Build outputs (your Makefile writes here)
+ /build/
+ /bin/
+
+# Object/dependency files (compiler-generated)
+ *.o
+ *.d
+
+# Local backups and editor noise
+ *.bak
+ *~
+ .*.swp
+
+# OS / file manager noise
+ .DS_Store
+
+# ------------------------------------------------------------
+# Third-party policy
+# ------------------------------------------------------------
+# We vendor small libs (json11), but not huge toolchains.
+
+# Ignore local OR-Tools checkout/build (multi-GB)
+ /third_party/or-tools/
+ /third_party/or-tools-*/
+
+# If you happen to generate archives locally
+ *.a
+ *.so
+ *.so.*
+
