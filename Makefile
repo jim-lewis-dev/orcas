@@ -29,7 +29,8 @@ ORTOOLS_LIBDIR := $(ORTOOLS_BUILD)/lib
 LDFLAGS  := -L$(ORTOOLS_LIBDIR) -Wl,-rpath,$(ORTOOLS_LIBDIR)
 
 # Link against libortools (shared), plus the usual deps
-LIBS     := -lortools -lprotobuf -lpthread -lz -ldl
+# CBC backend pulls Abseil symbols directly
+LIBS     := -lortools -labsl_status -labsl_log_internal_check_op -labsl_time -lprotobuf -lpthread -lz -ldl
 
 # === Outputs ===
 OBJDIR   := build
@@ -39,7 +40,9 @@ TARGET   := $(BINDIR)/orcas
 # === Sources & Objects ===
 SRCS := \
     source/main.cpp \
+    source/solver_factory.cpp \
     source/solver_cp_sat.cpp \
+    source/solver_cbc.cpp \
     third_party/json11/json11.cpp
 
 OBJS := $(SRCS:%.cpp=$(OBJDIR)/%.o)

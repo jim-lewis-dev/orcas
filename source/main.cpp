@@ -2,6 +2,9 @@
 #include <sstream>
 #include <iostream>
 #include <filesystem>
+#include <string>
+#include <vector>
+
 #include "resource.hpp"
 #include "event.hpp"
 #include "solver_api.hpp"
@@ -12,13 +15,170 @@
 namespace fs = std::filesystem;
 using json11::Json;
 
+static void print_usage(const char *prog) {
+	std::cerr
+		<< "Usage: " << prog << " PROBLEM_DIR [options]\n"
+		<< "\n"
+		<< "Options:\n"
+		<< "  --backend cp_sat|cbc     Select solver backend (default: cp_sat)\n"
+		<< "  --threads N              Override solver threads (0 = default)\n"
+		<< "  --time-limit S           Time limit in seconds (0 = unlimited)\n"
+		<< "  --log-search             Enable CP-SAT search progress logging\n"
+		<< "  --log-subsolver          Enable CP-SAT subsolver statistics\n"
+		<< "  --log-stdout             Route solver logs to stdout\n"
+		<< "  -h, --help               Show this help\n";
+}
+
+static bool parse_backend(const std::string &s, SolverBackend &out) {
+	if (s == "cp_sat" || s == "CP_SAT") {
+		out = SolverBackend::CP_SAT;
+		return true;
+	}
+	if (s == "cbc" || s == "CBC") {
+		out = SolverBackend::CBC;
+		return true;
+	}
+	return false;
+}
+
 int main(int argc, char** argv) {
-	// Usage: ./orcas PROBLEM_DIR
-	if (argc != 2) {
-		std::cerr << "Usage: " << argv[0] << " PROBLEM_DIR\n";
+	if (argc < 2) {
+		print_usage(argv[0]);
 		return 2;
 	}
-	fs::path dir = fs::path(argv[1]);
+
+	SolveOptions opts; // defaults to CP_SAT
+	fs::path dir;
+	bool dir_set = false;
+
+	// Minimal flag parser:
+	// first non-flag token is PROBLEM_DIR
+	for (int i = 1; i < argc; ++i) {
+		std::string a = argv[i];
+
+		if (a == "-h" || a == "--help") {
+			print_usage(argv[0]);
+			return 0;
+		}
+
+		if (a.rfind("--backend=", 0) == 0) {
+			std::string v = a.substr(std::string("--backend=").size());
+			if (!parse_backend(v, opts.backend)) {
+				std::cerr << "Error: unknown backend: " << v << "\n";
+				print_usage(argv[0]);
+				return 2;
+			}
+			continue;
+		}
+
+		if (a == "--backend") {
+			if (i + 1 >= argc) {
+				std::cerr << "Error: --backend requires a value\n";
+				print_usage(argv[0]);
+				return 2;
+			}
+			std::string v = argv[++i];
+			if (!parse_backend(v, opts.backend)) {
+				std::cerr << "Error: unknown backend: " << v << "\n";
+				print_usage(argv[0]);
+				return 2;
+			}
+			continue;
+		}
+
+		if (a.rfind("--threads=", 0) == 0) {
+			std::string v = a.substr(std::string("--threads=").size());
+			try {
+				opts.threads = std::stoi(v);
+			} catch (...) {
+				std::cerr << "Error: invalid --threads value\n";
+				return 2;
+			}
+			continue;
+		}
+
+		if (a == "--threads") {
+			if (i + 1 >= argc) {
+				std::cerr << "Error: --threads requires a value\n";
+				return 2;
+			}
+			try {
+				opts.threads = std::stoi(argv[++i]);
+			} catch (...) {
+				std::cerr << "Error: invalid --threads value\n";
+				return 2;
+			}
+			continue;
+		}
+
+		if (a.rfind("--time-limit=", 0) == 0) {
+			std::string v = a.substr(std::string("--time-limit=").size());
+			try {
+				opts.time_limit_seconds = std::stoi(v);
+			} catch (...) {
+				std::cerr << "Error: invalid --time-limit value\n";
+				return 2;
+			}
+			continue;
+		}
+
+		if (a == "--time-limit") {
+			if (i + 1 >= argc) {
+				std::cerr << "Error: --time-limit requires a value\n";
+				return 2;
+			}
+			try {
+				opts.time_limit_seconds = std::stoi(argv[++i]);
+			} catch (...) {
+				std::cerr << "Error: invalid --time-limit value\n";
+				return 2;
+			}
+			continue;
+		}
+
+		if (a == "--log-search") {
+			opts.log_search_progress = true;
+			continue;
+		}
+		if (a == "--log-subsolver") {
+			opts.log_subsolver_statistics = true;
+			continue;
+		}
+		if (a == "--log-stdout") {
+			opts.log_to_stdout = true;
+			continue;
+		}
+
+		// Non-flag: treat as PROBLEM_DIR (first one wins)
+		if (!a.empty() && a[0] != '-') {
+			if (!dir_set) {
+				dir = fs::path(a);
+				dir_set = true;
+				continue;
+			} else {
+				std::cerr << "Error: unexpected extra argument: " << a << "\n";
+				print_usage(argv[0]);
+				return 2;
+			}
+		}
+
+		std::cerr << "Error: unknown option: " << a << "\n";
+		print_usage(argv[0]);
+		return 2;
+	}
+
+	// Warn logging support is only for CP_SAT
+	if (opts.backend != SolverBackend::CP_SAT) {
+		if (opts.log_search_progress || opts.log_subsolver_statistics || opts.log_to_stdout) {
+			std::cerr << "Note: log flags are currently supported only by CP-SAT; ignoring for this backend.\n";
+		}
+	}
+
+	if (!dir_set) {
+		print_usage(argv[0]);
+		return 2;
+	}
+
 	if (!fs::exists(dir) || !fs::is_directory(dir)) {
 		std::cerr << "Error: not a directory: " << dir << "\n";
 		return 2;
@@ -75,12 +235,7 @@ int main(int argc, char** argv) {
 			  << ", int="	<< int_used << ")\n";
 	std::cout << "Constraints: " << model.constraints.size() << "\n";
 
-	// Solve (existing backend API)
-	SolveOptions opts;
-	opts.backend = SolverBackend::CP_SAT;	// keep defaults/tweaks
-	// opts.threads = 14;					// uncomment if you want to force thread count
-	// opts.time_limit_seconds = 0;		  // keep as-is if you already handle this inside
-
+	// Solve (backend API)
 	Solution sol;
 	auto backend = make_solver(opts.backend);
 	if (!backend) {
@@ -164,11 +319,6 @@ int main(int argc, char** argv) {
 	}
 
 	// Embed solution into problem_statement.json:
-	//	"solution": {
-	//		"objective": <double>,
-	//		"event_timeline": { simulation_duration, starts },
-	//		"resource_timeline": { simulation_duration, levels }
-	//	}
 	{
 		// Re-read original problem_statement.json
 		std::ifstream ifs(problem_statement_path.string());
@@ -207,9 +357,7 @@ int main(int argc, char** argv) {
 					  << " for writing\n";
 			return 1;
 		}
-	
-		// use pretty print for development
-		//ofs << out_json.dump();
+
 		ofs << pretty_dump(out_json, 0, 2) << "\n";
 
 		if (!ofs.good()) {

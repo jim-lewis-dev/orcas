@@ -15,7 +15,6 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	using operations_research::sat::CpSolverStatus;
 	using operations_research::sat::IntVar;
 	using operations_research::sat::LinearExpr;
-	using operations_research::sat::Solve;
 	using operations_research::sat::SolutionIntegerValue;
 
 	CpModelBuilder builder;
@@ -36,9 +35,15 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 		const int64_t ub = static_cast<int64_t>(bounds.second);
 
 		// Always create IntVar with explicit domain.
-		// For binary vars, force [0,1] instead of using BoolVar.
+		// For binary vars, clamp to [0,1] and respect tighter bounds (e.g. [0,0]).
+		// Respect bounds for binary vars too.
+		// This is required for hard-disabling starts via [0,0].
 		if (model.var_domain[i] == Domain::Binary) {
-			IntVar v = builder.NewIntVar(operations_research::Domain(0, 1));
+			int64_t blb = lb;
+			int64_t bub = ub;
+			if (blb < 0) blb = 0;
+			if (bub > 1) bub = 1;
+			IntVar v = builder.NewIntVar(operations_research::Domain(blb, bub));
 			vars.push_back(v);
 		} else {
 			IntVar v = builder.NewIntVar(operations_research::Domain(lb, ub));
@@ -98,14 +103,9 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	// -------------------------------------------------
 	// 4. Solve
 	//
-	// NOTE: We're using the simple Solve(model_proto) path,
-	// which uses default CP-SAT params. Later you can
-	// reintroduce advanced parameters with SolveCpModel()
-	// and SatParameters if you want tuning.
-	// -------------------------------------------------
-	//CpSolverResponse response = Solve(builder.Build());
+	// We use SolveCpModel with SatParameters so SolveOptions can control
+	// threads/time/logging. This keeps CP-SAT behavior configurable.
 
-	// --- new ---
 	using operations_research::sat::Model;
 	using operations_research::sat::SatParameters;
 	using operations_research::sat::SolveCpModel;
@@ -157,12 +157,3 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 		return false;
 	}
 }
-
-// Factory that the rest of the code calls
-std::unique_ptr<ISolverBackend> make_solver(SolverBackend backend) {
-	if (backend == SolverBackend::CP_SAT) {
-		return std::make_unique<CPSatBackend>();
-	}
-	return nullptr;
-}
-
