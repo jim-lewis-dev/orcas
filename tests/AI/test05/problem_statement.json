@@ -1,0 +1,54 @@
+{
+  "event_dictionary": {
+    "events": [
+      {
+        "duration": 1,
+        "id": 1,
+        "name": "Real Task",
+        "resource_use": {
+          "1": [ -1, 1 ]
+        },
+        "utility": 10
+      }
+    ]
+  },
+  "event_time_restrictions": {
+    "999": {
+      "forbidden_run_intervals": [
+        [ 0, 4 ]
+      ]
+    }
+  },
+  "initial_resource_levels": {
+    "1": 1
+  },
+  "resource_dictionary": {
+    "resources": [
+      {
+        "id": 1,
+        "max": 1,
+        "min": 0,
+        "name": "Machine"
+      }
+    ]
+  },
+  "simulation_duration": 4,
+  "solution": {
+    "event_timeline": {
+      "simulation_duration": 4,
+      "starts": [
+        [ 1 ],
+        [ 1 ],
+        [ 1 ],
+        [ 1 ]
+      ]
+    },
+    "objective": 40,
+    "resource_timeline": {
+      "levels": {
+        "1": [ 1, 0, 0, 0, 0, 1 ]
+      },
+      "simulation_duration": 4
+    }
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "event_dictionary": {
+    "events": [
+      {
+        "duration": 4,
+        "id": 1,
+        "name": "Long Process",
+        "resource_use": {
+          "1": [ -1, 0, 0, 0, 1 ],
+          "2": [ -1, 0, 0, 0, 0 ],
+          "3": [ 0, 0, 0, 0, 1 ]
+        },
+        "utility": 80
+      },
+      {
+        "duration": 2,
+        "id": 2,
+        "name": "Short Process",
+        "resource_use": {
+          "1": [ -1, 0, 1 ],
+          "2": [ -1, 0, 0 ],
+          "3": [ 0, 0, 1 ]
+        },
+        "utility": 30
+      }
+    ]
+  },
+  "event_time_restrictions": {
+    "1": {
+      "forbidden_run_intervals": [
+        [ 4, 8 ]
+      ]
+    },
+    "2": {
+      "forbidden_run_intervals": [
+        [ 10, 12 ]
+      ]
+    }
+  },
+  "initial_resource_levels": {
+    "1": 1,
+    "2": 3,
+    "3": 0
+  },
+  "resource_dictionary": {
+    "resources": [
+      {
+        "id": 1,
+        "max": 1,
+        "min": 0,
+        "name": "Machine Available"
+      },
+      {
+        "id": 2,
+        "max": 10,
+        "min": 0,
+        "name": "Input Stock"
+      },
+      {
+        "id": 3,
+        "max": 10,
+        "min": 0,
+        "name": "Output Stock"
+      }
+    ]
+  },
+  "simulation_duration": 12,
+  "solution": {
+    "event_timeline": {
+      "simulation_duration": 12,
+      "starts": [
+        [ 1 ],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [ 2 ],
+        [],
+        [ 1 ],
+        [],
+        [],
+        []
+      ]
+    },
+    "objective": 190,
+    "resource_timeline": {
+      "levels": {
+        "1": [ 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1 ],
+        "2": [ 3, 2, 2, 2, 2, 2, 2, 1, 1, 0, 0, 0, 0, 0 ],
+        "3": [ 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3 ]
+      },
+      "simulation_duration": 12
+    }
+  }
+}

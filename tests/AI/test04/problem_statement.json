@@ -1,0 +1,30 @@
+{
+  "resource_dictionary": {
+    "resources": [
+      { "id": 1, "name": "Machine", "min": 0, "max": 1 }
+    ]
+  },
+  "event_dictionary": {
+    "events": [
+      {
+        "id": 1,
+        "name": "Bad Interval Task",
+        "duration": 2,
+        "utility": 10,
+        "resource_use": {
+          "1": [ -1, 0, 1 ]
+        }
+      }
+    ]
+  },
+  "simulation_duration": 6,
+  "initial_resource_levels": { "1": 1 },
+  "event_time_restrictions": {
+    "1": {
+      "forbidden_run_intervals": [
+        [ 5, 2 ]
+      ]
+    }
+  }
+}
+
