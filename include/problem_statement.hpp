@@ -17,7 +17,10 @@ public:
 	EventDictionary event_dictionary;
 	int simulation_duration = 0;  // seconds, >= 1
 	std::map<int, int> initial_resource_levels; // resource_id -> starting level
-
+												//
+	// Optional: if omitted, no extra restrictions beyond simulation horizon
+	// event_id -> list of forbidden [start, end) intervals in simulation time
+	std::map<int, std::vector<std::pair<int,int>>> event_time_restrictions;
 	ProblemStatement() = default;
 
 	json11::Json to_json() const {
@@ -26,12 +29,31 @@ public:
 		for (const auto &kv : initial_resource_levels) {
 			levels_obj[std::to_string(kv.first)] = kv.second;
 		}
-		return Json::object{
+		Json::object obj{
 			{"resource_dictionary", resource_dictionary.to_json()},
-			{"event_dictionary",	 event_dictionary.to_json()},
+			{"event_dictionary", event_dictionary.to_json()},
 			{"simulation_duration",  simulation_duration},
 			{"initial_resource_levels", levels_obj}
 		};
+
+		if (!event_time_restrictions.empty()) {
+			Json::object etr_obj;
+			for (const auto &kv : event_time_restrictions) {
+				const int event_id = kv.first;
+				const auto &intervals = kv.second;
+
+				Json::array arr;
+				arr.reserve(intervals.size());
+				for (const auto &p : intervals) {
+					// each interval as [start, end]
+					arr.push_back(Json::array{ p.first, p.second });
+				}
+				etr_obj[std::to_string(event_id)] =
+					Json::object{{"forbidden_run_intervals", arr}};
+			}
+			obj["event_time_restrictions"] = etr_obj;
+		}
+		return obj;
 	}
 
 	// Strict parse with detailed error messages; no exceptions.
@@ -108,14 +130,88 @@ public:
 			levels[static_cast<int>(rk)] = v.int_value();
 		}
 
+		// Optional: event_time_restrictions
+		std::map<int, std::vector<std::pair<int,int>>> etr;
+
+		const auto j_etr = j["event_time_restrictions"];
+		if (!j_etr.is_null()) {
+			if (!j_etr.is_object()) {
+				err = "ProblemStatement::from_json(..):  event_time_restrictions must be an object";
+				return false;
+			}
+
+			for (const auto &kv : j_etr.object_items()) {
+				const std::string &k = kv.first;
+				const Json &v = kv.second;
+
+				char *end = nullptr;
+				long eid_long = std::strtol(k.c_str(), &end, 10);
+				if (k.empty() || end != k.c_str() + k.size()) {
+					err = "ProblemStatement::from_json(..):  event_time_restrictions key not integer: '" + k + "'";
+					return false;
+				}
+				if (eid_long < INT_MIN || eid_long > INT_MAX) {
+					err = "ProblemStatement::from_json(..):  event_time_restrictions key out of range: '" + k + "'";
+					return false;
+				}
+				int eid = static_cast<int>(eid_long);
+
+				if (!v.is_object()) {
+					err = "ProblemStatement::from_json(..):  event_time_restrictions[" + k + "] must be an object";
+					return false;
+				}
+
+				const auto j_forbid = v["forbidden_run_intervals"];
+				if (!j_forbid.is_array()) {
+					err = "ProblemStatement::from_json(..):  event_time_restrictions[" + k + "].forbidden_run_intervals must be an array";
+					return false;
+				}
+
+				std::vector<std::pair<int,int>> intervals;
+				intervals.reserve(j_forbid.array_items().size());
+
+				for (const auto &itv : j_forbid.array_items()) {
+					if (!itv.is_array() || itv.array_items().size() != 2) {
+						err = "ProblemStatement::from_json(..):  forbidden_run_intervals entries must be [start, end]";
+						return false;
+					}
+					const auto &a = itv.array_items()[0];
+					const auto &b = itv.array_items()[1];
+					if (!a.is_number() || !b.is_number()) {
+						err = "ProblemStatement::from_json(..):  forbidden_run_intervals entries must be integers";
+						return false;
+					}
+					int start = a.int_value();
+					int endi  = b.int_value();
+					if (start < 0 || endi < 0 || endi < start) {
+						err = "ProblemStatement::from_json(..):  invalid forbidden interval [" +
+							std::to_string(start) + "," + std::to_string(endi) + "] for event " + k;
+						return false;
+					}
+					if (start > sim_dur || endi > sim_dur) {
+						err = "ProblemStatement::from_json(..):  forbidden interval [" +
+							std::to_string(start) + "," + std::to_string(endi) + "] exceeds simulation_duration " +
+							std::to_string(sim_dur) + " for event " + k;
+						return false;
+					}
+					intervals.emplace_back(start, endi);
+
+				}
+
+				etr[eid] = std::move(intervals);
+			}
+		}
+
 		ProblemStatement ps;
 		ps.resource_dictionary = std::move(rd);
 		ps.event_dictionary = std::move(ed);
 		ps.simulation_duration = sim_dur;
 		ps.initial_resource_levels = std::move(levels);
+		ps.event_time_restrictions = std::move(etr);
 
 		out = std::move(ps);
 		return true;
+
 	}
 
 	bool load_from_file(const std::string &path, std::string &err) {

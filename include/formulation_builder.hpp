@@ -31,6 +31,26 @@ struct ModelBuilder {
 		// 2. Create variables
 		//--------------------------------------------------------------
 		int var_count = 0;
+
+		// Helper: true if starting this event at t_start would overlap any forbidden interval.
+		auto is_forbidden_start = [&](int event_id, int t_start, int duration) -> bool {
+			auto it = init.event_time_restrictions.find(event_id);
+			if (it == init.event_time_restrictions.end()) return false;
+
+			int start_t = t_start;
+			int end_t = t_start + duration;
+
+			for (const auto &iv : it->second) {
+				int a = iv.first;
+				int b = iv.second;
+				// overlap test for half-open intervals
+				if (start_t < b && a < end_t) {
+					return true;
+				}
+			}
+			return false;
+		};
+
 		m.maps.x_vars.resize(m.E);
 		for (int e = 0; e < m.E; ++e) {
 			const auto &ev = ed.events[e];
@@ -39,13 +59,27 @@ struct ModelBuilder {
 				err = "ModelBuilder::build_formulation_A(..):  event duration > simulation duration";
 				return m;
 			}
+
 			m.maps.x_vars[e].resize(horizon);
 			for (int t = 0; t < horizon; ++t) {
 				VarId v{var_count++};
 				m.maps.x_vars[e][t] = v;
 				m.var_domain.push_back(Domain::Binary);
-				m.var_bounds.emplace_back(0, 1);
+
+				if (is_forbidden_start(ev.id, t, ev.duration)) {
+					m.var_bounds.emplace_back(0, 0); // keep this; harmless if backend honors it
+
+					// Backend-proof enforcement: x[e][t] == 0
+					LinearConstraint z;
+					z.sense = '=';
+					z.rhs = 0;
+					z.terms.push_back({v, 1});
+					m.constraints.push_back(std::move(z));
+				} else {
+					m.var_bounds.emplace_back(0, 1);
+				}
 			}
+
 		}
 
 		m.maps.L_vars.resize(m.R);
@@ -151,3 +185,4 @@ struct ModelBuilder {
 };
 
 #endif
+

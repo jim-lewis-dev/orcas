@@ -128,10 +128,18 @@ int main(int argc, char** argv) {
 		}
 	}
 
-	// Validate EventTimeline against EventDictionary
+	// Validate EventTimeline against EventDictionary (+ optional time restrictions)
 	{
 		std::string verr;
-		if (!et.is_valid(ed, verr)) {
+		bool ok = false;
+
+		if (!init.event_time_restrictions.empty()) {
+			ok = et.is_valid(ed, init.event_time_restrictions, verr);
+		} else {
+			ok = et.is_valid(ed, verr);
+		}
+
+		if (!ok) {
 			std::cerr << "!! Solver produced INVALID event timeline: " << verr << "\n";
 			// continue anyway to dump artifacts for debugging
 		} else {
@@ -215,3 +223,4 @@ int main(int argc, char** argv) {
 
 	return 0;
 }
+

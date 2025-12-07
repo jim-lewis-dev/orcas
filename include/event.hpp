@@ -392,6 +392,52 @@ public:
 		return true;
 	}
 
+	// Additional validation against optional time restrictions.
+	// Rule: any scheduled interval [t, t+duration) must NOT overlap any forbidden [a,b).
+	bool is_valid(const EventDictionary &ed,
+              const std::map<int, std::vector<std::pair<int,int>>> &event_time_restrictions,
+              std::string &err) const
+	{
+		if (!is_valid(ed, err)) {
+			return false;
+		}
+
+		// Build duration lookup
+		std::unordered_map<int,int> dur;
+		dur.reserve(ed.events.size());
+		for (const auto &e : ed.events) {
+			dur.emplace(e.id, e.duration);
+		}
+
+		for (int t = 0; t < simulation_duration; ++t) {
+			for (int id : starts[static_cast<size_t>(t)]) {
+				auto dit = dur.find(id);
+				if (dit == dur.end()) continue; // defensive; base check already ensures existence
+				int d = dit->second;
+
+				auto rit = event_time_restrictions.find(id);
+				if (rit == event_time_restrictions.end()) continue;
+
+				int start_t = t;
+				int end_t = t + d;
+
+				for (const auto &iv : rit->second) {
+					int a = iv.first;
+					int b = iv.second;
+
+					// overlap test for half-open intervals
+					if (start_t < b && a < end_t) {
+						err = "EventTimeline::is_valid(..):  event id " + std::to_string(id) +
+							" starts at t=" + std::to_string(t) +
+							" overlaps forbidden interval [" + std::to_string(a) + "," + std::to_string(b) + "]";
+						return false;
+					}
+				}
+			}
+		}
+		return true;
+	}
+
 	bool load_from_file(const std::string &path, std::string &err) {
 		std::ifstream ifs(path);
 		if (!ifs) {
