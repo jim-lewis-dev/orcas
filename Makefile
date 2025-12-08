@@ -43,6 +43,7 @@ SRCS := \
     source/solver_factory.cpp \
     source/solver_cp_sat.cpp \
     source/solver_cbc.cpp \
+    source/solver_highs.cpp \
     third_party/json11/json11.cpp
 
 OBJS := $(SRCS:%.cpp=$(OBJDIR)/%.o)
