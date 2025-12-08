@@ -2,6 +2,7 @@
 #define FORMULATION_BUILDER_HPP
 
 #include <algorithm>
+#include <unordered_map>
 #include "solver_api.hpp"
 #include "problem_statement.hpp"
 
@@ -97,7 +98,7 @@ struct ModelBuilder {
 		//--------------------------------------------------------------
 		// 3. Constraints
 		//--------------------------------------------------------------
-		// Initial resource levels
+		// 3.0 Initial resource levels
 		for (int r = 0; r < m.R; ++r) {
 			int rid = m.maps.res_ids[r];
 			auto it = init.initial_resource_levels.find(rid);
@@ -111,7 +112,7 @@ struct ModelBuilder {
 				 '='});
 		}
 
-		// Dynamics
+		// 3.1 Dynamics
 		// L[r][T+1] - L[r][T] = (event deltas that land at boundary T)
 		for (int r = 0; r < m.R; ++r) {
 			for (int t = 0; t <= m.T; ++t) {
@@ -144,7 +145,7 @@ struct ModelBuilder {
 			}
 		}
 
-		// Envelope: min_r  <= L[r,t] <= max_r
+		// 3.2 Envelope: min_r  <= L[r,t] <= max_r
 		for (int r = 0; r < m.R; ++r) {
 			const auto &res = rd.resources[r];
 			for (int t = 0; t <= m.T + 1; ++t) {
@@ -153,7 +154,7 @@ struct ModelBuilder {
 			}
 		}
 
-		// No self-overlap
+		// 3.3 No self-overlap
 		for (int e = 0; e < m.E; ++e) {
 			const auto &ev = ed.events[e];
 			for (int t = 0; t < m.T; ++t) {
@@ -165,6 +166,98 @@ struct ModelBuilder {
 				}
 				if (!c.terms.empty()) {
 					m.constraints.push_back(std::move(c));
+				}
+			}
+		}
+
+		// --------------------------------------------------------------
+		// 3.4 Event order precedences (optional)
+		//
+		// Semantics per dependent event B:
+		//	Rule: antecedent A
+		//		- If delay is omitted: B starts require A to have finished (cutoff = duration(A)).
+		//		- If delay is present: B starts require A to have started at least delay ticks earlier.
+		//
+		//	one_time:
+		//		- false (default): per-start counting using prefix-sum constraints
+		//			sum_{tau<=t} xB[tau] <= sum_{tau<=t-cutoff} xA[tau]
+		//		- true: one-time gate
+		//			xB[t] <= sum_{tau<=t-cutoff} xA[tau]
+		// --------------------------------------------------------------
+		if (!init.event_order_precedences.empty()) {
+			std::unordered_map<int, int> id_to_index;
+			id_to_index.reserve(ed.events.size());
+
+			for (int e = 0; e < m.E; ++e) {
+				id_to_index[m.maps.evt_ids[e]] = e;
+			}
+
+			for (const auto &kv : init.event_order_precedences) {
+				const int dep_id = kv.first;
+				const auto &rules = kv.second;
+
+				auto itB = id_to_index.find(dep_id);
+				if (itB == id_to_index.end()) {
+					err = "ModelBuilder::build_formulation_A(..):  precedence dependent event_id not found: " +
+						  std::to_string(dep_id);
+					return m;
+				}
+				const int eB = itB->second;
+				const auto &xB = m.maps.x_vars[eB];
+
+				for (const auto &rule : rules) {
+					auto itA = id_to_index.find(rule.antecedent);
+					if (itA == id_to_index.end()) {
+						err = "ModelBuilder::build_formulation_A(..):  precedence antecedent event_id not found: " +
+							  std::to_string(rule.antecedent);
+						return m;
+					}
+					const int eA = itA->second;
+					const auto &xA = m.maps.x_vars[eA];
+
+					const int durA = ed.events[eA].duration;
+					const int cutoff = (rule.delay >= 0) ? rule.delay : durA;
+
+					if (rule.one_time) {
+						// One-time gate: each start of B at t requires at least one A start
+						// at or before (t - cutoff).
+						for (int t = 0; t < (int)xB.size(); ++t) {
+							LinearConstraint c;
+							c.sense = '<';
+							c.rhs = 0;
+
+							c.terms.push_back({xB[t], 1});
+
+							const int limit = t - cutoff;
+							for (int tau = 0; tau <= limit && tau < (int)xA.size(); ++tau) {
+								c.terms.push_back({xA[tau], -1});
+							}
+
+							m.constraints.push_back(std::move(c));
+						}
+					} else {
+						// Per-start counting: prefix sums.
+						// For each time t, total B starts up to t cannot exceed
+						// total A starts up to (t - cutoff).
+						for (int t = 0; t <= m.T; ++t) {
+							LinearConstraint c;
+							c.sense = '<';
+							c.rhs = 0;
+
+							for (int tau = 0; tau <= t && tau < (int)xB.size(); ++tau) {
+								c.terms.push_back({xB[tau], 1});
+							}
+
+							const int limit = t - cutoff;
+							for (int tau = 0; tau <= limit && tau < (int)xA.size(); ++tau) {
+								c.terms.push_back({xA[tau], -1});
+							}
+
+							if (!c.terms.empty()) {
+								m.constraints.push_back(std::move(c));
+							}
+						}
+					}
 				}
 			}
 		}

@@ -7,6 +7,7 @@
 #include <sstream>
 #include <cstdlib>
 #include <climits>
+#include <vector>
 #include "json11.hpp"
 #include "resource.hpp"
 #include "event.hpp"
@@ -18,9 +19,17 @@ public:
 	int simulation_duration = 0;  // seconds, >= 1
 	std::map<int, int> initial_resource_levels; // resource_id -> starting level
 												//
-	// Optional: if omitted, no extra restrictions beyond simulation horizon
-	// event_id -> list of forbidden [start, end) intervals in simulation time
+	// Optional: event_id -> list of forbidden [start, end) intervals in simulation time
 	std::map<int, std::vector<std::pair<int,int>>> event_time_restrictions;
+
+    // Optional: event_id -> list of order precedence rules that must be satisfied for this event's starts.
+    struct EventOrderPrecedence {
+        int antecedent = 0;  // event_id that must start earlier
+        int delay = -1;      // -1 means "must finish first"
+        bool one_time = false; // false = per-start counting, true = one-time gate
+    };
+    std::map<int, std::vector<EventOrderPrecedence>> event_order_precedences;
+
 	ProblemStatement() = default;
 
 	json11::Json to_json() const {
@@ -53,6 +62,37 @@ public:
 			}
 			obj["event_time_restrictions"] = etr_obj;
 		}
+
+		if (!event_order_precedences.empty()) {
+			Json::object eop_obj;
+
+			for (	const auto &kv : event_order_precedences) {
+					const int event_id = kv.first;
+					const auto &rules = kv.second;
+
+				Json::array parr;
+				parr.reserve(rules.size());
+
+				for (const auto &r : rules) {
+					Json::object robj{
+						{ "antecedent", r.antecedent }
+					};
+					if (r.delay >= 0) {
+						robj["delay"] = r.delay;
+					}
+					if (r.one_time) {
+						robj["one_time"] = true;
+					}
+					parr.push_back(robj);
+				}
+
+				eop_obj[std::to_string(event_id)] =
+					Json::object{{"precedences", parr}};
+			}
+
+			obj["event_order_precedences"] = eop_obj;
+		}
+
 		return obj;
 	}
 
@@ -202,16 +242,100 @@ public:
 			}
 		}
 
+		// Optional: event_order_precedences
+		std::map<int, std::vector<EventOrderPrecedence>> eop;
+
+		const auto j_eop = j["event_order_precedences"];
+		if (!j_eop.is_null()) {
+			if (!j_eop.is_object()) {
+				err = "ProblemStatement::from_json(..):  event_order_precedences must be an object";
+				return false;
+			}
+
+			for (const auto &kv : j_eop.object_items()) {
+				const std::string &k = kv.first;
+				const Json &v = kv.second;
+
+				char *end = nullptr;
+				long eid_long = std::strtol(k.c_str(), &end, 10);
+				if (k.empty() || end != k.c_str() + k.size()) {
+					err = "ProblemStatement::from_json(..):  event_order_precedences key not integer: '" + k + "'";
+					return false;
+				}
+				if (eid_long < INT_MIN || eid_long > INT_MAX) {
+					err = "ProblemStatement::from_json(..):  event_order_precedences key out of range: '" + k + "'";
+					return false;
+				}
+				int dependent_id = static_cast<int>(eid_long);
+
+				if (!v.is_object()) {
+					err = "ProblemStatement::from_json(..):  event_order_precedences[" + k + "] must be an object";
+					return false;
+				}
+
+				const auto j_rules = v["precedences"];
+				if (!j_rules.is_array()) {
+					err = "ProblemStatement::from_json(..):  event_order_precedences[" + k + "].precedences must be an array";
+					return false;
+				}
+
+				std::vector<EventOrderPrecedence> rules;
+				rules.reserve(j_rules.array_items().size());
+
+				for (const auto &rj : j_rules.array_items()) {
+					if (!rj.is_object()) {
+						err = "ProblemStatement::from_json(..):  precedences entries must be objects";
+						return false;
+					}
+
+					const auto j_ant = rj["antecedent"];
+					if (!j_ant.is_number()) {
+						err = "ProblemStatement::from_json(..):  precedence missing/invalid antecedent";
+						return false;
+					}
+					int antecedent_id = j_ant.int_value();
+
+					int delay = -1;
+					const auto j_delay = rj["delay"];
+					if (!j_delay.is_null()) {
+						if (!j_delay.is_number()) {
+							err = "ProblemStatement::from_json(..):  precedence delay must be an integer";
+							return false;
+						}
+						delay = j_delay.int_value();
+						if (delay < 0) {
+							err = "ProblemStatement::from_json(..):  precedence delay must be >= 0";
+							return false;
+						}
+					}
+
+					bool one_time = false;
+					const auto j_ot = rj["one_time"];
+					if (!j_ot.is_null()) {
+						if (!j_ot.is_bool()) {
+							err = "ProblemStatement::from_json(..):  precedence one_time must be boolean";
+							return false;
+						}
+						one_time = j_ot.bool_value();
+					}
+
+					rules.push_back(EventOrderPrecedence{antecedent_id, delay, one_time});
+				}
+
+				eop[dependent_id] = std::move(rules);
+			}
+		}
+
 		ProblemStatement ps;
 		ps.resource_dictionary = std::move(rd);
 		ps.event_dictionary = std::move(ed);
 		ps.simulation_duration = sim_dur;
 		ps.initial_resource_levels = std::move(levels);
 		ps.event_time_restrictions = std::move(etr);
+		ps.event_order_precedences = std::move(eop);
 
 		out = std::move(ps);
 		return true;
-
 	}
 
 	bool load_from_file(const std::string &path, std::string &err) {

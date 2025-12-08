@@ -1,0 +1,103 @@
+{
+  "event_dictionary": {
+    "events": [
+      {
+        "duration": 6,
+        "id": 1,
+        "name": "Wash Clothes",
+        "resource_use": {
+          "3": [ -1, 0, 0, 0, 0, 0, 0 ],
+          "4": [ 0, 0, 0, 0, 0, 0, 1 ]
+        },
+        "utility": 0
+      },
+      {
+        "duration": 3,
+        "id": 2,
+        "name": "Dry Clothes",
+        "resource_use": {
+          "4": [ -1, 0, 0, 0 ],
+          "5": [ 0, 0, 0, 1 ]
+        },
+        "utility": 100
+      }
+    ]
+  },
+  "event_order_precedences": {
+    "2": {
+      "precedences": [
+        {
+          "antecedent": 1,
+          "delay": 9,
+          "one_time": false
+        }
+      ]
+    }
+  },
+  "event_time_restrictions": {
+    "2": {
+      "forbidden_run_intervals": [
+        [ 0, 0 ]
+      ]
+    }
+  },
+  "initial_resource_levels": {
+    "3": 5,
+    "4": 0,
+    "5": 0
+  },
+  "resource_dictionary": {
+    "resources": [
+      {
+        "id": 3,
+        "max": 100,
+        "min": 0,
+        "name": "Dirty Clothes"
+      },
+      {
+        "id": 4,
+        "max": 100,
+        "min": 0,
+        "name": "Wet Clothes"
+      },
+      {
+        "id": 5,
+        "max": 100,
+        "min": 0,
+        "name": "Dry Clothes"
+      }
+    ]
+  },
+  "simulation_duration": 15,
+  "solution": {
+    "event_timeline": {
+      "simulation_duration": 15,
+      "starts": [
+        [ 1 ],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [ 2 ],
+        [],
+        [],
+        [],
+        [],
+        []
+      ]
+    },
+    "objective": 100,
+    "resource_timeline": {
+      "levels": {
+        "3": [ 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4 ],
+        "4": [ 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0 ],
+        "5": [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1 ]
+      },
+      "simulation_duration": 15
+    }
+  }
+}
