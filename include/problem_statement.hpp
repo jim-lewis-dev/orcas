@@ -23,12 +23,7 @@ public:
 	std::map<int, std::vector<std::pair<int,int>>> event_time_restrictions;
 
     // Optional: event_id -> list of order precedence rules that must be satisfied for this event's starts.
-    struct EventOrderPrecedence {
-        int antecedent = 0;  // event_id that must start earlier
-        int delay = -1;      // -1 means "must finish first"
-        bool one_time = false; // false = per-start counting, true = one-time gate
-    };
-    std::map<int, std::vector<EventOrderPrecedence>> event_order_precedences;
+    std::map<int, std::vector<EventOrderPrecedenceRule>> event_order_precedences;
 
 	ProblemStatement() = default;
 
@@ -243,7 +238,7 @@ public:
 		}
 
 		// Optional: event_order_precedences
-		std::map<int, std::vector<EventOrderPrecedence>> eop;
+		std::map<int, std::vector<EventOrderPrecedenceRule>> eop;
 
 		const auto j_eop = j["event_order_precedences"];
 		if (!j_eop.is_null()) {
@@ -279,7 +274,7 @@ public:
 					return false;
 				}
 
-				std::vector<EventOrderPrecedence> rules;
+				std::vector<EventOrderPrecedenceRule> rules;
 				rules.reserve(j_rules.array_items().size());
 
 				for (const auto &rj : j_rules.array_items()) {
@@ -319,7 +314,7 @@ public:
 						one_time = j_ot.bool_value();
 					}
 
-					rules.push_back(EventOrderPrecedence{antecedent_id, delay, one_time});
+					rules.push_back(EventOrderPrecedenceRule{antecedent_id, delay, one_time});
 				}
 
 				eop[dependent_id] = std::move(rules);

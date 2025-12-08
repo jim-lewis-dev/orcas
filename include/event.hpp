@@ -254,6 +254,16 @@ public:
 	}
 };
 
+// Optional precedence rule for validating schedules and building formulations.
+//	delay semantics:
+//		- delay >= 0: measured from START of antecedent
+//		- delay == -1: means "antecedent must finish first"
+struct EventOrderPrecedenceRule {
+	int antecedent = 0;		// event_id that must happen first
+	int delay = -1;			// -1 => must finish first; otherwise >= 0
+	bool one_time = false;	// false => per-start counting; true => one-time gate
+};
+
 class EventTimeline {
 public:
 	// simulation_duration = number of discrete intervals (0..T-1).
@@ -395,8 +405,8 @@ public:
 	// Additional validation against optional time restrictions.
 	// Rule: any scheduled interval [t, t+duration) must NOT overlap any forbidden [a,b).
 	bool is_valid(const EventDictionary &ed,
-              const std::map<int, std::vector<std::pair<int,int>>> &event_time_restrictions,
-              std::string &err) const
+			  const std::map<int, std::vector<std::pair<int,int>>> &event_time_restrictions,
+			  std::string &err) const
 	{
 		if (!is_valid(ed, err)) {
 			return false;
@@ -433,6 +443,153 @@ public:
 						return false;
 					}
 				}
+			}
+		}
+		return true;
+	}
+	// Additional validation against optional order precedences.
+	//
+	// Map key is dependent event_id.
+	//
+	// Semantics:
+	//	cutoff = (rule.delay >= 0) ? rule.delay : duration(antecedent)
+	//
+	//	one_time == false (default):
+	//		For every time t: count_B_starts(<=t) <= count_A_starts(<= t - cutoff)
+	//
+	//	one_time == true:
+	//		For every B start at time t: there exists an A start at time <= t - cutoff
+	//
+	bool is_valid(	const EventDictionary &ed,
+					const std::map<int, std::vector<EventOrderPrecedenceRule>> &event_order_precedences,
+					std::string &err) const
+	{
+		if (!is_valid(ed, err)) {
+			return false;
+		}
+
+		// Build quick lookups: event id -> duration
+		std::unordered_map<int,int> dur;
+		dur.reserve(ed.events.size());
+		for (const auto &e : ed.events) {
+			dur.emplace(e.id, e.duration);
+		}
+
+		// Build start times per event id
+		std::unordered_map<int, std::vector<int>> starts_by_event;
+		starts_by_event.reserve(dur.size());
+
+		for (int t = 0; t < simulation_duration; ++t) {
+			for (int id : starts[static_cast<size_t>(t)]) {
+				starts_by_event[id].push_back(t);
+			}
+		}
+
+		// Prefix cache per event for fast counting checks
+		std::unordered_map<int, std::vector<int>> prefix_by_event;
+		prefix_by_event.reserve(dur.size());
+
+		auto get_prefix = [&](int event_id) -> const std::vector<int>& {
+			auto it = prefix_by_event.find(event_id);
+			if (it != prefix_by_event.end()) {
+				return it->second;
+			}
+
+			std::vector<int> pref(simulation_duration, 0);
+			auto sit = starts_by_event.find(event_id);
+			if (sit != starts_by_event.end()) {
+				for (int t : sit->second) {
+					if (0 <= t && t < simulation_duration) {
+						pref[static_cast<size_t>(t)] += 1;
+					}
+				}
+			}
+
+			for (int t = 1; t < simulation_duration; ++t) {
+				pref[static_cast<size_t>(t)] += pref[static_cast<size_t>(t - 1)];
+			}
+
+			auto ins = prefix_by_event.emplace(event_id, std::move(pref));
+			return ins.first->second;
+		};
+
+		for (const auto &kv : event_order_precedences) {
+			const int dep_id = kv.first;
+			const auto &rules = kv.second;
+
+			if (!dur.count(dep_id)) {
+				err = "EventTimeline::is_valid(..):  precedence dependent event id " +
+						std::to_string(dep_id) + " not found in EventDictionary";
+				return false;
+			}
+
+			const auto &prefB = get_prefix(dep_id);
+
+			for (const auto &rule : rules) {
+				const int ant_id = rule.antecedent;
+
+				if (!dur.count(ant_id)) {
+					err = "EventTimeline::is_valid(..):  precedence antecedent event id " +
+							std::to_string(ant_id) + " not found in EventDictionary";
+					return false;
+				}
+
+				const int durA = dur[ant_id];
+				const int cutoff = (rule.delay >= 0) ? rule.delay : durA;
+
+				const auto &prefA = get_prefix(ant_id);
+
+				if (rule.one_time) {
+					// Each individual B start must have at least one qualifying A start.
+					auto sb_it = starts_by_event.find(dep_id);
+					if (sb_it != starts_by_event.end()) {
+						for (int tB : sb_it->second) {
+							const int limit = tB - cutoff;
+							const int a_count = (limit >= 0) ? prefA[static_cast<size_t>(limit)] : 0;
+							if (a_count == 0) {
+								err = "EventTimeline::is_valid(..):  precedence one_time violated: event " +
+										std::to_string(dep_id) + " starts at t=" + std::to_string(tB) +
+										" but antecedent " + std::to_string(ant_id) +
+										" has no start <= t-" + std::to_string(cutoff);
+								return false;
+							}
+						}
+					}
+				} else {
+					// Per-start counting version via prefix sums.
+					for (int t = 0; t < simulation_duration; ++t) {
+						const int b_count = prefB[static_cast<size_t>(t)];
+						const int limit = t - cutoff;
+						const int a_count = (limit >= 0) ? prefA[static_cast<size_t>(limit)] : 0;
+
+						if (b_count > a_count) {
+							err = "EventTimeline::is_valid(..):  precedence counting violated: event " +
+									std::to_string(dep_id) + " has " + std::to_string(b_count) +
+									" starts by t=" + std::to_string(t) +
+									" but antecedent " + std::to_string(ant_id) +
+									" has only " + std::to_string(a_count) +
+									" starts by t-" + std::to_string(cutoff);
+							return false;
+						}
+					}
+				}
+			}
+		}
+
+		return true;
+	}
+
+	bool is_valid(	const EventDictionary &ed,
+					const std::map<int, std::vector<std::pair<int,int>>> &event_time_restrictions,
+					const std::map<int, std::vector<EventOrderPrecedenceRule>> &event_order_precedences,
+					std::string &err) const
+	{
+		if (!is_valid(ed, event_time_restrictions, err)) {
+			return false;
+		}
+		if (!event_order_precedences.empty()) {
+			if (!is_valid(ed, event_order_precedences, err)) {
+				return false;
 			}
 		}
 		return true;
