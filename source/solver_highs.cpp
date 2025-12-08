@@ -21,6 +21,7 @@ bool HighsBackend::Solve(	const NeutralModel &model,
 		return false;
 	}
 
+	// Create HiGHS solver via OR-Tools factory.
 	std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("HIGHS"));
 	if (!solver) {
 		err = "HiGHS solver not available in this OR-Tools build";
