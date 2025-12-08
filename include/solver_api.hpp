@@ -11,7 +11,7 @@
 // 1. Core Solver API Definitions
 //---------------------------------------------------------------------
 
-enum class SolverBackend { CP_SAT, CBC, HIGHS , GLPK };
+enum class SolverBackend { CP_SAT, CBC, HIGHS , GLPK, SCIP };
 
 struct SolveOptions {
 	SolverBackend backend = SolverBackend::CP_SAT;

@@ -20,13 +20,13 @@ static void print_usage(const char *prog) {
 		<< "Usage: " << prog << " PROBLEM_DIR [options]\n"
 		<< "\n"
 		<< "Options:\n"
-		<< "  --backend cp_sat|cbc|highs|glpk     Select solver backend (default: cp_sat)\n"
-		<< "  --threads N                         Override solver threads (0 = default)\n"
-		<< "  --time-limit S                      Time limit in seconds (0 = unlimited)\n"
-		<< "  --log-search                        Enable CP-SAT search progress logging\n"
-		<< "  --log-subsolver                     Enable CP-SAT subsolver statistics\n"
-		<< "  --log-stdout                        Route solver logs to stdout\n"
-		<< "  -h, --help                          Show this help\n";
+		<< "  --backend cp_sat|cbc|highs|glpk|scip     Select solver backend (default: cp_sat)\n"
+		<< "  --threads N                              Override solver threads (0 = default)\n"
+		<< "  --time-limit S                           Time limit in seconds (0 = unlimited)\n"
+		<< "  --log-search                             Enable CP-SAT search progress logging\n"
+		<< "  --log-subsolver                          Enable CP-SAT subsolver statistics\n"
+		<< "  --log-stdout                             Route solver logs to stdout\n"
+		<< "  -h, --help                               Show this help\n";
 }
 
 static bool parse_backend(const std::string &s, SolverBackend &out) {
@@ -44,6 +44,10 @@ static bool parse_backend(const std::string &s, SolverBackend &out) {
 	}
 	if (s == "glpk" || s == "GLPK") {
 		out = SolverBackend::GLPK;
+		return true;
+	}
+	if (s == "scip" || s == "SCIP") {
+		out = SolverBackend::SCIP;
 		return true;
 	}
 	return false;
@@ -222,6 +226,7 @@ int main(int argc, char** argv) {
 			case SolverBackend::CBC:	return "cbc";
 			case SolverBackend::HIGHS:	return "highs";
 			case SolverBackend::GLPK:	return "glpk";
+			case SolverBackend::SCIP:	return "scip";
 		}
 		return "unknown";
 	};
