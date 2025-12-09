@@ -94,4 +94,3 @@ public:
 std::unique_ptr<ISolverBackend> make_solver(SolverBackend backend);
 
 #endif
-

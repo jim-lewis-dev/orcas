@@ -12,7 +12,6 @@
 #include "formulation_builder.hpp"
 #include "json_pretty.hpp"
 
-namespace fs = std::filesystem;
 using json11::Json;
 
 static void print_usage(const char *prog) {
@@ -60,7 +59,7 @@ int main(int argc, char** argv) {
 	}
 
 	SolveOptions opts; // defaults to CP_SAT
-	fs::path dir;
+	std::filesystem::path dir;
 	bool dir_set = false;
 
 	// Minimal flag parser:
@@ -164,7 +163,7 @@ int main(int argc, char** argv) {
 		// Non-flag: treat as PROBLEM_DIR (first one wins)
 		if (!a.empty() && a[0] != '-') {
 			if (!dir_set) {
-				dir = fs::path(a);
+				dir = std::filesystem::path(a);
 				dir_set = true;
 				continue;
 			} else {
@@ -191,12 +190,12 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 
-	if (!fs::exists(dir) || !fs::is_directory(dir)) {
+	if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir)) {
 		std::cerr << "Error: not a directory: " << dir << "\n";
 		return 2;
 	}
 
-	const fs::path problem_statement_path = dir / "problem_statement.json";
+	const std::filesystem::path problem_statement_path = dir / "problem_statement.json";
 
 	// Load full problem spec from problem_statement.json
 	std::string err;
@@ -401,4 +400,3 @@ int main(int argc, char** argv) {
 
 	return 0;
 }
-

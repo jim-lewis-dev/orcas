@@ -1,7 +1,6 @@
 #ifndef SOLVER_CP_SAT_HPP
 #define SOLVER_CP_SAT_HPP
 
-#include <memory>
 #include <string>
 #include "solver_api.hpp"
 
