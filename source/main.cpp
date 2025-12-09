@@ -316,7 +316,14 @@ int main(int argc, char** argv) {
 	// Validate EventTimeline against EventDictionary (+ optional restrictions/precedences)
 	{
 		std::string verr;
-		bool ok = et.is_valid(ed, init.event_time_restrictions, init.event_order_precedences, verr);
+		bool ok = et.is_valid(
+								ed,
+								init.event_time_restrictions,
+								init.event_order_precedences,
+								init.event_maximum_occurrences,
+								init.event_minimum_occurrences,
+								verr
+		);
 
 		if (!ok) {
 			std::cerr << "!! Solver produced INVALID event timeline: " << verr << "\n";

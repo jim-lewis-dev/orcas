@@ -18,12 +18,18 @@ public:
 	EventDictionary event_dictionary;
 	int simulation_duration = 0;  // seconds, >= 1
 	std::map<int, int> initial_resource_levels; // resource_id -> starting level
-												//
+
+	// Optional: event_id -> max number of starts allowed; if omitted for an event, it is unlimited
+	std::map<int, int> event_maximum_occurrences;
+
+	// Optional: event_id -> min number of starts allowed; if omitted for an event, it is zero
+	std::map<int, int> event_minimum_occurrences;
+
 	// Optional: event_id -> list of forbidden [start, end) intervals in simulation time
 	std::map<int, std::vector<std::pair<int,int>>> event_time_restrictions;
 
-    // Optional: event_id -> list of order precedence rules that must be satisfied for this event's starts.
-    std::map<int, std::vector<EventOrderPrecedenceRule>> event_order_precedences;
+	// Optional: event_id -> list of order precedence rules that must be satisfied for this event's starts
+	std::map<int, std::vector<EventOrderPrecedenceRule>> event_order_precedences;
 
 	ProblemStatement() = default;
 
@@ -39,6 +45,22 @@ public:
 			{"simulation_duration",  simulation_duration},
 			{"initial_resource_levels", levels_obj}
 		};
+
+		if (!event_minimum_occurrences.empty()) {
+			Json::object emin_obj;
+			for (const auto &kv : event_minimum_occurrences) {
+				emin_obj[std::to_string(kv.first)] = kv.second;
+			}
+			obj["event_minimum_occurrences"] = emin_obj;
+		}
+
+		if (!event_maximum_occurrences.empty()) {
+			Json::object emo_obj;
+			for (const auto &kv : event_maximum_occurrences) {
+				emo_obj[std::to_string(kv.first)] = kv.second;
+			}
+			obj["event_maximum_occurrences"] = emo_obj;
+		}
 
 		if (!event_time_restrictions.empty()) {
 			Json::object etr_obj;
@@ -163,6 +185,82 @@ public:
 				return false;
 			}
 			levels[static_cast<int>(rk)] = v.int_value();
+		}
+
+		// Optional: event_minimum_occurrences
+		std::map<int,int> emin;
+
+		const auto j_emin = j["event_minimum_occurrences"];
+		if (!j_emin.is_null()) {
+			if (!j_emin.is_object()) {
+				err = "ProblemStatement::from_json(..):  event_minimum_occurrences must be an object";
+				return false;
+			}
+
+			for (const auto &kv : j_emin.object_items()) {
+				const std::string &k = kv.first;
+				const Json &v = kv.second;
+
+				char *end = nullptr;
+				long eid_long = std::strtol(k.c_str(), &end, 10);
+				if (k.empty() || end != k.c_str() + k.size()) {
+					err = "ProblemStatement::from_json(..):  event_minimum_occurrences key not integer: '" + k + "'";
+					return false;
+				}
+				if (eid_long < INT_MIN || eid_long > INT_MAX) {
+					err = "ProblemStatement::from_json(..):  event_minimum_occurrences key out of range: '" + k + "'";
+					return false;
+				}
+				if (!v.is_number()) {
+					err = "ProblemStatement::from_json(..):  event_minimum_occurrences[" + k + "] not an integer";
+					return false;
+				}
+				int min_req = v.int_value();
+				if (min_req < 0) {
+					err = "ProblemStatement::from_json(..):  event_minimum_occurrences[" + k + "] must be >= 0";
+					return false;
+				}
+				emin[static_cast<int>(eid_long)] = min_req;
+			}
+		}
+
+		// Optional: event_maximum_occurrences
+		std::map<int,int> emo;
+
+		const auto j_emo = j["event_maximum_occurrences"];
+		if (!j_emo.is_null()) {
+			if (!j_emo.is_object()) {
+				err = "ProblemStatement::from_json(..):  event_maximum_occurrences must be an object";
+				return false;
+			}
+
+			for (const auto &kv : j_emo.object_items()) {
+				const std::string &k = kv.first;
+				const Json &v = kv.second;
+
+				char *end = nullptr;
+				long eid_long = std::strtol(k.c_str(), &end, 10);
+				if (k.empty() || end != k.c_str() + k.size()) {
+					err = "ProblemStatement::from_json(..):  event_maximum_occurrences key not integer: '" + k + "'";
+					return false;
+				}
+				if (eid_long < INT_MIN || eid_long > INT_MAX) {
+					err = "ProblemStatement::from_json(..):  event_maximum_occurrences key out of range: '" + k + "'";
+					return false;
+				}
+				if (!v.is_number()) {
+					err = "ProblemStatement::from_json(..):  event_maximum_occurrences[" + k + "] not an integer";
+					return false;
+				}
+
+				int cap = v.int_value();
+				if (cap < 0) {
+					err = "ProblemStatement::from_json(..):  event_maximum_occurrences[" + k + "] must be >= 0";
+					return false;
+				}
+
+				emo[static_cast<int>(eid_long)] = cap;
+			}
 		}
 
 		// Optional: event_time_restrictions
@@ -326,6 +424,8 @@ public:
 		ps.event_dictionary = std::move(ed);
 		ps.simulation_duration = sim_dur;
 		ps.initial_resource_levels = std::move(levels);
+		ps.event_maximum_occurrences = std::move(emo);
+		ps.event_minimum_occurrences = std::move(emin);
 		ps.event_time_restrictions = std::move(etr);
 		ps.event_order_precedences = std::move(eop);
 

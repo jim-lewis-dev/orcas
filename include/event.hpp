@@ -268,7 +268,6 @@ class EventTimeline {
 public:
 	// simulation_duration = number of discrete intervals (0..T-1).
 	// starts[t] = events whose interval [t, t+duration) lies within [0, T).
-
 	int simulation_duration = 0;
 	std::vector<std::vector<int>> starts;
 
@@ -338,21 +337,39 @@ public:
 		return true;
 	}
 
-	// Validation against an EventDictionary
-	// On first violation, returns false and sets err with a precise message.
-	bool is_valid(const EventDictionary &ed, std::string &err) const {
-		// Build a quick lookup: event id -> duration
+	bool is_valid(const EventDictionary &ed,
+				  const std::map<int, std::vector<std::pair<int,int>>> &event_time_restrictions,
+				  const std::map<int, std::vector<EventOrderPrecedenceRule>> &event_order_precedences,
+				  const std::map<int,int> &event_maximum_occurrences,
+				  const std::map<int,int> &event_minimum_occurrences,
+				  std::string &err) const
+	{
+		validation_ctx ctx;
+		if (!validate_base(ed, ctx, err)) { return false; }
+		if (!validate_time_restrictions(ctx, event_time_restrictions, err)) { return false; }
+		if (!validate_max_occurrences(ctx, event_maximum_occurrences, err)) { return false; }
+		if (!validate_min_occurrences(ctx, event_minimum_occurrences, err)) { return false; }
+		if (!validate_precedences(ctx, event_order_precedences, err)) { return false; }
+		return true;
+	}
+
+private:
+	struct validation_ctx {
 		std::unordered_map<int,int> dur;
-		dur.reserve(ed.events.size());
+	};
+
+	bool validate_base(const EventDictionary &ed, validation_ctx &ctx, std::string &err) const {
+		ctx.dur.clear();
+		ctx.dur.reserve(ed.events.size());
 		for (const auto &e : ed.events) {
-			dur.emplace(e.id, e.duration);
+			ctx.dur.emplace(e.id, e.duration);
 		}
 
 		// Rule 1: all referenced events must exist
 		for (int t = 0; t < simulation_duration; ++t) {
 			for (int id : starts[static_cast<size_t>(t)]) {
-				if (!dur.count(id)) {
-					err = "EventTimeline::is_valid(..):  unknown event id " + std::to_string(id) + " at t=" + std::to_string(t);
+				if (!ctx.dur.count(id)) {
+					err = "EventTimeline::validate_base(..):  unknown event id " + std::to_string(id) + " at t=" + std::to_string(t);
 					return false;
 				}
 			}
@@ -360,86 +377,80 @@ public:
 
 		// Rule 2: same event may not overlap itself
 		// Track when each event becomes available again.
-		std::unordered_map<int,int> next_ok_time; // default 0 if absent
-		next_ok_time.reserve(dur.size());
+		std::unordered_map<int,int> next_ok_time;
+		next_ok_time.reserve(ctx.dur.size());
 
 		for (int t = 0; t < simulation_duration; ++t) {
-			// Optional: detect duplicate scheduling of the same event at the same time
+			// Detect duplicate scheduling of the same event at the same time
 			std::unordered_set<int> seen;
 			seen.reserve(starts[static_cast<size_t>(t)].size());
 
 			for (int id : starts[static_cast<size_t>(t)]) {
 				if (!seen.insert(id).second) {
-					err = "EventTimeline::is_valid(..):  event id " + std::to_string(id) + " scheduled twice at t=" + std::to_string(t);
+					err = "EventTimeline::validate_base(..):  event id " + std::to_string(id) + " scheduled twice at t=" + std::to_string(t);
 					return false;
 				}
 
-				int d = dur[id];
-				// duration validity (defensive; Event already enforces >=1)
+				int d = ctx.dur[id];
 				if (d <= 0) {
-					err = "EventTimeline::is_valid(..):  event id " + std::to_string(id) + " has non-positive duration " + std::to_string(d);
+					err = "EventTimeline::validate_base(..):  event id " + std::to_string(id) + " has non-positive duration " + std::to_string(d);
 					return false;
 				}
 
 				auto it = next_ok_time.find(id);
 				int ok = (it == next_ok_time.end()) ? 0 : it->second;
 				if (t < ok) {
-					err = "EventTimeline::is_valid(..):  event id " + std::to_string(id) + " starts at t=" + std::to_string(t)
-						+ " before it completes at t=" + std::to_string(ok);
+					err = "EventTimeline::validate_base(..):  event id " +
+						  std::to_string(id) + " starts at t=" +
+						  std::to_string(t) + " before it completes at t=" +
+						  std::to_string(ok);
 					return false;
 				}
 
 				// Rule 3: must complete by end of simulation
 				if (t + d > simulation_duration) {
-					err = "EventTimeline::is_valid(..):  event id " + std::to_string(id) + " at t=" + std::to_string(t)
-						+ " with duration " + std::to_string(d)
-						+ " exceeds simulation end " + std::to_string(simulation_duration);
+					err = "EventTimeline::validate_base(..):  event id " +
+						  std::to_string(id) + " at t=" + std::to_string(t) +
+						  " with duration " + std::to_string(d) +
+						  " exceeds simulation end " +
+						  std::to_string(simulation_duration);
 					return false;
 				}
+
 				next_ok_time[id] = t + d;
 			}
 		}
+
 		return true;
 	}
 
-	// Additional validation against optional time restrictions.
-	// Rule: any scheduled interval [t, t+duration) must NOT overlap any forbidden [a,b).
-	bool is_valid(const EventDictionary &ed,
-			  const std::map<int, std::vector<std::pair<int,int>>> &event_time_restrictions,
-			  std::string &err) const
+	bool validate_time_restrictions(const validation_ctx &ctx,
+									const std::map<int, std::vector<std::pair<int,int>>> &event_time_restrictions,
+									std::string &err) const
 	{
-		if (!is_valid(ed, err)) {
-			return false;
-		}
-
-		// Build duration lookup
-		std::unordered_map<int,int> dur;
-		dur.reserve(ed.events.size());
-		for (const auto &e : ed.events) {
-			dur.emplace(e.id, e.duration);
+		if (event_time_restrictions.empty()) {
+			return true;
 		}
 
 		for (int t = 0; t < simulation_duration; ++t) {
 			for (int id : starts[static_cast<size_t>(t)]) {
-				auto dit = dur.find(id);
-				if (dit == dur.end()) continue; // defensive; base check already ensures existence
-				int d = dit->second;
-
 				auto rit = event_time_restrictions.find(id);
 				if (rit == event_time_restrictions.end()) continue;
 
+				int d = ctx.dur.at(id);
 				int start_t = t;
 				int end_t = t + d;
 
 				for (const auto &iv : rit->second) {
 					int a = iv.first;
 					int b = iv.second;
-
 					// overlap test for half-open intervals
 					if (start_t < b && a < end_t) {
-						err = "EventTimeline::is_valid(..):  event id " + std::to_string(id) +
-							" starts at t=" + std::to_string(t) +
-							" overlaps forbidden interval [" + std::to_string(a) + "," + std::to_string(b) + "]";
+						err = "EventTimeline::validate_time_restrictions(..):  event id " +
+							  std::to_string(id) + " starts at t=" +
+							  std::to_string(t) +
+							  " overlaps forbidden interval [" +
+							  std::to_string(a) + "," + std::to_string(b) + "]";
 						return false;
 					}
 				}
@@ -447,37 +458,108 @@ public:
 		}
 		return true;
 	}
-	// Additional validation against optional order precedences.
-	//
-	// Map key is dependent event_id.
-	//
-	// Semantics:
-	//	cutoff = (rule.delay >= 0) ? rule.delay : duration(antecedent)
-	//
-	//	one_time == false (default):
-	//		For every time t: count_B_starts(<=t) <= count_A_starts(<= t - cutoff)
-	//
-	//	one_time == true:
-	//		For every B start at time t: there exists an A start at time <= t - cutoff
-	//
-	bool is_valid(	const EventDictionary &ed,
-					const std::map<int, std::vector<EventOrderPrecedenceRule>> &event_order_precedences,
-					std::string &err) const
-	{
-		if (!is_valid(ed, err)) {
-			return false;
+
+	bool validate_max_occurrences(const validation_ctx &ctx, const std::map<int,int> &event_maximum_occurrences, std::string &err) const {
+		if (event_maximum_occurrences.empty()) {
+			return true;
 		}
 
-		// Build quick lookups: event id -> duration
-		std::unordered_map<int,int> dur;
-		dur.reserve(ed.events.size());
-		for (const auto &e : ed.events) {
-			dur.emplace(e.id, e.duration);
+		std::unordered_map<int,int> count;
+		count.reserve(event_maximum_occurrences.size());
+
+		for (int t = 0; t < simulation_duration; ++t) {
+			for (int id : starts[static_cast<size_t>(t)]) {
+				count[id] += 1;
+			}
+		}
+
+		for (const auto &kv : event_maximum_occurrences) {
+			int eid = kv.first;
+			int cap = kv.second;
+
+			if (!ctx.dur.count(eid)) {
+				err = "EventTimeline::validate_max_occurrences(..):  event_maximum_occurrences refers to unknown event id " +
+					  std::to_string(eid);
+				return false;
+			}
+
+			if (cap < 0) {
+				err = "EventTimeline::validate_max_occurrences(..):  event_maximum_occurrences cap must be >= 0 for event id " +
+					  std::to_string(eid);
+				return false;
+			}
+
+			int used = 0;
+			auto it = count.find(eid);
+			if (it != count.end()) used = it->second;
+
+			if (used > cap) {
+				err = "EventTimeline::validate_max_occurrences(..):  event id " +
+					  std::to_string(eid) + " exceeds max occurrences: used " +
+					  std::to_string(used) + " > cap " + std::to_string(cap);
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	bool validate_min_occurrences(const validation_ctx &ctx, const std::map<int,int> &event_minimum_occurrences, std::string &err) const {
+		if (event_minimum_occurrences.empty()) {
+			return true;
+		}
+
+		std::unordered_map<int,int> count;
+		count.reserve(event_minimum_occurrences.size());
+
+		for (int t = 0; t < simulation_duration; ++t) {
+			for (int id : starts[static_cast<size_t>(t)]) {
+				count[id] += 1;
+			}
+		}
+
+		for (const auto &kv : event_minimum_occurrences) {
+			int eid = kv.first;
+			int min_req = kv.second;
+
+			if (!ctx.dur.count(eid)) {
+				err = "EventTimeline::validate_min_occurrences(..):  event_minimum_occurrences refers to unknown event id " +
+					  std::to_string(eid);
+				return false;
+			}
+
+			if (min_req < 0) {
+				err = "EventTimeline::validate_min_occurrences(..):  event_minimum_occurrences min must be >= 0 for event id " +
+					  std::to_string(eid);
+				return false;
+			}
+
+			int used = 0;
+			auto it = count.find(eid);
+			if (it != count.end()) used = it->second;
+
+			if (used < min_req) {
+				err = "EventTimeline::validate_min_occurrences(..):  event id " +
+					  std::to_string(eid) + " below min occurrences: used " +
+					  std::to_string(used) + " < min " + std::to_string(min_req);
+				return false;
+			}
+		}
+
+		return true;
+
+	  }
+	bool validate_precedences(const validation_ctx &ctx,
+							  const std::map<int, std::vector<EventOrderPrecedenceRule>> &event_order_precedences,
+							  std::string &err) const
+	{
+		if (event_order_precedences.empty()) {
+			return true;
 		}
 
 		// Build start times per event id
 		std::unordered_map<int, std::vector<int>> starts_by_event;
-		starts_by_event.reserve(dur.size());
+		starts_by_event.reserve(ctx.dur.size());
 
 		for (int t = 0; t < simulation_duration; ++t) {
 			for (int id : starts[static_cast<size_t>(t)]) {
@@ -487,7 +569,7 @@ public:
 
 		// Prefix cache per event for fast counting checks
 		std::unordered_map<int, std::vector<int>> prefix_by_event;
-		prefix_by_event.reserve(dur.size());
+		prefix_by_event.reserve(ctx.dur.size());
 
 		auto get_prefix = [&](int event_id) -> const std::vector<int>& {
 			auto it = prefix_by_event.find(event_id);
@@ -517,9 +599,9 @@ public:
 			const int dep_id = kv.first;
 			const auto &rules = kv.second;
 
-			if (!dur.count(dep_id)) {
-				err = "EventTimeline::is_valid(..):  precedence dependent event id " +
-						std::to_string(dep_id) + " not found in EventDictionary";
+			if (!ctx.dur.count(dep_id)) {
+				err = "EventTimeline::validate_precedences(..):  precedence dependent event id " +
+					  std::to_string(dep_id) + " not found in EventDictionary";
 				return false;
 			}
 
@@ -528,47 +610,45 @@ public:
 			for (const auto &rule : rules) {
 				const int ant_id = rule.antecedent;
 
-				if (!dur.count(ant_id)) {
-					err = "EventTimeline::is_valid(..):  precedence antecedent event id " +
-							std::to_string(ant_id) + " not found in EventDictionary";
+				if (!ctx.dur.count(ant_id)) {
+					err = "EventTimeline::validate_precedences(..):  precedence antecedent event id " +
+						  std::to_string(ant_id) + " not found in EventDictionary";
 					return false;
 				}
 
-				const int durA = dur[ant_id];
+				const int durA = ctx.dur.at(ant_id);
 				const int cutoff = (rule.delay >= 0) ? rule.delay : durA;
 
 				const auto &prefA = get_prefix(ant_id);
 
 				if (rule.one_time) {
-					// Each individual B start must have at least one qualifying A start.
 					auto sb_it = starts_by_event.find(dep_id);
 					if (sb_it != starts_by_event.end()) {
 						for (int tB : sb_it->second) {
 							const int limit = tB - cutoff;
 							const int a_count = (limit >= 0) ? prefA[static_cast<size_t>(limit)] : 0;
 							if (a_count == 0) {
-								err = "EventTimeline::is_valid(..):  precedence one_time violated: event " +
-										std::to_string(dep_id) + " starts at t=" + std::to_string(tB) +
-										" but antecedent " + std::to_string(ant_id) +
-										" has no start <= t-" + std::to_string(cutoff);
+								err = "EventTimeline::validate_precedences(..):  precedence one_time violated: event " +
+									  std::to_string(dep_id) + " starts at t=" + std::to_string(tB) +
+									  " but antecedent " + std::to_string(ant_id) +
+									  " has no start <= t-" + std::to_string(cutoff);
 								return false;
 							}
 						}
 					}
 				} else {
-					// Per-start counting version via prefix sums.
 					for (int t = 0; t < simulation_duration; ++t) {
 						const int b_count = prefB[static_cast<size_t>(t)];
 						const int limit = t - cutoff;
 						const int a_count = (limit >= 0) ? prefA[static_cast<size_t>(limit)] : 0;
 
 						if (b_count > a_count) {
-							err = "EventTimeline::is_valid(..):  precedence counting violated: event " +
-									std::to_string(dep_id) + " has " + std::to_string(b_count) +
-									" starts by t=" + std::to_string(t) +
-									" but antecedent " + std::to_string(ant_id) +
-									" has only " + std::to_string(a_count) +
-									" starts by t-" + std::to_string(cutoff);
+							err = "EventTimeline::validate_precedences(..):  precedence counting violated: event " +
+								  std::to_string(dep_id) + " has " + std::to_string(b_count) +
+								  " starts by t=" + std::to_string(t) +
+								  " but antecedent " + std::to_string(ant_id) +
+								  " has only " + std::to_string(a_count) +
+								  " starts by t-" + std::to_string(cutoff);
 							return false;
 						}
 					}
@@ -578,55 +658,6 @@ public:
 
 		return true;
 	}
-
-	bool is_valid(	const EventDictionary &ed,
-					const std::map<int, std::vector<std::pair<int,int>>> &event_time_restrictions,
-					const std::map<int, std::vector<EventOrderPrecedenceRule>> &event_order_precedences,
-					std::string &err) const
-	{
-		if (!is_valid(ed, event_time_restrictions, err)) {
-			return false;
-		}
-		if (!event_order_precedences.empty()) {
-			if (!is_valid(ed, event_order_precedences, err)) {
-				return false;
-			}
-		}
-		return true;
-	}
-
-	bool load_from_file(const std::string &path, std::string &err) {
-		std::ifstream ifs(path);
-		if (!ifs) {
-			err = "EventTimeline::load_from_file(..):  cannot open " + path;
-			return false;
-		}
-		std::ostringstream buf; buf << ifs.rdbuf();
-		std::string text = buf.str(); ifs.close();
-
-		auto j = json11::Json::parse(text, err);
-		if (!err.empty()) {
-			return false;
-		}
-		return from_json(j, *this, err);
-	}
-
-	bool save_to_file(const std::string &path, std::string &err) const {
-		std::ofstream ofs(path);
-		if (!ofs) {
-			err = "EventTimeline::save_to_file(..):  cannot open " + path + " for writing";
-			return false;
-		}
-		ofs << to_json().dump();
-		if (!ofs.good()) {
-			err = "EventTimeline::save_to_file(..):  write error on " + path;
-			return false;
-		}
-		ofs.close();
-		return true;
-	}
 };
 
-
 #endif
-

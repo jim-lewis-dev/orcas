@@ -170,8 +170,38 @@ struct ModelBuilder {
 			}
 		}
 
+		// 3.4 Event maximum occurrence caps: sum_t x[e][t] <= cap
+		for (int e = 0; e < m.E; ++e) {
+			int eid = m.maps.evt_ids[e];
+			auto it = init.event_maximum_occurrences.find(eid);
+			if (it == init.event_maximum_occurrences.end()) continue;
+			int cap = it->second;
+			LinearConstraint c;
+			c.sense = '<';
+			c.rhs = cap;
+			for (const auto &v : m.maps.x_vars[e]) {
+				c.terms.push_back({v, 1});
+			}
+			m.constraints.push_back(std::move(c));
+		}
+
+        // 3.5 Event minimum occurrence floors: sum_t x[e][t] >= min
+        for (int e = 0; e < m.E; ++e) {
+            int eid = m.maps.evt_ids[e];
+            auto it = init.event_minimum_occurrences.find(eid);
+            if (it == init.event_minimum_occurrences.end()) continue;
+            int min_req = it->second;
+            LinearConstraint c;
+            c.sense = '>';
+            c.rhs = min_req;
+            for (const auto &v : m.maps.x_vars[e]) {
+                c.terms.push_back({v, 1});
+            }
+            m.constraints.push_back(std::move(c));
+        }
+
 		// --------------------------------------------------------------
-		// 3.4 Event order precedences (optional)
+		// 3.6 Event order precedences (optional)
 		//
 		// Semantics per dependent event B:
 		//	Rule: antecedent A
