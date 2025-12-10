@@ -31,7 +31,6 @@ struct ModelBuilder {
 		//--------------------------------------------------------------
 		// 2. Create variables
 		//--------------------------------------------------------------
-		int var_count = 0;
 
 		// Helper: true if starting this event at t_start would overlap any forbidden interval.
 		auto is_forbidden_start = [&](int event_id, int t_start, int duration) -> bool {
@@ -52,10 +51,25 @@ struct ModelBuilder {
 			return false;
 		};
 
+		int var_count = 0;
 		m.maps.x_vars.resize(m.E);
 		for (int e = 0; e < m.E; ++e) {
 			const auto &ev = ed.events[e];
-			int horizon = m.T - ev.duration + 1;
+
+			//int horizon = m.T - ev.duration + 1;
+			// add support for zero duration event horizons
+			int horizon = 0;
+			// TODO maybe clean-up, this if/else looks the same in both cases
+			if (ev.duration > 0) {
+				// Standard case: event occupies intervals [t, t+duration),
+				// last valid start is t = T - duration.
+				horizon = m.T - ev.duration + 1;
+			} else {
+				// duration == 0: instantaneous event at a boundary t,
+				// we allow t = 0..T (only duration zero events can start at t=T)
+				horizon = m.T+1;
+			}
+
 			if (horizon < 0) {
 				err = "ModelBuilder::build_formulation_A(..):  event duration > simulation duration";
 				return m;
@@ -185,20 +199,20 @@ struct ModelBuilder {
 			m.constraints.push_back(std::move(c));
 		}
 
-        // 3.5 Event minimum occurrence floors: sum_t x[e][t] >= min
-        for (int e = 0; e < m.E; ++e) {
-            int eid = m.maps.evt_ids[e];
-            auto it = init.event_minimum_occurrences.find(eid);
-            if (it == init.event_minimum_occurrences.end()) continue;
-            int min_req = it->second;
-            LinearConstraint c;
-            c.sense = '>';
-            c.rhs = min_req;
-            for (const auto &v : m.maps.x_vars[e]) {
-                c.terms.push_back({v, 1});
-            }
-            m.constraints.push_back(std::move(c));
-        }
+		// 3.5 Event minimum occurrence floors: sum_t x[e][t] >= min
+		for (int e = 0; e < m.E; ++e) {
+			int eid = m.maps.evt_ids[e];
+			auto it = init.event_minimum_occurrences.find(eid);
+			if (it == init.event_minimum_occurrences.end()) continue;
+			int min_req = it->second;
+			LinearConstraint c;
+			c.sense = '>';
+			c.rhs = min_req;
+			for (const auto &v : m.maps.x_vars[e]) {
+				c.terms.push_back({v, 1});
+			}
+			m.constraints.push_back(std::move(c));
+		}
 
 		// --------------------------------------------------------------
 		// 3.6 Event order precedences (optional)
@@ -208,7 +222,7 @@ struct ModelBuilder {
 		//		- If delay is omitted: B starts require A to have finished (cutoff = duration(A)).
 		//		- If delay is present: B starts require A to have started at least delay ticks earlier.
 		//
-		//	one_time:
+		//	one_time_gate:
 		//		- false (default): per-start counting using prefix-sum constraints
 		//			sum_{tau<=t} xB[tau] <= sum_{tau<=t-cutoff} xA[tau]
 		//		- true: one-time gate
@@ -248,7 +262,7 @@ struct ModelBuilder {
 					const int durA = ed.events[eA].duration;
 					const int cutoff = (rule.delay >= 0) ? rule.delay : durA;
 
-					if (rule.one_time) {
+					if (rule.one_time_gate) {
 						// One-time gate: each start of B at t requires at least one A start
 						// at or before (t - cutoff).
 						for (int t = 0; t < (int)xB.size(); ++t) {
@@ -309,4 +323,3 @@ struct ModelBuilder {
 };
 
 #endif
-

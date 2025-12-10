@@ -29,7 +29,7 @@
         {
           "antecedent": 1,
           "delay": 9,
-          "one_time": true
+          "one_time_gate": true
         }
       ]
     }
