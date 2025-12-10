@@ -273,7 +273,7 @@ public:
 		if (T < 0) {
 			err = "ResourceTimeline::build(..):  timeline.simulation_duration must be >= 0";
 			return false;}
-		if (static_cast<int>(timeline.starts.size()) != T) {
+		if (static_cast<int>(timeline.starts.size()) != T + 1) {
 			err = "ResourceTimeline:build(..):  timeline.starts size mismatch";
 			return false;
 		}
@@ -315,8 +315,9 @@ public:
 			c[kv.first] = std::vector<int>(static_cast<size_t>(T+1), 0);
 		}
 
-		// Fill c from timeline starts
-		for (int t = 0; t < T; ++t) {
+		// Fill c from timeline starts (include final boundary slot t == T)
+		// EventTimeline validation guarantees only duration==0 events may appear at t==T.
+		for (int t = 0; t <= T; ++t) {
 			for (int eid : timeline.starts[static_cast<size_t>(t)]) {
 				auto eit = ev_by_id.find(eid);
 				if (eit == ev_by_id.end()) {
@@ -324,7 +325,7 @@ public:
 					return false;
 				}
 				const Event &e = *eit->second;
-				// duration already validated >=1 in Event::from_json
+				// duration already validated >=0 in Event::from_json
 				for (const auto &ru : e.resource_use) {
 					int resource_id = ru.first;
 					const auto &deltas = ru.second;

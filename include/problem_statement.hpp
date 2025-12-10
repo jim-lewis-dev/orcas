@@ -97,8 +97,8 @@ public:
 					if (r.delay >= 0) {
 						robj["delay"] = r.delay;
 					}
-					if (r.one_time) {
-						robj["one_time"] = true;
+					if (r.one_time_gate) {
+						robj["one_time_gate"] = true;
 					}
 					parr.push_back(robj);
 				}
@@ -402,17 +402,17 @@ public:
 						}
 					}
 
-					bool one_time = false;
-					const auto j_ot = rj["one_time"];
+					bool one_time_gate = false;
+					const auto j_ot = rj["one_time_gate"];
 					if (!j_ot.is_null()) {
 						if (!j_ot.is_bool()) {
-							err = "ProblemStatement::from_json(..):  precedence one_time must be boolean";
+							err = "ProblemStatement::from_json(..):  precedence one_time_gate must be boolean";
 							return false;
 						}
-						one_time = j_ot.bool_value();
+						one_time_gate = j_ot.bool_value();
 					}
 
-					rules.push_back(EventOrderPrecedenceRule{antecedent_id, delay, one_time});
+					rules.push_back(EventOrderPrecedenceRule{antecedent_id, delay, one_time_gate});
 				}
 
 				eop[dependent_id] = std::move(rules);
