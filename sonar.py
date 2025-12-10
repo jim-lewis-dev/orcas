@@ -278,14 +278,21 @@ def plot_objective(problem_dir):
 
     _names, durations, utilities = build_event_metadata(ic)
 
-    if len(starts) != T:
-        print("Warning: starts length %d != simulation_duration %d" % (len(starts), T))
-        T = min(T, len(starts))
+    expected_len = T + 1
+    if len(starts) != expected_len:
+        print(
+            "Warning: starts length %d != simulation_duration+1 %d"
+            % (len(starts), expected_len)
+        )
+
+    # Use whatever data we actually have, but never read past index T.
+    max_t = min(T, len(starts) - 1) if starts else -1
 
     # increments[t] = total utility awarded at boundary t
     increments = [0] * (T + 1)
 
-    for t, ids in enumerate(starts[:T]):
+    for t in range(0, max_t + 1):
+        ids = starts[t]
         for eid in ids:
             eid = int(eid)
             dur = durations.get(eid)
@@ -295,14 +302,21 @@ def plot_objective(problem_dir):
                 print("Warning: unknown event id %d in objective plot; skipping" % eid)
                 continue
 
+            # Only duration-0 events are valid at the final boundary slot.
+            if t == T and dur != 0:
+                print("Warning: non-zero duration event %d scheduled at t==T; skipping" % eid)
+                continue
+
             end_t = t + dur
             if end_t > T:
-                # Should not happen if timelines are valid, but clamp defensively.
                 end_t = T
             increments[end_t] += util
 
     # Cumulative objective: credit shows up after event completes
     cumulative = [0] * (T + 1)
+
+    # Handle duration-0 events at t==0 correctly too.
+    cumulative[0] = increments[0]
     for t in range(T):
         cumulative[t + 1] = cumulative[t] + increments[t + 1]
 
