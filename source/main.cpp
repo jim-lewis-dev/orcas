@@ -259,10 +259,10 @@ int main(int argc, char** argv) {
 		}
 	}
 
-	std::cout << "Used vars: " << (bin_used + int_used)
+	std::cout << "Used vars:\t" << (bin_used + int_used)
 			  << " (binary=" << bin_used
 			  << ", int="	<< int_used << ")\n";
-	std::cout << "Constraints: " << model.constraints.size() << "\n";
+	std::cout << "Constraints:\t" << model.constraints.size() << "\n";
 
 	// Solve (backend API)
 	Solution sol;
@@ -277,8 +277,8 @@ int main(int argc, char** argv) {
 	}
 
 	// Basic status
-	std::cout << "Feasible:\t" << (sol.feasible ? 1 : 0) << "\n";
-	std::cout << "Optimal:\t"  << (sol.optimal  ? 1 : 0) << "\n";
+	std::cout << "Feasible:\t" << (sol.feasible ? "true" : "false") << "\n";
+	std::cout << "Optimal:\t"  << (sol.optimal  ? "true" : "false") << "\n";
 	std::cout << "Objective:\t" << sol.objective_value << "\n\n";
 
 	if ((int)ed.events.size() != model.E) {
