@@ -1,0 +1,119 @@
+{
+  "event_dictionary": {
+    "events": [
+      {
+        "duration": 3,
+        "id": 1,
+        "name": "Work for USD",
+        "resource_use": {
+          "1": [ 0, 0, 0, 20 ]
+        },
+        "utility": 0
+      },
+      {
+        "duration": 0,
+        "id": 2,
+        "name": "Convert EURO --> YEN",
+        "resource_use": {
+          "2": [ 2000 ],
+          "4": [ -20 ],
+          "5": [ 1 ]
+        },
+        "utility": 0
+      },
+      {
+        "duration": 0,
+        "id": 4,
+        "name": "Convert USD --> EURO",
+        "resource_use": {
+          "1": [ -20 ],
+          "4": [ 20 ],
+          "5": [ -2 ]
+        },
+        "utility": 0
+      },
+      {
+        "duration": 0,
+        "id": 3,
+        "name": "Buy Teddy Bear in Yen",
+        "resource_use": {
+          "2": [ -2000 ],
+          "3": [ 1 ],
+          "5": [ 1 ]
+        },
+        "utility": 13
+      }
+    ]
+  },
+  "event_maximum_occurrences": {},
+  "event_minimum_occurrences": {},
+  "event_order_precedences": {},
+  "event_time_restrictions": {},
+  "initial_resource_levels": {
+    "1": 0,
+    "2": 0,
+    "3": 0,
+    "4": 0,
+    "5": 0
+  },
+  "resource_dictionary": {
+    "resources": [
+      {
+        "id": 1,
+        "max": 1000,
+        "min": 0,
+        "name": "USD"
+      },
+      {
+        "id": 2,
+        "max": 100000,
+        "min": 0,
+        "name": "YEN"
+      },
+      {
+        "id": 3,
+        "max": 2,
+        "min": 0,
+        "name": "Teddy Bears"
+      },
+      {
+        "id": 4,
+        "max": 1000,
+        "min": 0,
+        "name": "EUROS"
+      },
+      {
+        "id": 5,
+        "max": 0,
+        "min": 0,
+        "name": "Instant Event Doesn't check bounds (but does force immediate follow-on, that is sort of neat)"
+      }
+    ]
+  },
+  "simulation_duration": 6,
+  "solution": {
+    "event_timeline": {
+      "simulation_duration": 6,
+      "starts": [
+        [ 1 ],
+        [],
+        [],
+        [ 1 ],
+        [],
+        [ 2, 4, 3 ],
+        [ 2, 4, 3 ]
+      ]
+    },
+    "objective": 26,
+    "resource_timeline": {
+      "levels": {
+        "1": [ 0, 0, 0, 0, 20, 20, 0, 0 ],
+        "2": [ 0, 0, 0, 0, 0, 0, 0, 0 ],
+        "3": [ 0, 0, 0, 0, 0, 0, 1, 2 ],
+        "4": [ 0, 0, 0, 0, 0, 0, 0, 0 ],
+        "5": [ 0, 0, 0, 0, 0, 0, 0, 0 ]
+      },
+      "simulation_duration": 6
+    }
+  }
+}
