@@ -16,7 +16,7 @@ using json11::Json;
 
 static void print_usage(const char *prog) {
 	std::cerr
-		<< "Usage: " << prog << " PROBLEM_DIR [options]\n"
+		<< "Usage: " << prog << " PROBLEM_DIR|PROBLEM_JSON [options]\n"
 		<< "\n"
 		<< "Options:\n"
 		<< "  --backend cp_sat|cbc|highs|glpk|scip     Select solver backend (default: cp_sat)\n"
@@ -59,8 +59,8 @@ int main(int argc, char** argv) {
 	}
 
 	SolveOptions opts; // defaults to CP_SAT
-	std::filesystem::path dir;
-	bool dir_set = false;
+	std::filesystem::path input_path;
+	bool input_set = false;
 
 	// Minimal flag parser:
 	// first non-flag token is PROBLEM_DIR
@@ -162,9 +162,9 @@ int main(int argc, char** argv) {
 
 		// Non-flag: treat as PROBLEM_DIR (first one wins)
 		if (!a.empty() && a[0] != '-') {
-			if (!dir_set) {
-				dir = std::filesystem::path(a);
-				dir_set = true;
+			if (!input_set) {
+				input_path = std::filesystem::path(a);
+				input_set = true;
 				continue;
 			} else {
 				std::cerr << "Error: unexpected extra argument: " << a << "\n";
@@ -185,17 +185,29 @@ int main(int argc, char** argv) {
 		}
 	}
 
-	if (!dir_set) {
+	if (!input_set) {
 		print_usage(argv[0]);
 		return 2;
 	}
 
-	if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir)) {
-		std::cerr << "Error: not a directory: " << dir << "\n";
+	if (!std::filesystem::exists(input_path)) {
+		std::cerr << "Error: path does not exist: " << input_path << "\n";
 		return 2;
 	}
 
-	const std::filesystem::path problem_statement_path = dir / "problem_statement.json";
+	std::filesystem::path problem_dir;
+	std::filesystem::path problem_statement_path;
+
+	if (std::filesystem::is_directory(input_path)) {
+		problem_dir = input_path;
+		problem_statement_path = problem_dir / "problem_statement.json";
+	} else if (std::filesystem::is_regular_file(input_path)) {
+		problem_statement_path = input_path;
+		problem_dir = input_path.parent_path();
+	} else {
+		std::cerr << "Error: path is not a directory or regular file: " << input_path << "\n";
+		return 2;
+	}
 
 	// Load full problem spec from problem_statement.json
 	std::string err;
