@@ -32,23 +32,5 @@
       }
     ]
   },
-  "simulation_duration": 4,
-  "solution": {
-    "event_timeline": {
-      "simulation_duration": 4,
-      "starts": [
-        [ 1 ],
-        [ 1 ],
-        [ 1 ],
-        [ 1 ]
-      ]
-    },
-    "objective": 40,
-    "resource_timeline": {
-      "levels": {
-        "1": [ 1, 0, 0, 0, 0, 1 ]
-      },
-      "simulation_duration": 4
-    }
-  }
+  "simulation_duration": 4
 }

@@ -50,28 +50,5 @@
       }
     ]
   },
-  "simulation_duration": 8,
-  "solution": {
-    "event_timeline": {
-      "simulation_duration": 8,
-      "starts": [
-        [ 2 ],
-        [ 2 ],
-        [ 2 ],
-        [ 2 ],
-        [ 1 ],
-        [],
-        [ 2 ],
-        [ 2 ]
-      ]
-    },
-    "objective": 100,
-    "resource_timeline": {
-      "levels": {
-        "1": [ 1, 0, 0, 0, 0, 0, 0, 0, 0, 1 ],
-        "2": [ 2, 2, 2, 2, 2, 1, 1, 1, 1, 1 ]
-      },
-      "simulation_duration": 8
-    }
-  }
+  "simulation_duration": 8
 }
