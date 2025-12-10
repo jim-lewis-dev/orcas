@@ -22,10 +22,11 @@ Usage examples:
   # only objective score
   ./sonar.py problems/washer_problem --objective
 
-
-Expected files inside PROBLEM_DIR:
-  - problem_statement.json (with json fields for resource_dictionary, event_dictionary,
-    simulation_duration, initial_resource_levels, and solution
+Expected input:
+  - PROBLEM_DIR containing problem_statement.json, or
+  - a direct path to a JSON problem statement file.
+  - a JSON problem statement file has json fields for resource_dictionary, event_dictionary,
+    simulation_duration, initial_resource_levels, and (optional) solution
     containing resource_timeline, event_timeline, and objective score)
 """
 
@@ -44,21 +45,28 @@ def load_json(path):
     with path.open("r", encoding="utf-8") as f:
         return json.load(f)
 
-def load_problem_statement(problem_dir):
-    return load_json(problem_dir / "problem_statement.json")
+def resolve_problem_statement_path(path):
+    p = Path(path)
+    if p.is_dir():
+        return p / "problem_statement.json"
+    return p
+
+def load_problem_statement(problem_path):
+    ps_path = resolve_problem_statement_path(problem_path)
+    return load_json(ps_path)
 
 def load_resource_timeline(problem_dir):
     ic = load_problem_statement(problem_dir)
     sol = ic.get("solution")
     if not isinstance(sol, dict) or "resource_timeline" not in sol:
-        raise SystemExit("No solution.resource_timeline found in problem_statement.json")
+        raise SystemExit("No solution.resource_timeline found in problem statement")
     return sol["resource_timeline"]
 
 def load_event_timeline(problem_dir):
     ic = load_problem_statement(problem_dir)
     sol = ic.get("solution")
     if not isinstance(sol, dict) or "event_timeline" not in sol:
-        raise SystemExit("No solution.event_timeline found in problem_statement.json")
+        raise SystemExit("No solution.event_timeline found in problem statement")
     return sol["event_timeline"]
 
 
@@ -401,9 +409,6 @@ def main():
 
     args = parser.parse_args()
     problem_dir = Path(args.problem_dir)
-
-    if not problem_dir.is_dir():
-        raise SystemExit("Not a directory: %s" % problem_dir)
 
     did_anything = False
 
