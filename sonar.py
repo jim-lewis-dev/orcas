@@ -196,7 +196,8 @@ def plot_resources(problem_dir, resource_ids):
     ax.grid(True, axis="y", linestyle=":", linewidth=0.5)
 
     ax.legend(loc="best", fontsize="small")
-    fig.tight_layout()
+   # Use fixed subplot margins so this window lines up with event/objective plots
+    fig.subplots_adjust(left=0.10, right=0.98, bottom=0.12, top=0.9)
     plt.show()
 
 
@@ -265,8 +266,7 @@ def plot_events(problem_dir, event_ids):
     ax.grid(True, axis="x", linestyle=":", linewidth=0.5)
 
     # Keep some room for labels, but do not waste the left third on them.
-    fig.subplots_adjust(left=0.20, right=0.98, bottom=0.12, top=0.9)
-
+    fig.subplots_adjust(left=0.10, right=0.98, bottom=0.12, top=0.9)
     plt.show()
 
 # ---------------------------------------------------------------------
@@ -362,7 +362,8 @@ def plot_objective(problem_dir):
     ax.grid(True, axis="x", linestyle=":", linewidth=0.5)
     ax.grid(True, axis="y", linestyle=":", linewidth=0.5)
 
-    fig.tight_layout()
+   # Use fixed subplot margins so this window lines up with event/objective plots
+    fig.subplots_adjust(left=0.10, right=0.98, bottom=0.12, top=0.9)
     plt.show()
 
 
