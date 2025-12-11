@@ -208,24 +208,29 @@ int main(int argc, char** argv) {
 		std::cerr << "Error: path is not a directory or regular file: " << input_path << "\n";
 		return 2;
 	}
-
 	// Load full problem spec from problem_statement.json
 	std::string err;
 	ProblemStatement init;
 
 	if (!init.load_from_file(problem_statement_path.string(), err)) {
-		std::cerr << "Failed to load problem statement: " << problem_statement_path << "\n"
-				  << err << "\n";
+		std::cerr << "Failed to load problem statement: " << problem_statement_path << "\n" << err << "\n";
 		return 1;
 	}
 
 	// Dictionaries now live inside ProblemStatement
 	const ResourceDictionary &rd = init.resource_dictionary;
-	const EventDictionary	 &ed = init.event_dictionary;
+	const EventDictionary	&ed = init.event_dictionary;
 
-	// Build formulation
+	// Build formulation using a batch-expanded copy (init stays clean for JSON I/O)
 	err.clear();
-	NeutralModel model = ModelBuilder::build_formulation_A(init, err);
+	ProblemStatement expanded;
+	if (!init.make_batch_start_expanded(expanded, err)) {
+		std::cerr << "ProblemStatement batch-start expansion error:\n" << err << "\n";
+		return 1;
+	}
+
+	err.clear();
+	NeutralModel model = ModelBuilder::build_formulation_A(expanded, err);
 	if (!err.empty()) {
 		std::cerr << "Formulation build error:\n" << err << "\n";
 		return 1;
@@ -271,9 +276,7 @@ int main(int argc, char** argv) {
 		}
 	}
 
-	std::cout << "Used vars:\t" << (bin_used + int_used)
-			  << " (binary=" << bin_used
-			  << ", int="	<< int_used << ")\n";
+	std::cout << "Used vars:\t" << (bin_used + int_used) << " (binary=" << bin_used << ", int="	<< int_used << ")\n";
 	std::cout << "Constraints:\t" << model.constraints.size() << "\n";
 
 	// Solve (backend API)
@@ -312,7 +315,7 @@ int main(int argc, char** argv) {
 	}
 
 	// === Reconstruct EventTimeline from solver ===
-	EventTimeline et(model.T);  // T is the sim horizon in NeutralModel
+	EventTimeline et(model.T);	// T is the sim horizon in NeutralModel
 	for (int ei = 0; ei < model.E; ++ei) {
 		int event_id = model.maps.evt_ids[ei];
 		for (int t = 0; t < (int)model.maps.x_vars[ei].size(); ++t) {
@@ -375,8 +378,7 @@ int main(int argc, char** argv) {
 		std::string perr;
 		Json root = Json::parse(text, perr);
 		if (!perr.empty() || !root.is_object()) {
-			std::cerr << "Failed to parse " << problem_statement_path
-					  << " as JSON: " << perr << "\n";
+			std::cerr << "Failed to parse " << problem_statement_path << " as JSON: " << perr << "\n";
 			return 1;
 		}
 
@@ -384,7 +386,7 @@ int main(int argc, char** argv) {
 
 		Json solution_obj = Json::object{
 			{ "objective", sol.objective_value },
-			{ "event_timeline",  et.to_json() },
+			{ "event_timeline", et.to_json() },
 			{ "resource_timeline", rt.to_json() }
 		};
 
@@ -394,8 +396,7 @@ int main(int argc, char** argv) {
 
 		std::ofstream ofs(problem_statement_path.string());
 		if (!ofs) {
-			std::cerr << "Failed to open " << problem_statement_path
-					  << " for writing\n";
+			std::cerr << "Failed to open " << problem_statement_path << " for writing\n";
 			return 1;
 		}
 
