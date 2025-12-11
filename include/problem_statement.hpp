@@ -543,7 +543,7 @@ public:
 	// Create a copy of this ProblemStatement with event_batch_starts / event_batch_ends
 	// expanded into synthetic zero-capacity resources and injected gate resource_use.
 	// The original object remains unchanged so to_json stays clean.
-	bool make_batch_start_expanded(ProblemStatement &out, std::string &err) const {
+	bool make_batch_expansions(ProblemStatement &out, std::string &err) const {
 		out = *this;
 
 		if (!event_batch_starts.empty()) {

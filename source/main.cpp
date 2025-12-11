@@ -224,7 +224,7 @@ int main(int argc, char** argv) {
 	// Build formulation using a batch-expanded copy (init stays clean for JSON I/O)
 	err.clear();
 	ProblemStatement expanded;
-	if (!init.make_batch_start_expanded(expanded, err)) {
+	if (!init.make_batch_expansions(expanded, err)) {
 		std::cerr << "ProblemStatement batch-start expansion error:\n" << err << "\n";
 		return 1;
 	}
