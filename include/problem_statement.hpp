@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <climits>
 #include <vector>
+#include <algorithm>
+#include <unordered_map>
 #include "json11.hpp"
 #include "resource.hpp"
 #include "event.hpp"
@@ -30,6 +32,22 @@ public:
 
 	// Optional: event_id -> list of order precedence rules that must be satisfied for this event's starts
 	std::map<int, std::vector<EventOrderPrecedenceRule>> event_order_precedences;
+
+	// Optional: batches of event ids that must start together.
+	// JSON format:
+	//   "event_batch_starts": [
+	//     [2,3,4],
+	//     [6,7,8,9]
+	//   ]
+	std::vector<std::vector<int>> event_batch_starts;
+
+	// Optional: batches of event ids that must end together.
+	// JSON format:
+	//   "event_batch_ends": [
+	//     [2,3,4],
+	//     [6,7,8,9]
+	//   ]
+	std::vector<std::vector<int>> event_batch_ends;
 
 	ProblemStatement() = default;
 
@@ -110,6 +128,33 @@ public:
 			obj["event_order_precedences"] = eop_obj;
 		}
 
+		if (!event_batch_starts.empty()) {
+			Json::array batches;
+			batches.reserve(event_batch_starts.size());
+
+			for (const auto &b : event_batch_starts) {
+				Json::array arr;
+				arr.reserve(b.size());
+				for (int eid : b) arr.push_back(eid);
+				batches.push_back(arr);
+			}
+
+			obj["event_batch_starts"] = batches;
+		}
+
+		if (!event_batch_ends.empty()) {
+			Json::array batches;
+			batches.reserve(event_batch_ends.size());
+
+			for (const auto &b : event_batch_ends) {
+				Json::array arr;
+				arr.reserve(b.size());
+				for (int eid : b) arr.push_back(eid);
+				batches.push_back(arr);
+			}
+
+			obj["event_batch_ends"] = batches;
+		}
 		return obj;
 	}
 
@@ -419,6 +464,66 @@ public:
 			}
 		}
 
+		// Optional: event_batch_starts (array of arrays)
+		std::vector<std::vector<int>> ebs;
+
+		const auto j_ebs = j["event_batch_starts"];
+		if (!j_ebs.is_null()) {
+			if (!j_ebs.is_array()) {
+				err = "ProblemStatement::from_json(..):  event_batch_starts must be an array of arrays";
+				return false;
+			}
+
+			ebs.reserve(j_ebs.array_items().size());
+			for (const auto &bj : j_ebs.array_items()) {
+				if (!bj.is_array()) {
+					err = "ProblemStatement::from_json(..):  event_batch_starts entries must be arrays of event ids";
+					return false;
+				}
+
+				std::vector<int> batch;
+				batch.reserve(bj.array_items().size());
+				for (const auto &v : bj.array_items()) {
+					if (!v.is_number()) {
+						err = "ProblemStatement::from_json(..):  event_batch_starts batches must contain integer event ids";
+						return false;
+					}
+					batch.push_back(v.int_value());
+				}
+				ebs.push_back(std::move(batch));
+			}
+		}
+
+		// Optional: event_batch_ends (array of arrays)
+		std::vector<std::vector<int>> ebe;
+
+		const auto j_ebe = j["event_batch_ends"];
+		if (!j_ebe.is_null()) {
+			if (!j_ebe.is_array()) {
+				err = "ProblemStatement::from_json(..):  event_batch_ends must be an array of arrays";
+				return false;
+			}
+
+			ebe.reserve(j_ebe.array_items().size());
+			for (const auto &bj : j_ebe.array_items()) {
+				if (!bj.is_array()) {
+					err = "ProblemStatement::from_json(..):  event_batch_ends entries must be arrays of event ids";
+					return false;
+				}
+
+				std::vector<int> batch;
+				batch.reserve(bj.array_items().size());
+				for (const auto &v : bj.array_items()) {
+					if (!v.is_number()) {
+						err = "ProblemStatement::from_json(..):  event_batch_ends batches must contain integer event ids";
+						return false;
+					}
+					batch.push_back(v.int_value());
+				}
+				ebe.push_back(std::move(batch));
+			}
+		}
+
 		ProblemStatement ps;
 		ps.resource_dictionary = std::move(rd);
 		ps.event_dictionary = std::move(ed);
@@ -428,8 +533,189 @@ public:
 		ps.event_minimum_occurrences = std::move(emin);
 		ps.event_time_restrictions = std::move(etr);
 		ps.event_order_precedences = std::move(eop);
+		ps.event_batch_starts = std::move(ebs);
+		ps.event_batch_ends = std::move(ebe);
 
 		out = std::move(ps);
+		return true;
+	}
+
+	// Create a copy of this ProblemStatement with event_batch_starts / event_batch_ends
+	// expanded into synthetic zero-capacity resources and injected gate resource_use.
+	// The original object remains unchanged so to_json stays clean.
+	bool make_batch_start_expanded(ProblemStatement &out, std::string &err) const {
+		out = *this;
+
+		if (!event_batch_starts.empty()) {
+			if (!apply_event_batch_starts(out, event_batch_starts, err)) {
+				return false;
+			}
+		}
+		if (!event_batch_ends.empty()) {
+			if (!apply_event_batch_ends(out, event_batch_ends, err)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	static bool apply_one_event_batch_starts(ProblemStatement &ps,
+											 const std::vector<int> &batch_in,
+											 std::string &err)
+	{
+		if (batch_in.size() < 2) {
+			err = "ProblemStatement::from_json(..):  event_batch_starts batch must contain at least 2 event ids";
+			return false;
+		}
+
+		std::vector<int> batch = batch_in;
+		std::sort(batch.begin(), batch.end());
+		auto u = std::unique(batch.begin(), batch.end());
+		if (u != batch.end()) {
+			err = "ProblemStatement::from_json(..):  event_batch_starts batch contains duplicate event ids";
+			return false;
+		}
+
+		std::unordered_map<int, Event*> by_id;
+		by_id.reserve(ps.event_dictionary.events.size());
+		for (auto &e : ps.event_dictionary.events) {
+			by_id.emplace(e.id, &e);
+		}
+
+		for (int eid : batch) {
+			if (!by_id.count(eid)) {
+				err = "ProblemStatement::from_json(..):  event_batch_starts refers to unknown event id " +
+					  std::to_string(eid);
+				return false;
+			}
+		}
+
+		int max_rid = 0;
+		for (const auto &r : ps.resource_dictionary.resources) {
+			if (r.id > max_rid) max_rid = r.id;
+		}
+		const int fake_id = max_rid + 1;
+
+		Resource fr;
+		fr.id = fake_id;
+
+		std::string nm = "event_batch_starts{";
+		for (size_t i = 0; i < batch.size(); ++i) {
+			if (i) nm += ",";
+			nm += std::to_string(batch[i]);
+		}
+		nm += "}";
+		fr.name = nm;
+
+		fr.min = 0;
+		fr.max = 0;
+
+		ps.resource_dictionary.resources.push_back(fr);
+		ps.initial_resource_levels[fake_id] = 0;
+
+		const int n = static_cast<int>(batch.size());
+		const int anchor_id = batch[0];
+
+		for (int eid : batch) {
+			Event &ev = *by_id[eid];
+
+			std::vector<int> gate(ev.duration + 1, 0);
+			gate[0] = (eid == anchor_id) ? (n - 1) : -1;
+
+			ev.resource_use[fake_id] = std::move(gate);
+		}
+
+		return true;
+	}
+
+	static bool apply_event_batch_starts(ProblemStatement &ps,
+										 const std::vector<std::vector<int>> &batches,
+										 std::string &err)
+	{
+		for (const auto &b : batches) {
+			if (b.empty()) continue;
+			if (!apply_one_event_batch_starts(ps, b, err)) { return false; }
+		}
+		return true;
+	}
+
+	static bool apply_one_event_batch_ends(ProblemStatement &ps,
+										   const std::vector<int> &batch_in,
+										   std::string &err)
+	{
+		if (batch_in.size() < 2) {
+			err = "ProblemStatement::from_json(..):  event_batch_ends batch must contain at least 2 event ids";
+			return false;
+		}
+
+		std::vector<int> batch = batch_in;
+		std::sort(batch.begin(), batch.end());
+		auto u = std::unique(batch.begin(), batch.end());
+		if (u != batch.end()) {
+			err = "ProblemStatement::from_json(..):  event_batch_ends batch contains duplicate event ids";
+			return false;
+		}
+
+		std::unordered_map<int, Event*> by_id;
+		by_id.reserve(ps.event_dictionary.events.size());
+		for (auto &e : ps.event_dictionary.events) {
+			by_id.emplace(e.id, &e);
+		}
+
+		for (int eid : batch) {
+			if (!by_id.count(eid)) {
+				err = "ProblemStatement::from_json(..):  event_batch_ends refers to unknown event id " +
+					  std::to_string(eid);
+				return false;
+			}
+		}
+
+		int max_rid = 0;
+		for (const auto &r : ps.resource_dictionary.resources) {
+			if (r.id > max_rid) max_rid = r.id;
+		}
+		const int fake_id = max_rid + 1;
+
+		Resource fr;
+		fr.id = fake_id;
+
+		std::string nm = "event_batch_ends{";
+		for (size_t i = 0; i < batch.size(); ++i) {
+			if (i) nm += ",";
+			nm += std::to_string(batch[i]);
+		}
+		nm += "}";
+		fr.name = nm;
+
+		fr.min = 0;
+		fr.max = 0;
+
+		ps.resource_dictionary.resources.push_back(fr);
+		ps.initial_resource_levels[fake_id] = 0;
+
+		const int n = static_cast<int>(batch.size());
+		const int anchor_id = batch[0];
+
+		for (int eid : batch) {
+			Event &ev = *by_id[eid];
+
+			std::vector<int> gate(ev.duration + 1, 0);
+			gate[ev.duration] = (eid == anchor_id) ? (n - 1) : -1;
+
+			ev.resource_use[fake_id] = std::move(gate);
+		}
+
+		return true;
+	}
+
+	static bool apply_event_batch_ends(ProblemStatement &ps,
+									   const std::vector<std::vector<int>> &batches,
+									   std::string &err)
+	{
+		for (const auto &b : batches) {
+			if (b.empty()) continue;
+			if (!apply_one_event_batch_ends(ps, b, err)) { return false; }
+		}
 		return true;
 	}
 

@@ -152,8 +152,9 @@ public:
 			if (static_cast<int>(items.size()) != ev.duration + 1) {
 				err = "Event::from_json(..): resource_use[" + k + "] length "
 					+ std::to_string(items.size())
-					+ " != duration+1 "
-					+ std::to_string(ev.duration + 1);
+					+ " != duration + 1 ("
+					+ std::to_string(ev.duration + 1)
+					+ ")";
 				return false;
 			}
 
