@@ -49,6 +49,14 @@ public:
 	//   ]
 	std::vector<std::vector<int>> event_batch_ends;
 
+	// Optional: ordered sequences of event ids that must execute back-to-back in the given order.
+	// JSON format:
+	//   "event_batch_sequences": [
+	//     [5,3,7,6],
+	//     [1,2]
+	//   ]
+	std::vector<std::vector<int>> event_batch_sequences;
+
 	ProblemStatement() = default;
 
 	json11::Json to_json() const {
@@ -155,6 +163,21 @@ public:
 
 			obj["event_batch_ends"] = batches;
 		}
+
+		if (!event_batch_sequences.empty()) {
+			Json::array batches;
+			batches.reserve(event_batch_sequences.size());
+
+			for (const auto &seq : event_batch_sequences) {
+				Json::array arr;
+				arr.reserve(seq.size());
+				for (int eid : seq) arr.push_back(eid);
+				batches.push_back(arr);
+			}
+
+			obj["event_batch_sequences"] = batches;
+		}
+
 		return obj;
 	}
 
@@ -363,12 +386,12 @@ public:
 					int endi  = b.int_value();
 					if (start < 0 || endi < 0 || endi < start) {
 						err = "ProblemStatement::from_json(..):  invalid forbidden interval [" +
-							std::to_string(start) + "," + std::to_string(endi) + "] for event " + k;
+								std::to_string(start) + "," + std::to_string(endi) + "] for event " + k;
 						return false;
 					}
 					if (start > sim_dur || endi > sim_dur) {
 						err = "ProblemStatement::from_json(..):  forbidden interval [" +
-							std::to_string(start) + "," + std::to_string(endi) + "] exceeds simulation_duration " +
+								std::to_string(start) + "," + std::to_string(endi) + "] exceeds simulation_duration " +
 							std::to_string(sim_dur) + " for event " + k;
 						return false;
 					}
@@ -523,6 +546,35 @@ public:
 				ebe.push_back(std::move(batch));
 			}
 		}
+		// Optional: event_batch_sequences (array of arrays)
+		std::vector<std::vector<int>> ebsq;
+
+		const auto j_ebsq = j["event_batch_sequences"];
+		if (!j_ebsq.is_null()) {
+			if (!j_ebsq.is_array()) {
+				err = "ProblemStatement::from_json(..):  event_batch_sequences must be an array of arrays";
+				return false;
+			}
+
+			ebsq.reserve(j_ebsq.array_items().size());
+			for (const auto &bj : j_ebsq.array_items()) {
+				if (!bj.is_array()) {
+					err = "ProblemStatement::from_json(..):  event_batch_sequences entries must be arrays of event ids";
+					return false;
+				}
+
+				std::vector<int> seq;
+				seq.reserve(bj.array_items().size());
+				for (const auto &v : bj.array_items()) {
+					if (!v.is_number()) {
+						err = "ProblemStatement::from_json(..):  event_batch_sequences sequences must contain integer event ids";
+						return false;
+					}
+					seq.push_back(v.int_value());
+				}
+				ebsq.push_back(std::move(seq));
+			}
+		}
 
 		ProblemStatement ps;
 		ps.resource_dictionary = std::move(rd);
@@ -535,7 +587,7 @@ public:
 		ps.event_order_precedences = std::move(eop);
 		ps.event_batch_starts = std::move(ebs);
 		ps.event_batch_ends = std::move(ebe);
-
+		ps.event_batch_sequences = std::move(ebsq);
 		out = std::move(ps);
 		return true;
 	}
@@ -547,14 +599,13 @@ public:
 		out = *this;
 
 		if (!event_batch_starts.empty()) {
-			if (!apply_event_batch_starts(out, event_batch_starts, err)) {
-				return false;
-			}
+			if (!apply_event_batch_starts(out, event_batch_starts, err)) { return false; }
 		}
 		if (!event_batch_ends.empty()) {
-			if (!apply_event_batch_ends(out, event_batch_ends, err)) {
-				return false;
-			}
+			if (!apply_event_batch_ends(out, event_batch_ends, err)) { return false; }
+		}
+		if (!event_batch_sequences.empty()) {
+			if (!apply_event_batch_sequences(out, event_batch_sequences, err)) { return false; }
 		}
 		return true;
 	}
@@ -639,9 +690,9 @@ public:
 		return true;
 	}
 
-	static bool apply_one_event_batch_ends(ProblemStatement &ps,
-										   const std::vector<int> &batch_in,
-										   std::string &err)
+	static bool apply_one_event_batch_ends(	ProblemStatement &ps,
+											const std::vector<int> &batch_in,
+											std::string &err)
 	{
 		if (batch_in.size() < 2) {
 			err = "ProblemStatement::from_json(..):  event_batch_ends batch must contain at least 2 event ids";
@@ -708,13 +759,90 @@ public:
 		return true;
 	}
 
-	static bool apply_event_batch_ends(ProblemStatement &ps,
-									   const std::vector<std::vector<int>> &batches,
-									   std::string &err)
+	static bool apply_event_batch_ends(	ProblemStatement &ps,
+										const std::vector<std::vector<int>> &batches,
+										std::string &err)
 	{
 		for (const auto &b : batches) {
 			if (b.empty()) continue;
 			if (!apply_one_event_batch_ends(ps, b, err)) { return false; }
+		}
+		return true;
+	}
+
+	static bool apply_one_event_batch_sequence(	ProblemStatement &ps,
+												const std::vector<int> &seq,
+												std::string &err)
+	{
+		if (seq.size() < 2) {
+			err = "ProblemStatement::from_json(..):  event_batch_sequences sequence must contain at least 2 event ids";
+			return false;
+		}
+
+		std::unordered_map<int, Event*> by_id;
+		by_id.reserve(ps.event_dictionary.events.size());
+		for (auto &e : ps.event_dictionary.events) {
+			by_id.emplace(e.id, &e);
+		}
+
+		for (int eid : seq) {
+			if (!by_id.count(eid)) {
+				err = "ProblemStatement::from_json(..):  event_batch_sequences refers to unknown event id " +
+					  std::to_string(eid);
+				return false;
+			}
+		}
+
+		// For each adjacent pair, create one synthetic zero-capacity resource and gate end(e_i) -> start(e_{i+1})
+		for (std::size_t i = 0; i + 1 < seq.size(); ++i) {
+			int first_id  = seq[i];
+			int second_id = seq[i + 1];
+
+			Event &ev_first  = *by_id[first_id];
+			Event &ev_second = *by_id[second_id];
+
+			int max_rid = 0;
+			for (const auto &r : ps.resource_dictionary.resources) {
+				if (r.id > max_rid) max_rid = r.id;
+			}
+			const int fake_id = max_rid + 1;
+
+			Resource fr;
+			fr.id  = fake_id;
+			fr.min = 0;
+			fr.max = 0;
+
+			std::string nm = "event_batch_seq{";
+			nm += std::to_string(first_id);
+			nm += "->";
+			nm += std::to_string(second_id);
+			nm += "}";
+			fr.name = nm;
+
+			ps.resource_dictionary.resources.push_back(fr);
+			ps.initial_resource_levels[fake_id] = 0;
+
+			// -1 at end of first event
+			std::vector<int> gate_first(ev_first.duration + 1, 0);
+			gate_first[ev_first.duration] = -1;
+			ev_first.resource_use[fake_id] = std::move(gate_first);
+
+			// +1 at start of second event
+			std::vector<int> gate_second(ev_second.duration + 1, 0);
+			gate_second[0] = 1;
+			ev_second.resource_use[fake_id] = std::move(gate_second);
+		}
+
+		return true;
+	}
+
+	static bool apply_event_batch_sequences(ProblemStatement &ps,
+											const std::vector<std::vector<int>> &seqs,
+											std::string &err)
+	{
+		for (const auto &seq : seqs) {
+			if (seq.empty()) continue;
+			if (!apply_one_event_batch_sequence(ps, seq, err)) { return false; }
 		}
 		return true;
 	}
