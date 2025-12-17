@@ -2,7 +2,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-
+#include <iostream>
 #include "solver_highs.hpp"
 #include "ortools/linear_solver/linear_solver.h"
 
@@ -31,9 +31,59 @@ bool HighsBackend::Solve(	const NeutralModel &model,
 	if (opts.time_limit_seconds > 0) {
 		solver->set_time_limit(static_cast<int64_t>(opts.time_limit_seconds) * 1000);
 	}
+
+	if (opts.threads > 0) {
+		const absl::Status st = solver->SetNumThreads(opts.threads);
+		if (opts.log_to_stdout && !st.ok()) {
+			std::cerr << "SetNumThreads ignored/rejected: " << st.ToString() << "\n";
+		}
+	}
+
 	if (opts.threads > 0) {
 		solver->SetNumThreads(opts.threads);
 	}
+
+	auto set_highs_kv = [&](const std::string& kv) -> bool {
+		// OR-Tools expects solver-specific strings; for many backends newline-separated works.
+		const bool ok = solver->SetSolverSpecificParametersAsString(kv + "\n");
+		if (opts.log_to_stdout && !ok) {
+			std::cerr << "HiGHS rejected solver-specific parameter: " << kv << "\n";
+		}
+		return ok;
+	};
+
+	// Time limit: keep the generic OR-Tools hook, and ALSO try HiGHS-native key.
+	// If HiGHS ignores OR-Tools time limits in this build, the native key may work.
+	if (opts.time_limit_seconds > 0) {
+		solver->set_time_limit(static_cast<int64_t>(opts.time_limit_seconds) * 1000);
+
+		// Try HiGHS time limit key (seconds as double).
+		const std::string tl = "time_limit=" + std::to_string(static_cast<double>(opts.time_limit_seconds));
+		(void)set_highs_kv(tl);
+	}
+
+	// Threads: capture the Status so you KNOW if it was ignored.
+	if (opts.threads > 0) {
+		const absl::Status st = solver->SetNumThreads(opts.threads);
+		if (opts.log_to_stdout && !st.ok()) {
+			std::cerr << "HiGHS SetNumThreads rejected: " << st.ToString() << "\n";
+		}
+
+		// Also try HiGHS-native thread key (some builds only honor one path).
+		(void)set_highs_kv("threads=" + std::to_string(opts.threads));
+		if (opts.threads > 1) {
+			(void)set_highs_kv("parallel=on");
+		}
+	}
+
+// Logging: EnableOutput is OR-Tools’ generic switch; HiGHS has output_flag.
+// Try both boolean spellings because your build is clearly picky about parsing.
+if (opts.log_to_stdout) {
+	if (!set_highs_kv("output_flag=true")) {
+		(void)set_highs_kv("output_flag=1");
+	}
+	solver->EnableOutput();
+}
 
 	const int n = static_cast<int>(model.var_domain.size());
 

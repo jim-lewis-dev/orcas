@@ -31,8 +31,21 @@ bool ScipBackend::Solve(const NeutralModel &model,
 	if (opts.time_limit_seconds > 0) {
 		solver->set_time_limit(static_cast<int64_t>(opts.time_limit_seconds) * 1000);
 	}
+
+	if (opts.threads > 0) {
+		const absl::Status st = solver->SetNumThreads(opts.threads);
+		if (opts.log_to_stdout && !st.ok()) {
+			std::cerr << "SetNumThreads ignored/rejected: " << st.ToString() << "\n";
+		}
+	}
+
 	if (opts.threads > 0) {
 		solver->SetNumThreads(opts.threads);
+	}
+
+	if (opts.log_to_stdout) {
+		// Let underlying CBC/OR-Tools print its progress and stats.
+		solver->EnableOutput();
 	}
 
 	const int n = static_cast<int>(model.var_domain.size());

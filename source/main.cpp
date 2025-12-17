@@ -20,11 +20,12 @@ static void print_usage(const char *prog) {
 		<< "\n"
 		<< "Options:\n"
 		<< "  --backend cp_sat|cbc|highs|glpk|scip     Select solver backend (default: cp_sat)\n"
-		<< "  --threads N                              Override solver threads (0 = default)\n"
+		<< "  --threads N                              Override solver threads (0 = default, not supported by CBC or GLPK)\n"
 		<< "  --time-limit S                           Time limit in seconds (0 = unlimited)\n"
 		<< "  --log-search                             Enable CP-SAT search progress logging\n"
 		<< "  --log-subsolver                          Enable CP-SAT subsolver statistics\n"
 		<< "  --log-stdout                             Route solver logs to stdout\n"
+		<< "  --log                                    Enable verbose solver logging to stdout (where supported)\n"
 		<< "  -h, --help                               Show this help\n";
 }
 
@@ -159,6 +160,14 @@ int main(int argc, char** argv) {
 			opts.log_to_stdout = true;
 			continue;
 		}
+		if (a == "--log") {
+			// Best-effort "max verbose" logging: CP-SAT gets full logs,
+			// MPSolver backends will honor log_to_stdout via EnableOutput().
+			opts.log_to_stdout = true;
+			opts.log_search_progress = true;
+			opts.log_subsolver_statistics = true;
+			continue;
+		}
 
 		// Non-flag: treat as PROBLEM_DIR (first one wins)
 		if (!a.empty() && a[0] != '-') {
@@ -178,10 +187,12 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 
-	// Warn logging support is only for CP_SAT
+	// Only search/subsolver logs are CP-SAT-specific; other backends may still honor log_to_stdout.
 	if (opts.backend != SolverBackend::CP_SAT) {
-		if (opts.log_search_progress || opts.log_subsolver_statistics || opts.log_to_stdout) {
-			std::cerr << "Note: log flags are currently supported only by CP-SAT; ignoring for this backend.\n";
+		if (opts.log_search_progress || opts.log_subsolver_statistics) {
+			std::cerr
+				<< "Note: --log-search/--log-subsolver are CP-SAT-only; "
+				<< "other backends may ignore them.\n";
 		}
 	}
 
