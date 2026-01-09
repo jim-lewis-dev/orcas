@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
 		std::cerr << "Internal mismatch: model.E != event_dictionary size\n";
 		return 1;
 	}
-
+/*
 	// === Decode schedule (event starts) from x_vars ===
 	std::cout << "=== Schedule (event starts) ===\n";
 	for (int e_i = 0; e_i < (int)model.maps.x_vars.size(); ++e_i) {
@@ -324,6 +324,43 @@ int main(int argc, char** argv) {
 			}
 		}
 	}
+*/
+
+#include <algorithm>  // std::sort
+#include <vector>
+
+// === Decode schedule (event starts) from x_vars ===
+std::cout << "=== Schedule (event starts, sorted by start time) ===\n";
+
+struct start_rec {
+    int t;
+    int e_i;
+};
+
+std::vector<start_rec> starts;
+starts.reserve(ed.events.size()); // optional; harmless
+
+for (int e_i = 0; e_i < (int)model.maps.x_vars.size(); ++e_i) {
+    for (int t = 0; t < (int)model.maps.x_vars[e_i].size(); ++t) {
+        VarId v = model.maps.x_vars[e_i][t];
+        if (v.idx < 0) continue;
+        if (v.idx < (int)sol.var_values.size() && sol.var_values[v.idx] != 0) {
+            starts.push_back({t, e_i});
+        }
+    }
+}
+
+std::sort(starts.begin(), starts.end(),
+          [](const start_rec& a, const start_rec& b) {
+              if (a.t != b.t) return a.t < b.t;
+              return a.e_i < b.e_i; // deterministic tie-break
+          });
+
+for (const auto& s : starts) {
+    const auto& evt = ed.events[s.e_i];
+    std::cout << "  t=" << s.t << ": start event " << evt.id
+              << " (" << evt.name << ")\n";
+}
 
 	// === Reconstruct EventTimeline from solver ===
 	EventTimeline et(model.T);	// T is the sim horizon in NeutralModel
