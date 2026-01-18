@@ -19,6 +19,7 @@ public:
 	std::string name;
 	int duration = 0;	// time units (e.g. seconds) >=0 (where 0 == instantaneous)
 	int utility = 0;
+	int max_utility = -1;	// optional cap on utility, -1 = uncapped
 
 	// resource_id -> per-second deltas
 	// CONVENTION: size must be == event duration + 1
@@ -26,8 +27,8 @@ public:
 	std::map<int, std::vector<int>> resource_use;
 
 	Event() = default;
-	Event(int id, const std::string &name, int duration, int utility)
-		: id(id), name(name), duration(duration), utility(utility) {}
+	Event(int id, const std::string &name, int duration, int utility, int max_utility = -1)
+		: id(id), name(name), duration(duration), utility(utility), max_utility(max_utility) {}
 
 	// Strict builder: validates duration and each per-second vector length.
 	// Mirrors the style of from_json (bool + err, no exceptions).
@@ -35,6 +36,7 @@ public:
 					 const std::string &name,
 					 int duration,
 					 int utility,
+					 int max_utility,
 					 const std::map<int, std::vector<int>> &resource_use_in,
 					 Event &out,
 					 std::string &err) {
@@ -42,7 +44,18 @@ public:
 			err = "Event::make(..):  event.duration must be >= 0";
 			return false;
 		}
-		Event ev(id, name, duration, utility);
+		//Event ev(id, name, duration, utility);
+		if (max_utility != -1) {
+			if (max_utility < 0) {
+				err = "Event::make(..):  event.max_utility must be >= 0 (or omit)";
+				return false;
+			}
+			if (utility <= 0) {
+				err = "Event::make(..):  event.max_utility requires event.utility > 0";
+				return false;
+			}
+		}
+		Event ev(id, name, duration, utility, max_utility);
 		for (const auto &kv : resource_use_in) {
 			const int resource_id = kv.first;
 			const auto &vec = kv.second;
@@ -69,13 +82,15 @@ public:
 			for (int v : deltas) arr.push_back(v);
 			ru_obj[std::to_string(resource_id)] = arr;
 		}
-		return Json::object{
+		Json::object obj{
 			{"id", id},
 			{"name", name},
 			{"duration", duration},
 			{"utility", utility},
 			{"resource_use", ru_obj}
 		};
+		if (max_utility >= 0) obj["max_utility"] = max_utility;
+		return obj;
 	}
 
 	// Strict parse: returns false and sets err on any violation.
@@ -110,10 +125,29 @@ public:
 		ev.name = j["name"].string_value();
 		ev.duration = j["duration"].int_value();
 		ev.utility = j["utility"].int_value();
+		ev.max_utility = -1;
 
 		if (ev.duration < 0) {
 			err = "Event::from_json(..):  event.duration must be >= 0";
 			return false;
+		}
+
+		// max_utility (optional)
+		const auto j_mu = j["max_utility"];
+		if (!j_mu.is_null()) {
+			if (!j_mu.is_number()) {
+				err = "Event::from_json(..):  event.max_utility must be an integer";
+				return false;
+			}
+			ev.max_utility = j_mu.int_value();
+			if (ev.max_utility < 0) {
+				err = "Event::from_json(..):  event.max_utility must be >= 0 (or omit)";
+				return false;
+			}
+			if (ev.utility <= 0) {
+				err = "Event::from_json(..):  event.max_utility requires event.utility > 0";
+				return false;
+			}
 		}
 
 		// resource_use (optional; omissions allowed)

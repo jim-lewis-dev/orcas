@@ -21,6 +21,15 @@ public:
 	int simulation_duration = 0;  // seconds, >= 1
 	std::map<int, int> initial_resource_levels; // resource_id -> starting level
 
+	// Optional: resource_id -> final min bound at L[T+1]
+	std::map<int, int> final_resource_min_levels;
+
+	// Optional: resource_id -> final max bound at L[T+1]
+	std::map<int, int> final_resource_max_levels;
+
+	// Optional: resource_id -> exact final level at L[T+1]
+	std::map<int, int> final_resource_levels;
+
 	// Optional: event_id -> max number of starts allowed; if omitted for an event, it is unlimited
 	std::map<int, int> event_maximum_occurrences;
 
@@ -72,6 +81,29 @@ public:
 			{"initial_resource_levels", levels_obj}
 		};
 
+		if (!final_resource_min_levels.empty()) {
+			Json::object frmin_obj;
+			for (const auto &kv : final_resource_min_levels) {
+				frmin_obj[std::to_string(kv.first)] = kv.second;
+			}
+			obj["final_resource_min_levels"] = frmin_obj;
+		}
+
+		if (!final_resource_max_levels.empty()) {
+			Json::object frmax_obj;
+			for (const auto &kv : final_resource_max_levels) {
+				frmax_obj[std::to_string(kv.first)] = kv.second;
+			}
+			obj["final_resource_max_levels"] = frmax_obj;
+		}
+
+		if (!final_resource_levels.empty()) {
+			Json::object fr_obj;
+			for (const auto &kv : final_resource_levels) {
+				fr_obj[std::to_string(kv.first)] = kv.second;
+			}
+			obj["final_resource_levels"] = fr_obj;
+		}
 		if (!event_minimum_occurrences.empty()) {
 			Json::object emin_obj;
 			for (const auto &kv : event_minimum_occurrences) {
@@ -254,6 +286,127 @@ public:
 			}
 			levels[static_cast<int>(rk)] = v.int_value();
 		}
+		// Optional: final_resource_min_levels
+		std::map<int,int> frmin;
+		const auto j_frmin = j["final_resource_min_levels"];
+		if (!j_frmin.is_null()) {
+			if (!j_frmin.is_object()) {
+				err = "ProblemStatement::from_json(..):  final_resource_min_levels must be an object";
+				return false;
+			}
+			for (const auto &kv : j_frmin.object_items()) {
+				const std::string &k = kv.first;
+				const Json &v = kv.second;
+
+				char *end = nullptr;
+				long rid_long = std::strtol(k.c_str(), &end, 10);
+				if (k.empty() || end != k.c_str() + k.size()) {
+					err = "ProblemStatement::from_json(..):  final_resource_min_levels key not integer: '" + k + "'";
+					return false;
+				}
+				if (rid_long < INT_MIN || rid_long > INT_MAX) {
+					err = "ProblemStatement::from_json(..):  final_resource_min_levels key out of range: '" + k + "'";
+					return false;
+				}
+				if (!v.is_number()) {
+					err = "ProblemStatement::from_json(..):  final_resource_min_levels[" + k + "] not an integer";
+					return false;
+				}
+				frmin[static_cast<int>(rid_long)] = v.int_value();
+			}
+		}
+
+		// Optional: final_resource_max_levels
+		std::map<int,int> frmax;
+		const auto j_frmax = j["final_resource_max_levels"];
+		if (!j_frmax.is_null()) {
+			if (!j_frmax.is_object()) {
+				err = "ProblemStatement::from_json(..):  final_resource_max_levels must be an object";
+				return false;
+			}
+			for (const auto &kv : j_frmax.object_items()) {
+				const std::string &k = kv.first;
+				const Json &v = kv.second;
+
+				char *end = nullptr;
+				long rid_long = std::strtol(k.c_str(), &end, 10);
+				if (k.empty() || end != k.c_str() + k.size()) {
+					err = "ProblemStatement::from_json(..):  final_resource_max_levels key not integer: '" + k + "'";
+					return false;
+				}
+				if (rid_long < INT_MIN || rid_long > INT_MAX) {
+					err = "ProblemStatement::from_json(..):  final_resource_max_levels key out of range: '" + k + "'";
+					return false;
+				}
+				if (!v.is_number()) {
+					err = "ProblemStatement::from_json(..):  final_resource_max_levels[" + k + "] not an integer";
+					return false;
+				}
+				frmax[static_cast<int>(rid_long)] = v.int_value();
+			}
+		}
+
+		// Optional: final_resource_levels
+		std::map<int,int> fr;
+		const auto j_fr = j["final_resource_levels"];
+		if (!j_fr.is_null()) {
+			if (!j_fr.is_object()) {
+				err = "ProblemStatement::from_json(..):  final_resource_levels must be an object";
+				return false;
+			}
+			for (const auto &kv : j_fr.object_items()) {
+				const std::string &k = kv.first;
+				const Json &v = kv.second;
+
+				char *end = nullptr;
+				long rid_long = std::strtol(k.c_str(), &end, 10);
+				if (k.empty() || end != k.c_str() + k.size()) {
+					err = "ProblemStatement::from_json(..):  final_resource_levels key not integer: '" + k + "'";
+					return false;
+				}
+				if (rid_long < INT_MIN || rid_long > INT_MAX) {
+					err = "ProblemStatement::from_json(..):  final_resource_levels key out of range: '" + k + "'";
+					return false;
+				}
+				if (!v.is_number()) {
+					err = "ProblemStatement::from_json(..):  final_resource_levels[" + k + "] not an integer";
+					return false;
+				}
+				fr[static_cast<int>(rid_long)] = v.int_value();
+			}
+		}
+
+		// Consistency checks:
+		// - If exact final_resource_levels[r] is provided and a min/max is also provided for r,
+		//   it must match exactly.
+		for (const auto &kv : fr) {
+			const int rid = kv.first;
+			const int exact = kv.second;
+
+			auto it_min = frmin.find(rid);
+			if (it_min != frmin.end() && it_min->second != exact) {
+				err = "ProblemStatement::from_json(..):  final_resource_levels[" + std::to_string(rid) +
+					  "] does not match final_resource_min_levels[" + std::to_string(rid) + "]";
+				return false;
+			}
+
+			auto it_max = frmax.find(rid);
+			if (it_max != frmax.end() && it_max->second != exact) {
+				err = "ProblemStatement::from_json(..):  final_resource_levels[" + std::to_string(rid) +
+					  "] does not match final_resource_max_levels[" + std::to_string(rid) + "]";
+				return false;
+			}
+		}
+
+		for (const auto &kv : frmin) {
+			const int rid = kv.first;
+			auto it_max = frmax.find(rid);
+			if (it_max != frmax.end() && kv.second > it_max->second) {
+				err = "ProblemStatement::from_json(..):  final_resource_min_levels[" + std::to_string(rid) +
+					  "] > final_resource_max_levels[" + std::to_string(rid) + "]";
+				return false;
+			}
+		}
 
 		// Optional: event_minimum_occurrences
 		std::map<int,int> emin;
@@ -328,6 +481,21 @@ public:
 				}
 
 				emo[static_cast<int>(eid_long)] = cap;
+			}
+		}
+
+		// Consistency: if both are present for an event id, require min <= max
+		for (const auto &kv : emin) {
+			const int eid = kv.first;
+			const int min_req = kv.second;
+			auto it = emo.find(eid);
+			if (it != emo.end()) {
+				const int cap = it->second;
+				if (min_req > cap) {
+					err = "ProblemStatement::from_json(..):  event_minimum_occurrences[" + std::to_string(eid) +
+						  "] > event_maximum_occurrences[" + std::to_string(eid) + "]";
+					return false;
+				}
 			}
 		}
 
@@ -581,6 +749,9 @@ public:
 		ps.event_dictionary = std::move(ed);
 		ps.simulation_duration = sim_dur;
 		ps.initial_resource_levels = std::move(levels);
+		ps.final_resource_levels = std::move(fr);
+		ps.final_resource_min_levels = std::move(frmin);
+		ps.final_resource_max_levels = std::move(frmax);
 		ps.event_maximum_occurrences = std::move(emo);
 		ps.event_minimum_occurrences = std::move(emin);
 		ps.event_time_restrictions = std::move(etr);
