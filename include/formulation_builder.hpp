@@ -264,6 +264,11 @@ struct ModelBuilder {
 		// 3.3 No self-overlap
 		for (int e = 0; e < m.E; ++e) {
 			const auto &ev = ed.events[e];
+			// If max occurrences for this event is <= 1, self-overlap constraints are redundant.
+			auto it_cap = init.event_maximum_occurrences.find(ev.id);
+			if (it_cap != init.event_maximum_occurrences.end() && it_cap->second <= 1) {
+				continue;
+			}
 			for (int t = 0; t < m.T; ++t) {
 				LinearConstraint c;
 				c.sense = '<';
@@ -312,7 +317,110 @@ struct ModelBuilder {
 			m.constraints.push_back(std::move(c));
 		}
 
-		// 3.6 Final resource level constraints at L[r][T+1] (optional)
+		// 3.6 Event set occurrence constraints (min/max over a set of event ids)
+		if (!init.event_set_maximum_occurrences.empty() || !init.event_set_minimum_occurrences.empty()) {
+			std::unordered_map<int,int> evt_id_to_index;
+			evt_id_to_index.reserve(m.E);
+			for (int e = 0; e < m.E; ++e) { evt_id_to_index[m.maps.evt_ids[e]] = e; }
+
+			auto is_ws = [](char c) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+			auto parse_set_key = [&](const std::string &k, std::vector<int> &ids) -> bool {
+				ids.clear();
+				if (k.size() < 2 || k.front() != '{' || k.back() != '}') return false;
+				const std::string inner = k.substr(1, k.size() - 2);
+				size_t i = 0;
+				while (i < inner.size()) {
+					while (i < inner.size() && is_ws(inner[i])) ++i;
+					if (i >= inner.size()) break;
+					size_t j = i;
+					while (j < inner.size() && inner[j] != ',') ++j;
+					std::string tok = inner.substr(i, j - i);
+					size_t a = 0;
+					while (a < tok.size() && is_ws(tok[a])) ++a;
+					size_t b = tok.size();
+					while (b > a && is_ws(tok[b - 1])) --b;
+					tok = tok.substr(a, b - a);
+					if (tok.empty()) return false;
+					char *end = nullptr;
+					long v = std::strtol(tok.c_str(), &end, 10);
+					if (end != tok.c_str() + tok.size()) return false;
+					if (v < INT_MIN || v > INT_MAX) return false;
+					ids.push_back(static_cast<int>(v));
+					i = j;
+					if (i < inner.size()) {
+						if (inner[i] != ',') return false;
+						++i;
+					}
+				}
+				if (ids.empty()) return false;
+				std::sort(ids.begin(), ids.end());
+				ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+				return true;
+			};
+
+			// Max caps: sum_{e in set} sum_t x[e][t] <= cap
+			for (const auto &kv : init.event_set_maximum_occurrences) {
+				const std::string &k = kv.first;
+				const int cap = kv.second;
+				std::vector<int> ids;
+				if (!parse_set_key(k, ids)) {
+					err = "ModelBuilder::build_formulation_A(..):  event_set_maximum_occurrences key not a {..} set key: '" + k + "'";
+					return m;
+				}
+				LinearConstraint c;
+				c.sense = '<';
+				c.rhs = cap;
+				for (int eid : ids) {
+					auto itE = evt_id_to_index.find(eid);
+					if (itE == evt_id_to_index.end()) {
+						err = "ModelBuilder::build_formulation_A(..):  event_set_maximum_occurrences refers to unknown event id " + std::to_string(eid) + " in set " + k;
+						return m;
+					}
+					const int e_i = itE->second;
+					for (int t = 0; t < (int)m.maps.x_vars[e_i].size(); ++t) {
+						VarId v = m.maps.x_vars[e_i][t];
+						if (v.idx < 0) continue;
+						c.terms.push_back({v, 1});
+					}
+				}
+				m.constraints.push_back(std::move(c));
+			}
+
+			// Min floors: sum_{e in set} sum_t x[e][t] >= min_req
+			for (const auto &kv : init.event_set_minimum_occurrences) {
+				const std::string &k = kv.first;
+				const int min_req = kv.second;
+				std::vector<int> ids;
+				if (!parse_set_key(k, ids)) {
+					err = "ModelBuilder::build_formulation_A(..):  event_set_minimum_occurrences key not a {..} set key: '" + k + "'";
+					return m;
+				}
+				LinearConstraint c;
+				c.sense = '>';
+				c.rhs = min_req;
+				for (int eid : ids) {
+					auto itE = evt_id_to_index.find(eid);
+					if (itE == evt_id_to_index.end()) {
+						err = "ModelBuilder::build_formulation_A(..):  event_set_minimum_occurrences refers to unknown event id " + std::to_string(eid) + " in set " + k;
+						return m;
+					}
+					const int e_i = itE->second;
+					for (int t = 0; t < (int)m.maps.x_vars[e_i].size(); ++t) {
+						VarId v = m.maps.x_vars[e_i][t];
+						if (v.idx < 0) continue;
+						c.terms.push_back({v, 1});
+					}
+				}
+				if (c.terms.empty() && min_req > 0) {
+					err = "ModelBuilder::build_formulation_A(..):  event_set_minimum_occurrences min_req > 0 but set has no allowed starts: " + k;
+					return m;
+				}
+				m.constraints.push_back(std::move(c));
+			}
+		}
+
+
+		// 3.7 Final resource level constraints at L[r][T+1] (optional)
 		for (const auto &kv : init.final_resource_min_levels) {
 			const int rid = kv.first;
 			auto itR = res_id_to_index.find(rid);

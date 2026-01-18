@@ -36,6 +36,12 @@ public:
 	// Optional: event_id -> min number of starts allowed; if omitted for an event, it is zero
 	std::map<int, int> event_minimum_occurrences;
 
+	// Optional: canonical set key "{a,b,c}" -> max number of starts allowed across that set; if omitted for a set, it is unlimited
+	std::map<std::string, int> event_set_maximum_occurrences;
+
+	// Optional: canonical set key "{a,b,c}" -> min number of starts required across that set; if omitted for a set, it is zero
+	std::map<std::string, int> event_set_minimum_occurrences;
+
 	// Optional: event_id -> list of forbidden [start, end) intervals in simulation time
 	std::map<int, std::vector<std::pair<int,int>>> event_time_restrictions;
 
@@ -104,22 +110,26 @@ public:
 			}
 			obj["final_resource_levels"] = fr_obj;
 		}
-		if (!event_minimum_occurrences.empty()) {
+		if (!event_minimum_occurrences.empty() || !event_set_minimum_occurrences.empty()) {
 			Json::object emin_obj;
 			for (const auto &kv : event_minimum_occurrences) {
 				emin_obj[std::to_string(kv.first)] = kv.second;
 			}
+			for (const auto &kv : event_set_minimum_occurrences) {
+				emin_obj[kv.first] = kv.second;
+			}
 			obj["event_minimum_occurrences"] = emin_obj;
 		}
-
-		if (!event_maximum_occurrences.empty()) {
+		if (!event_maximum_occurrences.empty() || !event_set_maximum_occurrences.empty()) {
 			Json::object emo_obj;
 			for (const auto &kv : event_maximum_occurrences) {
 				emo_obj[std::to_string(kv.first)] = kv.second;
 			}
+			for (const auto &kv : event_set_maximum_occurrences) {
+				emo_obj[kv.first] = kv.second;
+			}
 			obj["event_maximum_occurrences"] = emo_obj;
 		}
-
 		if (!event_time_restrictions.empty()) {
 			Json::object etr_obj;
 			for (const auto &kv : event_time_restrictions) {
@@ -407,9 +417,52 @@ public:
 				return false;
 			}
 		}
-
-		// Optional: event_minimum_occurrences
+		// Optional: event_minimum_occurrences (supports integer keys and set keys like "{4,5,13}")
 		std::map<int,int> emin;
+		std::map<std::string,int> emin_set;
+		std::map<std::string,std::vector<int>> set_members;
+
+		auto is_ws = [](char c) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+		auto parse_set_key = [&](const std::string &k, std::vector<int> &ids, std::string &canon) -> bool {
+			ids.clear();
+			canon.clear();
+			if (k.size() < 2 || k.front() != '{' || k.back() != '}') return false;
+			const std::string inner = k.substr(1, k.size() - 2);
+			size_t i = 0;
+			while (i < inner.size()) {
+				while (i < inner.size() && is_ws(inner[i])) ++i;
+				if (i >= inner.size()) break;
+				size_t j = i;
+				while (j < inner.size() && inner[j] != ',') ++j;
+				std::string tok = inner.substr(i, j - i);
+				size_t a = 0;
+				while (a < tok.size() && is_ws(tok[a])) ++a;
+				size_t b = tok.size();
+				while (b > a && is_ws(tok[b - 1])) --b;
+				tok = tok.substr(a, b - a);
+				if (tok.empty()) return false;
+				char *end = nullptr;
+				long v = std::strtol(tok.c_str(), &end, 10);
+				if (end != tok.c_str() + tok.size()) return false;
+				if (v < INT_MIN || v > INT_MAX) return false;
+				ids.push_back(static_cast<int>(v));
+				i = j;
+				if (i < inner.size()) {
+					if (inner[i] != ',') return false;
+					++i;
+				}
+			}
+			if (ids.empty()) return false;
+			std::sort(ids.begin(), ids.end());
+			ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+			canon.push_back('{');
+			for (size_t t = 0; t < ids.size(); ++t) {
+				if (t) canon.push_back(',');
+				canon += std::to_string(ids[t]);
+			}
+			canon.push_back('}');
+			return true;
+		};
 
 		const auto j_emin = j["event_minimum_occurrences"];
 		if (!j_emin.is_null()) {
@@ -424,12 +477,28 @@ public:
 
 				char *end = nullptr;
 				long eid_long = std::strtol(k.c_str(), &end, 10);
-				if (k.empty() || end != k.c_str() + k.size()) {
-					err = "ProblemStatement::from_json(..):  event_minimum_occurrences key not integer: '" + k + "'";
-					return false;
+				if (!k.empty() && end == k.c_str() + k.size()) {
+					if (eid_long < INT_MIN || eid_long > INT_MAX) {
+						err = "ProblemStatement::from_json(..):  event_minimum_occurrences key out of range: '" + k + "'";
+						return false;
+					}
+					if (!v.is_number()) {
+						err = "ProblemStatement::from_json(..):  event_minimum_occurrences[" + k + "] not an integer";
+						return false;
+					}
+					int min_req = v.int_value();
+					if (min_req < 0) {
+						err = "ProblemStatement::from_json(..):  event_minimum_occurrences[" + k + "] must be >= 0";
+						return false;
+					}
+					emin[static_cast<int>(eid_long)] = min_req;
+					continue;
 				}
-				if (eid_long < INT_MIN || eid_long > INT_MAX) {
-					err = "ProblemStatement::from_json(..):  event_minimum_occurrences key out of range: '" + k + "'";
+
+				std::vector<int> ids;
+				std::string canon;
+				if (!parse_set_key(k, ids, canon)) {
+					err = "ProblemStatement::from_json(..):  event_minimum_occurrences key not integer and not a {..} set key: '" + k + "'";
 					return false;
 				}
 				if (!v.is_number()) {
@@ -441,12 +510,19 @@ public:
 					err = "ProblemStatement::from_json(..):  event_minimum_occurrences[" + k + "] must be >= 0";
 					return false;
 				}
-				emin[static_cast<int>(eid_long)] = min_req;
+				auto it = emin_set.find(canon);
+				if (it == emin_set.end() || min_req > it->second) {
+					emin_set[canon] = min_req;
+				}
+				if (!set_members.count(canon)) {
+					set_members[canon] = std::move(ids);
+				}
 			}
 		}
 
-		// Optional: event_maximum_occurrences
+		// Optional: event_maximum_occurrences (supports integer keys and set keys like "{4,5,13}")
 		std::map<int,int> emo;
+		std::map<std::string,int> emo_set;
 
 		const auto j_emo = j["event_maximum_occurrences"];
 		if (!j_emo.is_null()) {
@@ -461,26 +537,60 @@ public:
 
 				char *end = nullptr;
 				long eid_long = std::strtol(k.c_str(), &end, 10);
-				if (k.empty() || end != k.c_str() + k.size()) {
-					err = "ProblemStatement::from_json(..):  event_maximum_occurrences key not integer: '" + k + "'";
-					return false;
+				if (!k.empty() && end == k.c_str() + k.size()) {
+					if (eid_long < INT_MIN || eid_long > INT_MAX) {
+						err = "ProblemStatement::from_json(..):  event_maximum_occurrences key out of range: '" + k + "'";
+						return false;
+					}
+					if (!v.is_number()) {
+						err = "ProblemStatement::from_json(..):  event_maximum_occurrences[" + k + "] not an integer";
+						return false;
+					}
+					int cap = v.int_value();
+					if (cap < 0) {
+						err = "ProblemStatement::from_json(..):  event_maximum_occurrences[" + k + "] must be >= 0";
+						return false;
+					}
+					emo[static_cast<int>(eid_long)] = cap;
+					continue;
 				}
-				if (eid_long < INT_MIN || eid_long > INT_MAX) {
-					err = "ProblemStatement::from_json(..):  event_maximum_occurrences key out of range: '" + k + "'";
+
+				std::vector<int> ids;
+				std::string canon;
+				if (!parse_set_key(k, ids, canon)) {
+					err = "ProblemStatement::from_json(..):  event_maximum_occurrences key not integer and not a {..} set key: '" + k + "'";
 					return false;
 				}
 				if (!v.is_number()) {
 					err = "ProblemStatement::from_json(..):  event_maximum_occurrences[" + k + "] not an integer";
 					return false;
 				}
-
 				int cap = v.int_value();
 				if (cap < 0) {
 					err = "ProblemStatement::from_json(..):  event_maximum_occurrences[" + k + "] must be >= 0";
 					return false;
 				}
+				auto it = emo_set.find(canon);
+				if (it == emo_set.end() || cap < it->second) {
+					emo_set[canon] = cap;
+				}
+				if (!set_members.count(canon)) {
+					set_members[canon] = std::move(ids);
+				}
+			}
+		}
 
-				emo[static_cast<int>(eid_long)] = cap;
+		// Validate: all event ids in set keys must exist in event_dictionary
+		std::unordered_map<int, bool> known_evt;
+		known_evt.reserve(ed.events.size());
+		for (const auto &ev : ed.events) { known_evt[ev.id] = true; }
+		for (const auto &kv : set_members) {
+			const std::string &canon = kv.first;
+			for (int eid : kv.second) {
+				if (!known_evt.count(eid)) {
+					err = "ProblemStatement::from_json(..):  event_*_occurrences refers to unknown event id " + std::to_string(eid) + " in set " + canon;
+					return false;
+				}
 			}
 		}
 
@@ -492,8 +602,21 @@ public:
 			if (it != emo.end()) {
 				const int cap = it->second;
 				if (min_req > cap) {
-					err = "ProblemStatement::from_json(..):  event_minimum_occurrences[" + std::to_string(eid) +
-						  "] > event_maximum_occurrences[" + std::to_string(eid) + "]";
+					err = "ProblemStatement::from_json(..):  event_minimum_occurrences[" + std::to_string(eid) + "] > event_maximum_occurrences[" + std::to_string(eid) + "]";
+					return false;
+				}
+			}
+		}
+
+		// Consistency: if both are present for a set key, require min <= max
+		for (const auto &kv : emin_set) {
+			const std::string &canon = kv.first;
+			const int min_req = kv.second;
+			auto it = emo_set.find(canon);
+			if (it != emo_set.end()) {
+				const int cap = it->second;
+				if (min_req > cap) {
+					err = "ProblemStatement::from_json(..):  event_minimum_occurrences[" + canon + "] > event_maximum_occurrences[" + canon + "]";
 					return false;
 				}
 			}
@@ -754,6 +877,8 @@ public:
 		ps.final_resource_max_levels = std::move(frmax);
 		ps.event_maximum_occurrences = std::move(emo);
 		ps.event_minimum_occurrences = std::move(emin);
+		ps.event_set_maximum_occurrences = std::move(emo_set);
+		ps.event_set_minimum_occurrences = std::move(emin_set);
 		ps.event_time_restrictions = std::move(etr);
 		ps.event_order_precedences = std::move(eop);
 		ps.event_batch_starts = std::move(ebs);
