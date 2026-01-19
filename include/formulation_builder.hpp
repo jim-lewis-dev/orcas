@@ -94,8 +94,12 @@ struct ModelBuilder {
 			const auto &ev = ed.events[e];
 			int horizon = 0;
 			if (ev.duration > 0) {
+				// Standard case: event occupies intervals [t, t+duration),
+				// last valid start is t = T - duration.
 				horizon = m.T - ev.duration + 1;
 			} else {
+				// duration == 0: instantaneous event at a boundary t,
+				// we allow t = 0..T (only duration zero events can start at t=T)
 				horizon = m.T + 1;
 			}
 			if (horizon < 0) {
@@ -192,6 +196,7 @@ struct ModelBuilder {
 
 		// --------------------------------------------------------------
 		// 3.1 Dynamics
+		// L[r][T+1] - L[r][T] = (event deltas that land at boundary T)
 		// Speedup: pre-index nonzero deltas per resource, per event.
 		// --------------------------------------------------------------
 		struct effect_entry {
@@ -235,7 +240,8 @@ struct ModelBuilder {
 
 				c.terms.push_back({m.maps.L_vars[r][t + 1], 1});
 				c.terms.push_back({m.maps.L_vars[r][t], -1});
-
+				// Add event effects at this boundary.
+				// If event e started at time (t - k), apply deltas[k] to resource r at time t.
 				for (const auto &eff : effects) {
 					const int e = eff.e;
 					const int xsz = (int)m.maps.x_vars[e].size();
@@ -469,6 +475,16 @@ struct ModelBuilder {
 		// --------------------------------------------------------------
 		// 3.7 Event order precedences (optional)
 		//
+		// Semantics per dependent event B:
+		//  Rule: antecedent A
+		//	  - If delay is omitted: B starts require A to have finished (cutoff = duration(A)).
+		//	  - If delay is present: B starts require A to have started at least delay ticks earlier.
+		//  one_time_gate:
+		//	  - false (default): per-start counting using prefix-sum constraints
+		//		  sum_{tau<=t} xB[tau] <= sum_{tau<=t-cutoff} xA[tau]
+		//	  - true: one-time gate
+		//		  xB[t] <= sum_{tau<=t-cutoff} xA[tau]
+
 		// Same semantics as before, but avoids O(T^2) term explosions by
 		// introducing prefix-sum variables S_e[i] = sum_{tau<=i} x[e][tau].
 		// For times beyond horizon-1, we "saturate" at S_last (matches
@@ -566,6 +582,8 @@ struct ModelBuilder {
 					const int cutoff = (rule.delay >= 0) ? rule.delay : durA;
 
 					if (rule.one_time_gate) {
+						// One-time gate: each start of B at t requires at least one A start
+						// at or before (t - cutoff).
 						// xB[t] <= sum_{tau<=t-cutoff} xA[tau]
 						for (int t = 0; t < (int)xB.size(); ++t) {
 							LinearConstraint c;
@@ -584,6 +602,9 @@ struct ModelBuilder {
 							m.constraints.push_back(std::move(c));
 						}
 					} else {
+						// Per-start counting: prefix sums.
+						// For each time t, total B starts up to t cannot exceed
+						// total A starts up to (t - cutoff).
 						// sum_{tau<=t} xB[tau] <= sum_{tau<=t-cutoff} xA[tau], for t=0..T
 						for (int t = 0; t <= m.T; ++t) {
 							const int limit = t - cutoff;
