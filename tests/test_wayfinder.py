@@ -1,0 +1,108 @@
+"""Focused generator regressions. Run after `make bin/wayfinder`."""
+
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+generator = Path(__file__).resolve().parents[1] / "bin/wayfinder"
+
+
+class wayfinder_tests(unittest.TestCase):
+    def generate(self, params, error=None):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "parameters.json"
+            path.write_text(json.dumps(params))
+            run = subprocess.run([str(generator), str(path)], capture_output=True, text=True)
+        if error is not None:
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(error, run.stderr)
+            self.assertEqual(run.stdout, "")
+            return None
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    def single_cell(self):
+        return {
+            "grid": {"rows": 1, "cols": 1},
+            "simulation": {"simulation_duration": 3, "starting_cell_number": 0,
+                           "enforce_one_move_per_timestep": True},
+        }
+
+    def test_conflicting_counts_are_rejected(self):
+        params = self.single_cell()
+        params["cell_constraints"] = [{"cell_number": 0, "max_stays": 1}]
+        self.generate(params, error="conflicting action counts")
+
+    def test_visit_limit_cannot_weaken_mandatory_steps(self):
+        params = self.single_cell()
+        params["cell_constraints"] = [{"cell_number": 0, "min_stays": 1, "max_stays": 8}]
+        problem = self.generate(params)
+        self.assertEqual(problem["event_minimum_occurrences"]["{0}"], 3)
+        self.assertEqual(problem["event_maximum_occurrences"]["{0}"], 3)
+
+    def test_reward_variants_both_count_as_stays(self):
+        params = self.single_cell()
+        params["cell_weight"] = [10]
+        params["cell_constraints"] = [{"cell_number": 0, "min_stays": 3,
+                                       "max_stays": 3, "max_entries": 0,
+                                       "max_total_utility": 10}]
+        problem = self.generate(params)
+        self.assertEqual(problem["event_minimum_occurrences"]["{0,1}"], 3)
+        self.assertEqual(problem["event_maximum_occurrences"]["{0,1}"], 3)
+        self.assertEqual(sorted(e["utility"] for e in problem["event_dictionary"]["events"]), [0, 10])
+        names = [r["name"] for r in problem["resource_dictionary"]["resources"]]
+        self.assertEqual(len(names), 2)  # Occupancy plus the retained reward pool.
+        self.assertIn("cell_reward_pool_0", names)
+
+    def test_self_move_is_not_an_entry(self):
+        params = self.single_cell()
+        params["cell_constraints"] = [{"cell_number": 0, "min_entries": 1}]
+        self.generate(params, error="no eligible events")
+
+    def test_initial_position_does_not_count_as_a_visit(self):
+        params = self.single_cell()
+        params["simulation"]["enforce_one_move_per_timestep"] = False
+        params["maximum_visits"] = [0]
+        problem = self.generate(params)
+        self.assertEqual(problem["initial_resource_levels"]["0"], 1)
+        self.assertEqual(problem["event_maximum_occurrences"]["{0}"], 0)
+
+    def test_ending_cell_and_mandatory_steps_are_emitted(self):
+        params = self.single_cell()
+        params["simulation"]["ending_cell_number"] = 0
+        problem = self.generate(params)
+        self.assertEqual(problem["final_resource_levels"]["0"], 1)
+        self.assertEqual(problem["event_minimum_occurrences"]["{0}"], 3)
+
+    def test_fractional_duration_is_rejected(self):
+        params = self.single_cell()
+        params["simulation"]["simulation_duration"] = 1.5
+        self.generate(params, error="must be an integer")
+
+    def test_unknown_fields_are_rejected(self):
+        for location, key, value in [
+            ("input", "minimum_stays", [0]),
+            ("input", "m", 1),
+            ("grid", "n", 1),
+            ("simulation", "duration", 3),
+            ("simulation", "final_cell_number", 0),
+            ("simulation", "one_move_per_timestep", True),
+            ("connected_cells", "diaganol", True),
+            ("cell_constraints", "max_stay", 0),
+        ]:
+            with self.subTest(location=location, key=key):
+                params = self.single_cell()
+                if location == "input":
+                    params[key] = value
+                elif location == "cell_constraints":
+                    params[location] = [{"cell_number": 0, key: value}]
+                else:
+                    params.setdefault(location, {})[key] = value
+                self.generate(params, error="unknown " + location + " field: " + key)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -16,9 +16,10 @@
 //   * optional self moves ("stay")
 //   * optional per-cell min/max stays and min/max entries
 //   * optional per-cell reward caps via a consumable "reward pool"
-//   * optional enforcing exactly one action per time step (step counter)
+//   * optional enforcing exactly one action per time step
+// Counts use event-set bounds, without extra resource timelines.
 //
-// Input schema (new preferred):
+// Input schema:
 // {
 //   "grid": { "rows": m, "cols": n },
 //   "cell_weight": [ ... length m*n ... ],                // optional (default 0)
@@ -35,8 +36,8 @@
 //     "move_cost": 0,                                     // optional (added to every action)
 //     "enforce_one_move_per_timestep": true               // optional
 //   },
-//   "minimum_visits": [ ... length m*n ... ],             // optional (alias: minimum_stays)
-//   "maximum_visits": [ ... length m*n ... ],             // optional (alias: maximum_stays)
+//   "minimum_visits": [ ... length m*n ... ],             // optional
+//   "maximum_visits": [ ... length m*n ... ],             // optional
 //   "minimum_entries": [ ... length m*n ... ],            // optional
 //   "maximum_entries": [ ... length m*n ... ],            // optional
 //   "cell_constraints": [                                 // optional, overrides arrays per cell
@@ -52,11 +53,12 @@
 //   ]
 // }
 //
-// Back-compat aliases (accepted):
-// - grid: top-level {"m":..., "n":...} or {"rows":..., "cols":...}
-// - simulation_duration: top-level or simulation.simulation_duration
-// - starting_position: top-level alias of simulation.starting_cell_number
+// Visits count actions arriving at a cell, including self moves.
+// Entries count non-self arrivals. Neither includes initial occupancy.
+// Unknown fields are rejected so a misspelled constraint cannot be ignored.
 
+#include <algorithm>
+#include <initializer_list>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -104,6 +106,19 @@ static json11::Json get_obj_field_or_die(const json11::Json& obj, const std::str
     auto it = o.find(k);
     if (it == o.end()) die("missing required field: " + k);
     return it->second;                          // return by value
+}
+
+static void check_fields(const json11::Json& obj,
+                         std::initializer_list<const char*> allowed,
+                         const std::string& where) {
+    if (!obj.is_object()) die(where + " must be an object");
+    for (const auto& field : obj.object_items()) {
+        if (std::none_of(allowed.begin(), allowed.end(), [&](const char* name) {
+                return field.first == name;
+            })) {
+            die("unknown " + where + " field: " + field.first);
+        }
+    }
 }
 
 static int require_int_field(const json11::Json& obj, const std::string& k) {
@@ -242,10 +257,10 @@ static void apply_min_max_from_arrays(
     const std::vector<int>& max_entries) {
 
     if (!min_stays.empty() && static_cast<int>(min_stays.size()) != p.cell_count) {
-        die("minimum_visits/minimum_stays must have length m*n");
+        die("minimum_visits must have length rows*cols");
     }
     if (!max_stays.empty() && static_cast<int>(max_stays.size()) != p.cell_count) {
-        die("maximum_visits/maximum_stays must have length m*n");
+        die("maximum_visits must have length rows*cols");
     }
     if (!min_entries.empty() && static_cast<int>(min_entries.size()) != p.cell_count) {
         die("minimum_entries must have length m*n");
@@ -278,32 +293,15 @@ static input_params parse_input_or_die(const std::string& input_text) {
     std::string err;
     const auto j = json11::Json::parse(input_text, err);
     if (!err.empty()) die("JSON parse error: " + err);
-    if (!j.is_object()) die("top-level JSON must be an object");
+    check_fields(j, {"grid", "simulation", "cell_weight", "excluded_cells",
+                     "connected_cells", "minimum_visits", "maximum_visits",
+                     "minimum_entries", "maximum_entries", "cell_constraints"}, "input");
 
     input_params p;
-
-    // Grid: prefer j["grid"], but accept aliases.
-    if (has_key(j, "grid")) {
-        const auto g = get_obj_field_or_die(j, "grid");
-        if (!g.is_object()) die("grid must be an object");
-        // accept rows/cols or m/n
-        if (has_key(g, "rows")) p.m = require_int_field(g, "rows");
-        else if (has_key(g, "m")) p.m = require_int_field(g, "m");
-        else die("grid must include rows (or m)");
-
-        if (has_key(g, "cols")) p.n = require_int_field(g, "cols");
-        else if (has_key(g, "n")) p.n = require_int_field(g, "n");
-        else die("grid must include cols (or n)");
-    } else {
-        // legacy: top-level m/n or rows/cols
-        if (has_key(j, "rows")) p.m = require_int_field(j, "rows");
-        else if (has_key(j, "m")) p.m = require_int_field(j, "m");
-        else die("missing grid.rows (or m)");
-
-        if (has_key(j, "cols")) p.n = require_int_field(j, "cols");
-        else if (has_key(j, "n")) p.n = require_int_field(j, "n");
-        else die("missing grid.cols (or n)");
-    }
+    const auto g = get_obj_field_or_die(j, "grid");
+    check_fields(g, {"rows", "cols"}, "grid");
+    p.m = require_int_field(g, "rows");
+    p.n = require_int_field(g, "cols");
 
     if (p.m <= 0 || p.n <= 0) die("grid rows/cols must be positive");
     if (p.m > 100000 || p.n > 100000) die("grid rows/cols unreasonably large");
@@ -319,7 +317,7 @@ static input_params parse_input_or_die(const std::string& input_text) {
 
     p.constraints.assign(static_cast<std::size_t>(p.cell_count), cell_constraint{});
 
-    // cell_weight: optional, default 0.
+    // Cell utilities default to zero.
     if (has_key(j, "cell_weight")) {
         p.cell_weight = require_int_array_field(j, "cell_weight");
         if (static_cast<int>(p.cell_weight.size()) != p.cell_count) {
@@ -335,37 +333,26 @@ static input_params parse_input_or_die(const std::string& input_text) {
     // connected_cells: optional
     if (has_key(j, "connected_cells")) {
         const auto cc = get_obj_field_or_die(j, "connected_cells");
-        if (!cc.is_object()) die("connected_cells must be an object");
+        check_fields(cc, {"orthogonal", "diagonal", "allow_self"}, "connected_cells");
         p.conn.orthogonal = optional_bool_field(cc, "orthogonal", true);
         p.conn.diagonal = optional_bool_field(cc, "diagonal", false);
         p.conn.allow_self = optional_bool_field(cc, "allow_self", true);
     }
 
-    // simulation: prefer nested object, but accept top-level aliases.
-    if (has_key(j, "simulation")) {
-        const auto s = get_obj_field_or_die(j, "simulation");
-        if (!s.is_object()) die("simulation must be an object");
-        p.sim.simulation_duration = require_int_field(s, "simulation_duration");
-        p.sim.starting_cell_number = optional_int_field(s, "starting_cell_number", 0);
-        p.sim.ending_cell_number = optional_int_field(s, "ending_cell_number", -1);
-        p.sim.move_cost = optional_int_field(s, "move_cost", 0);
-        p.sim.enforce_one_move_per_timestep = optional_bool_field(s, "enforce_one_move_per_timestep", false);
-    } else {
-        p.sim.simulation_duration = require_int_field(j, "simulation_duration");
-        p.sim.starting_cell_number = optional_int_field(j, "starting_position", 0);
-        p.sim.ending_cell_number = optional_int_field(j, "ending_cell_number", -1);
-        p.sim.move_cost = optional_int_field(j, "move_cost", 0);
-        p.sim.enforce_one_move_per_timestep = optional_bool_field(j, "enforce_one_move_per_timestep", false);
-    }
+    const auto s = get_obj_field_or_die(j, "simulation");
+    check_fields(s, {"simulation_duration", "starting_cell_number", "ending_cell_number",
+                     "move_cost", "enforce_one_move_per_timestep"}, "simulation");
+    p.sim.simulation_duration = require_int_field(s, "simulation_duration");
+    p.sim.starting_cell_number = optional_int_field(s, "starting_cell_number", 0);
+    p.sim.ending_cell_number = optional_int_field(s, "ending_cell_number", -1);
+    p.sim.move_cost = optional_int_field(s, "move_cost", 0);
+    p.sim.enforce_one_move_per_timestep = optional_bool_field(s, "enforce_one_move_per_timestep", false);
 
     if (p.sim.simulation_duration <= 0) die("simulation_duration must be positive");
 
     // arrays: minimum/maximum stays (visits) and entries
-    std::vector<int> min_stays = optional_int_array_field(j, "minimum_visits");
-    if (min_stays.empty()) min_stays = optional_int_array_field(j, "minimum_stays");
-
-    std::vector<int> max_stays = optional_int_array_field(j, "maximum_visits");
-    if (max_stays.empty()) max_stays = optional_int_array_field(j, "maximum_stays");
+    const std::vector<int> min_stays = optional_int_array_field(j, "minimum_visits");
+    const std::vector<int> max_stays = optional_int_array_field(j, "maximum_visits");
 
     const std::vector<int> min_entries = optional_int_array_field(j, "minimum_entries");
     const std::vector<int> max_entries = optional_int_array_field(j, "maximum_entries");
@@ -377,7 +364,9 @@ static input_params parse_input_or_die(const std::string& input_text) {
         const auto cc = get_obj_field_or_die(j, "cell_constraints");
         if (!cc.is_array()) die("cell_constraints must be an array");
         for (const auto& item : cc.array_items()) {
-            if (!item.is_object()) die("cell_constraints entries must be objects");
+            check_fields(item, {"cell_number", "min_stays", "max_stays", "min_entries",
+                                "max_entries", "min_total_utility", "max_total_utility"},
+                         "cell_constraints");
             const int w = require_int_field(item, "cell_number");
             if (w < 0 || w >= p.cell_count) die("cell_constraints cell_number out of range");
 
@@ -481,24 +470,6 @@ static ProblemStatement build_problem_statement(const input_params& p) {
     // We'll allocate any extra resources with ids >= cell_count.
     int next_resource_id = p.cell_count;
 
-    // step counter (optional): forces exactly one action per time step when enabled.
-    int step_counter_rid = -1;
-    if (p.sim.enforce_one_move_per_timestep) {
-        step_counter_rid = next_resource_id++;
-        ps.resource_dictionary.resources.emplace_back(
-            step_counter_rid,
-            "step_counter",
-            0,
-            p.sim.simulation_duration,
-            "steps");
-        ps.initial_resource_levels[step_counter_rid] = 0;
-        ps.final_resource_levels[step_counter_rid] = p.sim.simulation_duration;
-    }
-
-    // Per-cell counter resources, only created when needed.
-    std::unordered_map<int, int> stays_counter_rid;   // W -> rid
-    std::unordered_map<int, int> entries_counter_rid; // W -> rid
-
     // Per-cell reward pool resources (only for cells with utility caps).
     struct pool_info {
         int rid = -1;
@@ -510,34 +481,6 @@ static ProblemStatement build_problem_statement(const input_params& p) {
     for (int w = 0; w < p.cell_count; ++w) {
         if (p.excluded[static_cast<std::size_t>(w)] != 0) continue;
         const cell_constraint& c = p.constraints[static_cast<std::size_t>(w)];
-
-        if (c.has_min_stays || c.has_max_stays) {
-            const int maxv = c.has_max_stays ? c.max_stays : p.sim.simulation_duration;
-            const int rid = next_resource_id++;
-            stays_counter_rid[w] = rid;
-            ps.resource_dictionary.resources.emplace_back(
-                rid,
-                "cell_stays_" + std::to_string(w),
-                0,
-                maxv,
-                "stays");
-            ps.initial_resource_levels[rid] = 0;
-            if (c.has_min_stays) ps.final_resource_min_levels[rid] = c.min_stays;
-        }
-
-        if (c.has_min_entries || c.has_max_entries) {
-            const int maxv = c.has_max_entries ? c.max_entries : p.sim.simulation_duration;
-            const int rid = next_resource_id++;
-            entries_counter_rid[w] = rid;
-            ps.resource_dictionary.resources.emplace_back(
-                rid,
-                "cell_entries_" + std::to_string(w),
-                0,
-                maxv,
-                "entries");
-            ps.initial_resource_levels[rid] = 0;
-            if (c.has_min_entries) ps.final_resource_min_levels[rid] = c.min_entries;
-        }
 
         if (c.has_min_total_utility || c.has_max_total_utility) {
             const int wgt = p.cell_weight[static_cast<std::size_t>(w)];
@@ -611,12 +554,17 @@ static ProblemStatement build_problem_statement(const input_params& p) {
 
     // --- Events ---
     int next_event_id = 0;
+    std::vector<int> all_event_ids;
+    std::map<int, std::vector<int>> stays_event_ids;
+    std::map<int, std::vector<int>> entries_event_ids;
 
     auto can_use_cell = [&](int w) -> bool {
         return (w >= 0 && w < p.cell_count && p.excluded[static_cast<std::size_t>(w)] == 0);
     };
 
     auto add_event_or_die = [&](
+        int source_cell,
+        int destination_cell,
         const std::string& name,
         int duration,
         int utility,
@@ -628,6 +576,11 @@ static ProblemStatement build_problem_statement(const input_params& p) {
             die("failed to build event id " + std::to_string(next_event_id) + ": " + eerr);
         }
         ps.event_dictionary.events.push_back(std::move(ev));
+        all_event_ids.push_back(next_event_id);
+        stays_event_ids[destination_cell].push_back(next_event_id);
+        if (source_cell != destination_cell) {
+            entries_event_ids[destination_cell].push_back(next_event_id);
+        }
         ++next_event_id;
     };
 
@@ -690,27 +643,6 @@ static ProblemStatement build_problem_statement(const input_params& p) {
                 base_ru[w1] = std::vector<int>{  0, 1 };
             }
 
-            // step counter
-            if (step_counter_rid != -1) {
-                base_ru[step_counter_rid] = std::vector<int>{ 1, 0 };
-            }
-
-            // stays counter (dest)
-            {
-                auto it = stays_counter_rid.find(w1);
-                if (it != stays_counter_rid.end()) {
-                    base_ru[it->second] = std::vector<int>{ 1, 0 };
-                }
-            }
-
-            // entries counter (dest), only for non-self moves
-            if (w0 != w1) {
-                auto it = entries_counter_rid.find(w1);
-                if (it != entries_counter_rid.end()) {
-                    base_ru[it->second] = std::vector<int>{ 1, 0 };
-                }
-            }
-
             const int wgt = p.cell_weight[static_cast<std::size_t>(w1)];
 
             auto pit = reward_pool.find(w1);
@@ -725,12 +657,12 @@ static ProblemStatement build_problem_statement(const input_params& p) {
             if (!has_pool) {
                 // Uncapped: always get the (possibly zero/negative) cell weight.
                 const int utility = p.sim.move_cost + wgt;
-                add_event_or_die(name, 1, utility, base_ru);
+                add_event_or_die(w0, w1, name, 1, utility, base_ru);
             } else if (pit->second.cap_count <= 0 || wgt == 0) {
                 // Capped (cap_count==0) means: never award this cell's weight.
                 // Also, wgt==0 makes reward/no-reward identical.
                 const int utility = p.sim.move_cost;
-                add_event_or_die(name, 1, utility, base_ru);
+                add_event_or_die(w0, w1, name, 1, utility, base_ru);
             } else {
                 // Two variants:
                 //  1) rewarded: consumes 1 token from pool, gives +wgt
@@ -739,13 +671,59 @@ static ProblemStatement build_problem_statement(const input_params& p) {
                     auto ru = base_ru;
                     ru[pit->second.rid] = std::vector<int>{ -1, 0 };
                     const int utility = p.sim.move_cost + wgt;
-                    add_event_or_die(name + " (reward)", 1, utility, ru);
+                    add_event_or_die(w0, w1, name + " (reward)", 1, utility, ru);
                 }
                 {
                     const int utility = p.sim.move_cost;
-                    add_event_or_die(name + " (no_reward)", 1, utility, base_ru);
+                    add_event_or_die(w0, w1, name + " (no_reward)", 1, utility, base_ru);
                 }
             }
+        }
+    }
+
+    // These counters only increase. Bounds on their final totals therefore
+    // replace the old counter resources and all their intermediate levels.
+    auto add_count_bounds = [&](const std::vector<int>& ids, int minimum,
+                                int maximum, const std::string& label) {
+        if (ids.empty()) {
+            if (minimum > 0) die(label + " requires actions but has no eligible events");
+            return;
+        }
+        // IDs were appended in increasing order, once per generated event.
+        std::string key = "{";
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (i) key += ',';
+            key += std::to_string(ids[i]);
+        }
+        key += '}';
+
+        // Different requirements can describe the same set (e.g. one cell).
+        // Intersect their bounds; assignment would silently drop a requirement.
+        auto& lower = ps.event_set_minimum_occurrences[key];
+        lower = std::max(lower, minimum);
+        auto [upper, inserted] = ps.event_set_maximum_occurrences.emplace(key, maximum);
+        if (!inserted) upper->second = std::min(upper->second, maximum);
+        if (lower > upper->second) die("conflicting action counts: " + label);
+    };
+
+    // One occupancy token permits at most one duration-1 action per timestep.
+    // Exactly T actions thus requires one at every timestep, including self moves.
+    if (p.sim.enforce_one_move_per_timestep) {
+        add_count_bounds(all_event_ids, p.sim.simulation_duration,
+                         p.sim.simulation_duration, "one move per timestep");
+    }
+    for (int w = 0; w < p.cell_count; ++w) {
+        if (!can_use_cell(w)) continue;
+        const auto& c = p.constraints[static_cast<std::size_t>(w)];
+        if (c.has_min_stays || c.has_max_stays) {
+            add_count_bounds(stays_event_ids[w], c.has_min_stays ? c.min_stays : 0,
+                             c.has_max_stays ? c.max_stays : p.sim.simulation_duration,
+                             "stays in cell " + std::to_string(w));
+        }
+        if (c.has_min_entries || c.has_max_entries) {
+            add_count_bounds(entries_event_ids[w], c.has_min_entries ? c.min_entries : 0,
+                             c.has_max_entries ? c.max_entries : p.sim.simulation_duration,
+                             "entries into cell " + std::to_string(w));
         }
     }
 
@@ -769,4 +747,3 @@ int main(int argc, char** argv) {
     std::cout << ps.to_json().dump() << "\n";
     return 0;
 }
-
