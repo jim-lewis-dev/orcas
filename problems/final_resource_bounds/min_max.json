@@ -1,0 +1,25 @@
+{
+  "event_dictionary": {
+    "events": []
+  },
+  "final_resource_max_levels": {
+    "1": 4
+  },
+  "final_resource_min_levels": {
+    "1": 2
+  },
+  "initial_resource_levels": {
+    "1": 2
+  },
+  "resource_dictionary": {
+    "resources": [
+      {
+        "id": 1,
+        "max": 10,
+        "min": 0,
+        "name": "r"
+      }
+    ]
+  },
+  "simulation_duration": 3
+}

@@ -1,0 +1,10 @@
+Run from the repository root:
+
+1. Generate parameters:
+   python3 problems/maze/maze_generator.py 11 11 42 > /tmp/maze_parameters.json
+
+2. Generate an ORCAS problem:
+   ./bin/wayfinder /tmp/maze_parameters.json > /tmp/maze_problem.json
+
+3. Solve it (the solution is written into that JSON file):
+   ./bin/orcas /tmp/maze_problem.json --threads 1 --time-limit 15

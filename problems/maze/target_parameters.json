@@ -1,0 +1,16 @@
+{
+  "cell_weight": [
+	  0, 0, 0,
+	  0, 0, 0,
+	  0, 0, 100
+  ],
+  "excluded_cells":[],
+  "grid": {
+    "rows": 3,
+    "cols": 3
+  },
+  "simulation": {
+    "simulation_duration": 4,
+    "starting_cell_number": 0
+  }
+}

@@ -1,0 +1,105 @@
+{
+  "event_batch_ends": [
+    [
+      1,
+      2,
+      3
+    ]
+  ],
+  "event_dictionary": {
+    "events": [
+      {
+        "duration": 1,
+        "id": 1,
+        "name": "Event #1",
+        "resource_use": {
+          "1": [
+            1,
+            0
+          ]
+        },
+        "utility": 10
+      },
+      {
+        "duration": 2,
+        "id": 2,
+        "name": "Event #2",
+        "resource_use": {
+          "1": [
+            1,
+            1,
+            0
+          ]
+        },
+        "utility": 20
+      },
+      {
+        "duration": 3,
+        "id": 3,
+        "name": "Event #3",
+        "resource_use": {
+          "1": [
+            1,
+            1,
+            1,
+            0
+          ]
+        },
+        "utility": 30
+      }
+    ]
+  },
+  "event_maximum_occurrences": {
+    "1": 2
+  },
+  "event_minimum_occurrences": {
+    "1": 0
+  },
+  "event_order_precedences": {
+    "1": {
+      "precedences": [
+        {
+          "antecedent": 1,
+          "delay": 0,
+          "one_time_gate": false
+        }
+      ]
+    }
+  },
+  "event_time_restrictions": {
+    "1": {
+      "forbidden_run_intervals": [
+        [
+          0,
+          0
+        ]
+      ]
+    },
+    "3": {
+      "forbidden_run_intervals": [
+        [
+          1,
+          2
+        ],
+        [
+          9,
+          10
+        ]
+      ]
+    }
+  },
+  "initial_resource_levels": {
+    "1": 0
+  },
+  "resource_dictionary": {
+    "resources": [
+      {
+        "id": 1,
+        "max": 60,
+        "min": 0,
+        "name": "Resource #1"
+      }
+    ]
+  },
+  "simulation_duration": 10
+}

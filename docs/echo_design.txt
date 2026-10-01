@@ -1,0 +1,93 @@
+ECHO
+
+an English-like syntax for creating
+
+	1.	resource dictionary
+	2.	event dictionary
+	3.	initial conditions
+
+
+Syntax Conventions
+
+	[ abc ]			means that abc is optional
+
+	[ abc | def ]	means that using abd or def is optional (cannot use both)
+
+	{ abc | def }	means that using abd or def is mandatory (cannot use both)
+
+	INTEGER				any valid integer value
+	STRING				any valid string
+	POSITIVE_INTEGER	any integer value > 0
+	TIME_INTEGER		any integer value in [0, simulation_duration-1]
+
+
+	NOTE:	case doesn't matter for keywords, whitespace/newlines don't matter, +/- supported
+			should support C style comments // and /* */
+
+
+Syntax for adding Resources to Resource Dictionary
+
+	add resource "resource name"
+	[ id [ = | is ] INTEGER[,] ]
+	[ min[imum] [ = | is ] INTEGER[,] ]
+	[ max[imum]  [ = | is ] INTEGER[,] ]
+	[ units [ = | are ] STRING[,] ]
+	[ initial level [ = | is ] INTEGER[,] ]
+
+if id is omitted, default to whatever number resource it is (starting at 1)
+if min is omitted, default to 0
+if max is omitted, default to MAX_INTEGER_VALUE
+if units is omitted, default to ""
+if initial level is omitted, default to 0
+
+the fields for id, min, max, units, and initial level may occur in any order (but must be immediately following add resource "resource name")
+
+
+Syntax for adding Events to Event Dictionary
+
+	add event "event name"
+	[ id INTEGER[,] ]
+	[ duration [ = | is ] INTEGER[,] ]
+	[ utility [ = | is ] INTEGER[,] ]
+	using resources
+		{ resource name | resource id } { +/-delta_integer [ at | @ ] t[ime] [=] TIME_INTEGER [ [,]
+		{ resource name | resource id } { +/-delta_integer [ at | @ ] t[ime] [=] TIME_INTEGER[,]
+			...
+		{ resource name | resource id } { +/-delta_integer [ at | @ ] t[ime] [=] TIME_INTEGER ]
+
+if id is omitted, default to whatever number event it is (starting at 1)
+if duration is omitted, default to 1
+if utility is omitted, default to 0
+using resources is required with a least one resource delta; after "using resources" resources may occur in any order
+
+
+
+
+Syntax for adding Initial Conditions
+
+	simulation duration [ = | is ] POSITIVE_INTEGER
+
+
+
+
+EXAMPLE (the washer problem)
+
+add resource "Washers Available" id = 1, min = 0, max = 1, units = "Washers", initial level = 1
+add resource "Dryers Available" id = 2, min = 0, max = 1, units = "Dryers", initial level = 1
+add resource "Dirty Clothes" id = 3, min = 0, max = 10, units = "Loads", initial level = 5
+add resource "Wet Clothes" id = 4, min = 0, max = 10, units = "Loads", initial level = 0
+add resource "Dry Clothes" id = 5, min = 0, max = 10, units = "Loads", initial level = 0
+
+add event "Wash Clothes" id = 1, duration = 6, utility = 0
+using resources
+	"Washers Available" -1 at t = 0
+	"Washers Available" +1 at t = 6
+	"Dirty Clothes" -1 at t = 0
+	"Wet Clothes" +1 at t = 6
+
+add event "Dry Clothes" id = 2, duration = 3, utility = 100
+	"Dryers Available" -1 at t = 0
+	"Dryers Available" +1 at t = 3
+	"Wet Clothes" -1 at t = 0
+	"Dry Clothes" +1 at t = 3
+

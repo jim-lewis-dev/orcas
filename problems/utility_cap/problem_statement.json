@@ -1,0 +1,33 @@
+{
+  "event_dictionary": {
+    "events": [
+      {
+        "duration": 0,
+        "id": 10,
+        "max_utility": 51,
+        "name": "farm_bonus",
+        "utility": 10
+      }
+    ]
+  },
+  "event_maximum_occurrences": {
+    "10": 7
+  },
+  "event_minimum_occurrences": {
+    "10": 7
+  },
+  "initial_resource_levels": {
+    "1": 0
+  },
+  "resource_dictionary": {
+    "resources": [
+      {
+        "id": 1,
+        "max": 0,
+        "min": 0,
+        "name": "dummy"
+      }
+    ]
+  },
+  "simulation_duration": 10
+}

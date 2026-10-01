@@ -1,0 +1,40 @@
+{
+  "event_dictionary": {
+    "events": [
+      {
+        "duration": 0,
+        "id": 10,
+        "name": "inc",
+        "resource_use": {
+          "1": [
+            1
+          ]
+        },
+        "utility": 0
+      }
+    ]
+  },
+  "event_maximum_occurrences": {
+    "10": 3
+  },
+  "event_minimum_occurrences": {
+    "10": 3
+  },
+  "final_resource_levels": {
+    "1": 5
+  },
+  "initial_resource_levels": {
+    "1": 2
+  },
+  "resource_dictionary": {
+    "resources": [
+      {
+        "id": 1,
+        "max": 10,
+        "min": 0,
+        "name": "r"
+      }
+    ]
+  },
+  "simulation_duration": 5
+}
