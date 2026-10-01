@@ -227,8 +227,8 @@ struct ModelBuilder {
 					} else {
 						// Any B start at time t with (t - cutoff) < earliestA is impossible.
 						// That implies t <= (cutoff + earliestA - 1) is fixed to 0.
-						forbid_end = cutoff + earliestA - 1;
-						if (forbid_end > hB - 1) forbid_end = hB - 1;
+						const long long earliest_b = static_cast<long long>(cutoff) + earliestA;
+						forbid_end = static_cast<int>(std::min(earliest_b - 1, static_cast<long long>(hB - 1)));
 					}
 
 					if (forbid_end >= 0) {
@@ -875,4 +875,3 @@ struct ModelBuilder {
 };
 
 #endif
-
