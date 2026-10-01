@@ -82,6 +82,14 @@ class wayfinder_tests(unittest.TestCase):
         params["simulation"]["simulation_duration"] = 1.5
         self.generate(params, error="must be an integer")
 
+    def test_large_minimum_reward_is_rejected_without_overflow(self):
+        params = self.single_cell()
+        params["simulation"]["simulation_duration"] = 1
+        params["cell_weight"] = [2]
+        params["cell_constraints"] = [{"cell_number": 0,
+                                       "min_total_utility": 2147483647}]
+        self.generate(params, error="min_total_utility too large")
+
     def test_unknown_fields_are_rejected(self):
         for location, key, value in [
             ("input", "minimum_stays", [0]),

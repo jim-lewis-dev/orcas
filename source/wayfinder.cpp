@@ -499,7 +499,7 @@ static ProblemStatement build_problem_statement(const input_params& p) {
             if (c.has_min_total_utility) {
                 // ceil(min_total_utility / wgt)
                 const int mt = c.min_total_utility;
-                min_count = (mt + wgt - 1) / wgt;
+                min_count = mt / wgt + (mt % wgt != 0);
             }
 
             if (min_count > cap_count) {

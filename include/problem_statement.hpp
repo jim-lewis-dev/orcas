@@ -647,6 +647,10 @@ public:
 					return false;
 				}
 				int eid = static_cast<int>(eid_long);
+				if (!known_evt.count(eid)) {
+					err = "ProblemStatement::from_json(..):  event_time_restrictions refers to unknown event id " + std::to_string(eid);
+					return false;
+				}
 
 				if (!v.is_object()) {
 					err = "ProblemStatement::from_json(..):  event_time_restrictions[" + k + "] must be an object";
