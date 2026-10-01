@@ -54,6 +54,7 @@ static bool parse_backend(const std::string &s, SolverBackend &out) {
 }
 
 int main(int argc, char** argv) {
+	std::cout<<"ORCAS -- Killer Scheduling"<<std::endl;
 	if (argc < 2) {
 		print_usage(argv[0]);
 		return 2;
@@ -205,7 +206,6 @@ int main(int argc, char** argv) {
 		std::cerr << "Error: path does not exist: " << input_path << "\n";
 		return 2;
 	}
-
 	std::filesystem::path problem_dir;
 	std::filesystem::path problem_statement_path;
 
@@ -223,10 +223,12 @@ int main(int argc, char** argv) {
 	std::string err;
 	ProblemStatement init;
 
+	std::cout<<"Loading Problem Statement...";
 	if (!init.load_from_file(problem_statement_path.string(), err)) {
 		std::cerr << "Failed to load problem statement: " << problem_statement_path << "\n" << err << "\n";
 		return 1;
 	}
+	std::cout<<"Done."<<std::endl;
 
 	// Dictionaries now live inside ProblemStatement
 	const ResourceDictionary &rd = init.resource_dictionary;
@@ -240,12 +242,14 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 
+	std::cout<<"Building Neutral Model...";
 	err.clear();
 	NeutralModel model = ModelBuilder::build_formulation_A(expanded, err);
 	if (!err.empty()) {
 		std::cerr << "Formulation build error:\n" << err << "\n";
 		return 1;
 	}
+	std::cout<<"Done."<<std::endl;
 
 	auto backend_to_string = [](SolverBackend b) {
 		switch (b) {
