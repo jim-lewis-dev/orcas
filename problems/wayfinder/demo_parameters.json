@@ -1,0 +1,8 @@
+{
+  "m": 2,
+  "n": 3,
+  "cell_weight": [0, 1, 2, 10, 20, 30],
+  "excluded_cells": [1],
+  "starting_position": 0,
+  "simulation_duration": 5
+}

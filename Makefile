@@ -36,6 +36,7 @@ LIBS     := -lortools -labsl_status -labsl_log_internal_check_op -labsl_time -lp
 OBJDIR   := build
 BINDIR   := bin
 TARGET   := $(BINDIR)/orcas
+WAYFINDER_TARGET   := $(BINDIR)/wayfinder
 
 # === Sources & Objects ===
 SRCS := \
@@ -48,15 +49,26 @@ SRCS := \
     source/solver_scip.cpp \
     third_party/json11/json11.cpp
 
+WAYFINDER_SRCS := \
+    source/wayfinder.cpp \
+    third_party/json11/json11.cpp
+
 OBJS := $(SRCS:%.cpp=$(OBJDIR)/%.o)
 DEPS := $(OBJS:.o=.d)
 
+WAYFINDER_OBJS := $(WAYFINDER_SRCS:%.cpp=$(OBJDIR)/%.o)
+WAYFINDER_DEPS := $(WAYFINDER_OBJS:.o=.d)
+
 # === Default target ===
-all: $(TARGET)
+all: $(TARGET) $(WAYFINDER_TARGET)
 
 # Link final binary
 $(TARGET): $(OBJS) | $(BINDIR)
 	$(CXX) $(OBJS) $(LDFLAGS) $(LIBS) -o $@
+
+# Link generator binary (no OR-Tools link needed)
+$(WAYFINDER_TARGET): $(WAYFINDER_OBJS) | $(BINDIR)
+	$(CXX) $(WAYFINDER_OBJS) -o $@
 
 # Compile .cpp -> .o
 $(OBJDIR)/%.o: %.cpp | $(OBJDIR)
@@ -74,5 +86,5 @@ clean:
 # Full rebuild
 rebuild: clean all
 
--include $(DEPS)
+-include $(DEPS) $(WAYFINDER_DEPS)
 
