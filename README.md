@@ -95,7 +95,30 @@ bin/orcas build/demo/maze.json --threads 1 --time-limit 15
 python3 problems/maze/maze_viewer.py build/demo/maze.json --rows 11 --cols 11
 ```
 
-The small grid has optimal utility **120**; the seeded 11x11 maze has **967**.
+There are two maze generators with distinct purposes:
+
+- `problems/maze/maze_generator.py`: winding corridors and dead ends, with one
+  successful route and no loops. The command above uses this generator.
+- `problems/maze/maze_generator_loops.py`: loops and alternative routes, with
+  optional rooms and wall islands. Formerly `problems/ai_maze/maze_para.py`.
+
+For an 11x11 looped maze without carved rooms or wall islands:
+
+```bash
+python3 problems/maze/maze_generator_loops.py --rooms-rows 5 --rooms-cols 5 --seed 42 \
+  --room-count 0 --island-count 0 --duration 16 > build/demo/loops_parameters.json
+bin/wayfinder build/demo/loops_parameters.json > build/demo/loops.json
+bin/orcas build/demo/loops.json --threads 1 --time-limit 15
+python3 problems/maze/maze_viewer.py build/demo/loops.json --rows 11 --cols 11
+```
+
+This looped example has optimal utility **100** and reaches its required endpoint
+in 16 moves. Its horizon equals the minimum route length. The looped generator
+rewards each goal arrival, including revisits, and has no move penalty; with a
+longer horizon, repeated goal visits can be optimal. It does not automatically
+formulate a shortest-path objective. Room counts produce `2*r+1` by `2*c+1` cells.
+
+The small grid has optimal utility **120**; the corridor-maze example has **967**.
 `problems/maze/target_parameters.json` is a small target-reward case with optimum
 **100**. `problems/roomba/roomba_parameters_easy.json` is a 6x6 coverage experiment:
 a snake route proves optimum **-35**, but a 10-second CP-SAT run found no schedule.

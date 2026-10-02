@@ -1,10 +1,43 @@
-Run from the repository root:
+Run from the repository root. Requires Python 3, built bin/wayfinder and bin/orcas,
+and Matplotlib for viewing. Generated files stay under ignored build/.
 
-1. Generate parameters:
-   python3 problems/maze/maze_generator.py 11 11 42 > /tmp/maze_parameters.json
+1. Choose a generator. Both commands below make an 11x11 maze.
 
-2. Generate an ORCAS problem:
-   ./bin/wayfinder /tmp/maze_parameters.json > /tmp/maze_problem.json
+   mkdir -p build/demo
 
-3. Solve it (the solution is written into that JSON file):
-   ./bin/orcas /tmp/maze_problem.json --threads 1 --time-limit 15
+   Corridors and dead ends, with one successful route and no loops:
+   python3 problems/maze/maze_generator.py 11 11 42 > build/demo/maze_parameters.json
+   Verified optimal utility: 967.
+
+   Loops and alternative routes, without carved rooms or wall islands:
+   python3 problems/maze/maze_generator_loops.py --rooms-rows 5 --rooms-cols 5 --seed 42 \
+     --room-count 0 --island-count 0 --duration 16 > build/demo/maze_parameters.json
+   Verified optimal utility: 100, with 16 moves to the required endpoint.
+
+2. Generate the ORCAS problem:
+   bin/wayfinder build/demo/maze_parameters.json > build/demo/maze.json
+
+3. Solve it (writes the solution into build/demo/maze.json):
+   bin/orcas build/demo/maze.json --threads 1 --time-limit 15
+
+4. View the maze and selected route:
+   python3 problems/maze/maze_viewer.py build/demo/maze.json --rows 11 --cols 11
+   Add --out build/demo/maze.png to save a picture instead.
+
+Looped generator options:
+--rooms-rows R and --rooms-cols C produce a (2*R+1) by (2*C+1) grid.
+--seed makes layouts reproducible; --braid controls extra openings/loops.
+Room/island defaults are unchanged; use the zero-count flags to disable them.
+
+The looped generator rewards every arrival at the goal, including revisits,
+and imposes no move penalty. The example's 16-step horizon equals its minimum
+route length, preventing repeated goal rewards. With its default longer horizon,
+repeated goal visits can be optimal. It is not automatically a shortest-path
+optimization problem.
+
+The looped generator was moved from problems/ai_maze/maze_para.py. To reproduce
+the 61x61 wall layout in Figures 1-6 and 10, use its original defaults:
+   python3 problems/maze/maze_generator_loops.py --rooms-rows 30 --rooms-cols 30 --seed 1 \
+     > build/demo/figure_maze_parameters.json
+Historical endpoints/routes vary. Add --room-count 0 --island-count 0 for a
+different layout without those additions.
