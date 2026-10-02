@@ -119,8 +119,8 @@ def carve_perfect_maze(open_cell: list[list[bool]], rooms_r: int, rooms_c: int, 
 
 def braid_maze(open_cell: list[list[bool]], braid_p: float, rng: random.Random) -> None:
     """
-    Add loops by opening some walls between already-open regions.
-    We target "wall cells" that separate two open cells in 4-neighborhood.
+    Add loops through corridor-separating walls, preserving lattice corner posts.
+    With carved rooms disabled, this keeps every passage one cell wide.
     """
     rows = len(open_cell)
     cols = len(open_cell[0])
@@ -129,6 +129,10 @@ def braid_maze(open_cell: list[list[bool]], braid_p: float, rng: random.Random) 
     for y in range(1, rows - 1):
         for x in range(1, cols - 1):
             if open_cell[y][x]:
+                continue
+            # Keep the corner posts: open only walls between lattice cells.
+            # Every 2x2 block then retains a wall when carved rooms are disabled.
+            if (x + y) % 2 != 1:
                 continue
             # If this wall has open on both sides horizontally or vertically, it's a removable wall.
             if open_cell[y][x - 1] and open_cell[y][x + 1]:
@@ -606,10 +610,10 @@ def main() -> None:
     ap.add_argument("--rooms-cols", type=int, default=20, help="maze rooms cols (final cols = 2*c + 1)")
     ap.add_argument("--seed", type=int, default=1, help="PRNG seed")
     ap.add_argument("--braid", type=float, default=0.18, help="probability to remove extra walls (loops) [0..1]")
-    ap.add_argument("--room-count", type=int, default=4, help="number of rectangular rooms to carve")
+    ap.add_argument("--room-count", type=int, default=0, help="number of rectangular rooms to carve (widens passages; default 0)")
     ap.add_argument("--room-min", type=int, default=2, help="min room size in cells")
     ap.add_argument("--room-max", type=int, default=5, help="max room size in cells")
-    ap.add_argument("--island-count", type=int, default=10, help="number of wall-islands to add (keeps solvable)")
+    ap.add_argument("--island-count", type=int, default=0, help="number of wall-islands to add (default 0)")
     ap.add_argument("--island-size", type=int, default=2, help="island block side length (>=1)")
     ap.add_argument("--goal-reward", type=int, default=100, help="cell_weight added at ending cell (0 disables)")
     ap.add_argument("--duration", type=int, default=0, help="simulation duration (0 => auto)")

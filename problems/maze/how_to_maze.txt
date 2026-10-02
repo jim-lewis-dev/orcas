@@ -11,8 +11,8 @@ and Matplotlib for viewing. Generated files stay under ignored build/.
 
    Loops and alternative routes, without carved rooms or wall islands:
    python3 problems/maze/maze_generator_loops.py --rooms-rows 5 --rooms-cols 5 --seed 42 \
-     --room-count 0 --island-count 0 --duration 16 > build/demo/maze_parameters.json
-   Verified optimal utility: 100, with 16 moves to the required endpoint.
+     --duration 20 > build/demo/maze_parameters.json
+   Verified optimal utility: 100, with 20 moves to the required endpoint.
 
 2. Generate the ORCAS problem:
    bin/wayfinder build/demo/maze_parameters.json > build/demo/maze.json
@@ -27,17 +27,19 @@ and Matplotlib for viewing. Generated files stay under ignored build/.
 Looped generator options:
 --rooms-rows R and --rooms-cols C produce a (2*R+1) by (2*C+1) grid.
 --seed makes layouts reproducible; --braid controls extra openings/loops.
-Room/island defaults are unchanged; use the zero-count flags to disable them.
+Default --braid is 0.18. Corner walls are preserved to keep corridors one cell wide.
+Rooms and islands default to zero. Explicitly enabling rooms widens passages.
 
 The looped generator rewards every arrival at the goal, including revisits,
-and imposes no move penalty. The example's 16-step horizon equals its minimum
+and imposes no move penalty. The example's 20-step horizon equals its minimum
 route length, preventing repeated goal rewards. With its default longer horizon,
 repeated goal visits can be optimal. It is not automatically a shortest-path
 optimization problem.
 
-The looped generator was moved from problems/ai_maze/maze_para.py. To reproduce
-the 61x61 wall layout in Figures 1-6 and 10, use its original defaults:
+For a larger 61x61 maze using the same one-cell-wide corridors:
    python3 problems/maze/maze_generator_loops.py --rooms-rows 30 --rooms-cols 30 --seed 1 \
-     > build/demo/figure_maze_parameters.json
-Historical endpoints/routes vary. Add --room-count 0 --island-count 0 for a
-different layout without those additions.
+     > build/demo/large_maze_parameters.json
+
+The generator was moved from problems/ai_maze/maze_para.py. Corrected loop carving
+changes the layout for a given seed. The old Figures 1-6 and 10 used the previous
+algorithm and cannot be reproduced by repeating their seed with this version.

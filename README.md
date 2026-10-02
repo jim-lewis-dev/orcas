@@ -100,20 +100,23 @@ There are two maze generators with distinct purposes:
 - `problems/maze/maze_generator.py`: winding corridors and dead ends, with one
   successful route and no loops. The command above uses this generator.
 - `problems/maze/maze_generator_loops.py`: loops and alternative routes, with
-  optional rooms and wall islands. Formerly `problems/ai_maze/maze_para.py`.
+  one-cell-wide corridors by default. Formerly `problems/ai_maze/maze_para.py`.
 
-For an 11x11 looped maze without carved rooms or wall islands:
+The default `--braid 0.18` adds loops while preserving corner walls. Rooms and
+wall islands default to zero; explicitly enabling rooms widens passages.
+
+For an 11x11 looped maze:
 
 ```bash
 python3 problems/maze/maze_generator_loops.py --rooms-rows 5 --rooms-cols 5 --seed 42 \
-  --room-count 0 --island-count 0 --duration 16 > build/demo/loops_parameters.json
+  --duration 20 > build/demo/loops_parameters.json
 bin/wayfinder build/demo/loops_parameters.json > build/demo/loops.json
 bin/orcas build/demo/loops.json --threads 1 --time-limit 15
 python3 problems/maze/maze_viewer.py build/demo/loops.json --rows 11 --cols 11
 ```
 
 This looped example has optimal utility **100** and reaches its required endpoint
-in 16 moves. Its horizon equals the minimum route length. The looped generator
+in 20 moves. Its horizon equals the minimum route length. The looped generator
 rewards each goal arrival, including revisits, and has no move penalty; with a
 longer horizon, repeated goal visits can be optimal. It does not automatically
 formulate a shortest-path objective. Room counts produce `2*r+1` by `2*c+1` cells.
