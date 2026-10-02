@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# maze_viewer2.py
+# maze_viewer.py
 #
-# Event-based ORCAS maze viewer.
+# View Wayfinder parameters, an unsolved problem, or a solved ORCAS maze.
 #
 # Goals:
 # - Follow solver moves via solution.event_timeline.starts.
@@ -120,6 +120,41 @@ def find_start_cell(problem: dict, cells: dict):
         die("expected exactly 1 starting cell with initial level 1; found %d" % len(start_ids))
 
     return start_ids[0]
+
+
+def parameter_layout(parameters: dict, rows_arg, cols_arg):
+    """Read exact dimensions and walls directly, without Wayfinder or a solver."""
+    rows = parameters['grid'].get('rows')
+    cols = parameters['grid'].get('cols')
+    if any(type(n) is not int or n <= 0 for n in (rows, cols)):
+        die("grid.rows and grid.cols must be positive integers")
+    if ((rows_arg is not None and rows_arg != rows)
+            or (cols_arg is not None and cols_arg != cols)):
+        die("--rows/--cols must match the dimensions in the parameter file")
+
+    walls = parameters.get('excluded_cells', [])
+    if not isinstance(walls, list) or any(type(w) is not int or not 0 <= w < rows * cols for w in walls):
+        die("excluded_cells must contain integer cell numbers inside the grid")
+    walls = set(walls)
+    cells = {w: (w % cols, w // cols) for w in range(rows * cols) if w not in walls}
+
+    def endpoint(field):
+        w = parameters.get('simulation', {}).get(field)
+        if w is None:
+            return None
+        if type(w) is not int or w not in cells:
+            die(field + " must identify an open cell inside the grid")
+        return cells[w]
+
+    return rows, cols, cells, endpoint('starting_cell_number'), endpoint('ending_cell_number')
+
+
+def find_goal_cell(problem: dict, cells: dict):
+    # Wayfinder writes an exact final occupancy of 1 for a required endpoint.
+    goals = [cells[int(rid)] for rid, value in problem.get('final_resource_levels', {}).items()
+             if str(rid).isdigit() and int(rid) in cells
+             and isinstance(value, (int, float)) and value == 1]
+    return goals[0] if len(goals) == 1 else None
 
 
 def parse_event_move_from_name(e: dict):
@@ -255,13 +290,24 @@ def render(problem_path: str,
            cols_arg: int | None,
            y_down: bool) -> None:
     problem = load_json(problem_path)
-    cells = parse_cells(problem)
-
-    cols = cols_arg if cols_arg is not None else infer_cols_from_id_mapping(cells)
-    rows = rows_arg if rows_arg is not None else infer_rows_from_coords(cells)
+    path_json = None
+    if 'grid' in problem:
+        rows, cols, cells, start_xy_json, goal_xy_json = parameter_layout(problem, rows_arg, cols_arg)
+    else:
+        cells = parse_cells(problem)
+        cols = cols_arg if cols_arg is not None else infer_cols_from_id_mapping(cells)
+        rows = rows_arg if rows_arg is not None else infer_rows_from_coords(cells)
+        start_xy_json = cells[find_start_cell(problem, cells)]
+        goal_xy_json = find_goal_cell(problem, cells)
+        if 'solution' in problem:
+            starts = extract_event_starts(problem)
+            id_to_move = build_event_move_map(problem, cells)
+            path_json = follow_path(starts, id_to_move, start_xy_json)
 
     if cols <= 0 or rows <= 0:
         die("rows/cols must be > 0")
+    if any(not (0 <= x < cols and 0 <= y < rows) for x, y in cells.values()):
+        die("rows/cols would crop open cells; increase the dimensions")
 
     # Map JSON y to display y.
     def y_to_disp(y: int) -> int:
@@ -275,25 +321,17 @@ def render(problem_path: str,
         if 0 <= x < cols and 0 <= y < rows:
             grid[y][x] = 1
 
-    # Path (in JSON coords)
-    start_id = find_start_cell(problem, cells)
-    start_xy_json = cells[start_id]
-
-    starts = extract_event_starts(problem)
-    id_to_move = build_event_move_map(problem, cells)
-    path_json = follow_path(starts, id_to_move, start_xy_json)
-
     # Convert to display coords, then center-to-center
     xs = []
     ys = []
-    for (x_json, y_json) in path_json:
+    for (x_json, y_json) in path_json or []:
         x = x_json
         y = y_to_disp(y_json)
         xs.append(x + 0.5)
         ys.append(y + 0.5)
 
     fig_w = max(6.0, cols / 10.0)
-    fig_h = max(4.0, rows / 6.0)
+    fig_h = max(3.0, fig_w * rows / cols + 0.5)
 
     fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=dpi)
 
@@ -308,11 +346,15 @@ def render(problem_path: str,
         vmax=1
     )
 
-    ax.plot(xs, ys, color="red", linewidth=linewidth,
-            solid_capstyle="round", solid_joinstyle="round")
+    if path_json is not None:
+        ax.plot(xs, ys, color="red", linewidth=linewidth,
+                solid_capstyle="round", solid_joinstyle="round")
 
-    ax.plot(xs[0], ys[0], marker="o", markersize=6, color="lime")
-    ax.plot(xs[-1], ys[-1], marker="o", markersize=6, color="cyan")
+    end_xy_json = goal_xy_json if goal_xy_json is not None else (path_json[-1] if path_json else None)
+    for point, color in ((start_xy_json, 'lime'), (end_xy_json, 'cyan')):
+        if point is not None:
+            ax.plot(point[0] + 0.5, y_to_disp(point[1]) + 0.5,
+                    marker='o', markersize=6, color=color)
 
     ax.set_xlim(0, cols)
     ax.set_ylim(0, rows)
@@ -328,7 +370,7 @@ def render(problem_path: str,
         ax.set_xticks([])
         ax.set_yticks([])
 
-    ax.set_title("ORCAS solution path (events-based)")
+    ax.set_title("Maze with solution" if path_json is not None else "Maze (unsolved)")
 
     fig.tight_layout()
 
@@ -340,8 +382,8 @@ def render(problem_path: str,
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("problem_statement_json", help="problem_statement.json produced by ORCAS (with solution)")
+    ap = argparse.ArgumentParser(description="View a maze before or after solving. Green=start, cyan=goal, red=solution path.")
+    ap.add_argument("maze_json", help="Wayfinder parameters or an ORCAS problem statement, with or without a solution")
     ap.add_argument("--out", default=None, help="write PNG to this path (default: show window)")
     ap.add_argument("--linewidth", type=float, default=3.5, help="path line thickness (default: 3.5)")
     ap.add_argument("--dpi", type=int, default=150, help="PNG DPI when saving (default: 150)")
@@ -353,7 +395,7 @@ def main():
     args = ap.parse_args()
 
     render(
-        problem_path=args.problem_statement_json,
+        problem_path=args.maze_json,
         out_path=args.out,
         linewidth=args.linewidth,
         dpi=args.dpi,
@@ -366,4 +408,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

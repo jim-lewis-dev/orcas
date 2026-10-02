@@ -83,45 +83,47 @@ Wayfinder converts grid parameters into an ORCAS problem; ORCAS then solves it.
 It supports excluded cells, orthogonal/diagonal/self moves, required endpoints,
 move costs, visit/entry limits, and shared per-cell reward caps.
 
+Generate and view a maze **without running Wayfinder or ORCAS** (Python 3.10+
+and Matplotlib):
+
+```bash
+mkdir -p build/demo
+python3 problems/maze/maze_generator.py --rows 61 --cols 61 --seed 1 > build/demo/maze_parameters.json
+python3 problems/maze/maze_viewer.py build/demo/maze_parameters.json
+```
+
+There is one generator, `problems/maze/maze_generator.py`. It uses the improved
+AI generator's one-cell-wide passages, with loops enabled by default. Add
+`--no-loops` for dead ends and exactly one route between any two open cells.
+`--rows` and `--cols` count actual cells, including border walls; both must be
+odd and at least 5. There are no room or island settings.
+
+The viewer accepts parameters or a generated problem, before or after solving.
+Green marks the start, cyan the goal (or final position if no goal is specified),
+and a saved solution adds a red route. Add `--grid` for cell lines or
+`--out build/demo/maze.png` to save an image. Parameters contain exact dimensions;
+for other problem statements, use `--rows`/`--cols` if inference is insufficient.
+Sonar plots timelines, not the spatial maze.
+
+For a small optimization example:
+
 ```bash
 make bin/wayfinder   # This target does not require OR-Tools.
-mkdir -p build/demo
-bin/wayfinder problems/wayfinder/demo_parameters.json > build/demo/grid.json
-bin/orcas build/demo/grid.json --threads 1 --time-limit 15
-
-python3 problems/maze/maze_generator.py 11 11 42 > build/demo/maze_parameters.json
+python3 problems/maze/maze_generator.py --rows 11 --cols 11 --seed 42 --duration 20 > build/demo/maze_parameters.json
 bin/wayfinder build/demo/maze_parameters.json > build/demo/maze.json
 bin/orcas build/demo/maze.json --threads 1 --time-limit 15
-python3 problems/maze/maze_viewer.py build/demo/maze.json --rows 11 --cols 11
+python3 problems/maze/maze_viewer.py build/demo/maze.json
 ```
 
-There are two maze generators with distinct purposes:
+This example has optimal utility **100** and reaches its required endpoint in
+20 moves. Its horizon equals the minimum route length. The generator rewards
+each goal arrival, including revisits, and has no move penalty; with the default
+longer horizon, repeated goal visits can be optimal. The generated parameters
+are a starting point for optimization experiments, not automatically a
+shortest-path objective. A large maze can be quick to generate but expensive
+to optimize; start with the small example when solving.
 
-- `problems/maze/maze_generator.py`: winding corridors and dead ends, with one
-  successful route and no loops. The command above uses this generator.
-- `problems/maze/maze_generator_loops.py`: loops and alternative routes, with
-  one-cell-wide corridors by default. Formerly `problems/ai_maze/maze_para.py`.
-
-The default `--braid 0.18` adds loops while preserving corner walls. Rooms and
-wall islands default to zero; explicitly enabling rooms widens passages.
-
-For an 11x11 looped maze:
-
-```bash
-python3 problems/maze/maze_generator_loops.py --rooms-rows 5 --rooms-cols 5 --seed 42 \
-  --duration 20 > build/demo/loops_parameters.json
-bin/wayfinder build/demo/loops_parameters.json > build/demo/loops.json
-bin/orcas build/demo/loops.json --threads 1 --time-limit 15
-python3 problems/maze/maze_viewer.py build/demo/loops.json --rows 11 --cols 11
-```
-
-This looped example has optimal utility **100** and reaches its required endpoint
-in 20 moves. Its horizon equals the minimum route length. The looped generator
-rewards each goal arrival, including revisits, and has no move penalty; with a
-longer horizon, repeated goal visits can be optimal. It does not automatically
-formulate a shortest-path objective. Room counts produce `2*r+1` by `2*c+1` cells.
-
-The small grid has optimal utility **120**; the corridor-maze example has **967**.
+`problems/wayfinder/demo_parameters.json` has optimal utility **120**.
 `problems/maze/target_parameters.json` is a small target-reward case with optimum
 **100**. `problems/roomba/roomba_parameters_easy.json` is a 6x6 coverage experiment:
 a snake route proves optimum **-35**, but a 10-second CP-SAT run found no schedule.

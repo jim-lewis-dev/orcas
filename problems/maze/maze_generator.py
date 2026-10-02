@@ -1,255 +1,445 @@
 #!/usr/bin/env python3
-# Real maze generator (1-cell-wide corridors, 1-cell-wide walls) on an m x n grid.
-#
-# Grid indexing (origin lower-left):
-#   W = n*Y + X
-#   X = W % n
-#   Y = W // n
-#
-# Output:
-#   - JSON object to stdout (machine-readable)
-#   - ASCII sanity check to stderr (human-readable)
-#
-# Constraint:
-#   m and n must be odd and >= 3 for 1-wide walls/corridors.
+"""Generate Wayfinder parameters for a maze with one-cell-wide passages.
 
-from collections import deque
+Rows and columns count actual grid cells, including the outer wall.
+Loops are on by default; --no-loops produces a tree maze with dead ends.
+"""
+
+import argparse
 import json
 import random
 import sys
+from collections import deque
 
 
-def w_of_xy(x, y, n):
-    return n * y + x
+def die(msg: str) -> None:
+    print("error: " + msg, file=sys.stderr)
+    sys.exit(1)
 
 
-def xy_of_w(w, n):
-    return (w % n, w // n)
+def w_of_xy(x: int, y: int, cols: int) -> int:
+    return y * cols + x
 
 
-def neighbors4_xy(x, y, m, n):
-    if x > 0:
-        yield (x - 1, y)
-    if x + 1 < n:
-        yield (x + 1, y)
-    if y > 0:
-        yield (x, y - 1)
-    if y + 1 < m:
-        yield (x, y + 1)
+def xy_of_w(w: int, cols: int) -> tuple[int, int]:
+    return (w % cols, w // cols)
 
 
-def neighbors4_w(w, m, n):
-    x, y = xy_of_w(w, n)
-    for nx, ny in neighbors4_xy(x, y, m, n):
-        yield w_of_xy(nx, ny, n)
+def in_bounds(x: int, y: int, rows: int, cols: int) -> bool:
+    return 0 <= x < cols and 0 <= y < rows
 
 
-def render_ascii(grid, start_w, goal_w, m, n):
-    sx, sy = xy_of_w(start_w, n)
-    gx, gy = xy_of_w(goal_w, n)
-
-    g2 = [row[:] for row in grid]
-    g2[sy][sx] = "S"
-    g2[gy][gx] = "E"
-
-    lines = []
-    for y in range(m - 1, -1, -1):
-        lines.append("".join(g2[y]))
-    return "\n".join(lines)
+def neighbors4(x: int, y: int):
+    return ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1))
 
 
-def is_solvable(m, n, start_w, goal_w, walls):
-    # BFS finds shortest paths in unweighted graphs. :contentReference[oaicite:1]{index=1}
-    if start_w in walls or goal_w in walls:
-        return False
-    q = deque([start_w])
-    seen = {start_w}
-    while q:
-        w = q.popleft()
-        if w == goal_w:
-            return True
-        for u in neighbors4_w(w, m, n):
-            if u in walls or u in seen:
-                continue
-            seen.add(u)
-            q.append(u)
-    return False
+# --------------------------
+# Maze generation (passage lattice)
+# --------------------------
 
+def carve_perfect_maze(open_cell: list[list[bool]], lattice_rows: int, lattice_cols: int, rng: random.Random) -> None:
+    """
+    open_cell is rows x cols with all False initially (walls).
+    Carve a tree through passage centers at (2*c+1, 2*r+1).
+    Adjacent centers are separated by one wall cell.
+    """
+    rows = len(open_cell)
+    cols = len(open_cell[0])
+    if rows != 2 * lattice_rows + 1 or cols != 2 * lattice_cols + 1:
+        die("internal: grid dimensions do not match passage lattice")
 
-def generate_perfect_maze_grid(m, n, rng):
-    # Enforce the 1-wide wall/corridor invariant.
-    if m < 3 or n < 3 or (m % 2) == 0 or (n % 2) == 0:
-        raise ValueError("m and n must be odd and >= 3 (example: 21 41)")
+    visited = [[False for _ in range(lattice_cols)] for _ in range(lattice_rows)]
 
-    # Rooms are the odd-coordinate cells; walls are even-coordinate cells.
-    rooms_m = (m - 1) // 2
-    rooms_n = (n - 1) // 2
+    def cell_xy(rr: int, cc: int) -> tuple[int, int]:
+        return (2 * cc + 1, 2 * rr + 1)
 
-    # Start with solid walls everywhere.
-    grid = [["#" for _ in range(n)] for _ in range(m)]
-
-    def room_to_cell(rx, ry):
-        # Room centers live on odd coordinates.
-        return (2 * rx + 1, 2 * ry + 1)
-
-    # Carve out all room centers as passages.
-    for ry in range(rooms_m):
-        for rx in range(rooms_n):
-            cx, cy = room_to_cell(rx, ry)
-            grid[cy][cx] = "."
-
-    # Randomized DFS / recursive-backtracker to carve a spanning-tree maze. :contentReference[oaicite:2]{index=2}
-    visited = [[False for _ in range(rooms_n)] for _ in range(rooms_m)]
-    stack = [(0, 0)]
-    visited[0][0] = True
+    stack = []
+    r0 = rng.randrange(lattice_rows)
+    c0 = rng.randrange(lattice_cols)
+    stack.append((r0, c0))
+    visited[r0][c0] = True
+    x0, y0 = cell_xy(r0, c0)
+    open_cell[y0][x0] = True
 
     while stack:
-        rx, ry = stack[-1]
+        r, c = stack[-1]
+        dirs = []
+        if r > 0 and not visited[r - 1][c]:
+            dirs.append((-1, 0))
+        if r + 1 < lattice_rows and not visited[r + 1][c]:
+            dirs.append((1, 0))
+        if c > 0 and not visited[r][c - 1]:
+            dirs.append((0, -1))
+        if c + 1 < lattice_cols and not visited[r][c + 1]:
+            dirs.append((0, 1))
 
-        cand = []
-        if rx > 0 and not visited[ry][rx - 1]:
-            cand.append((-1, 0))
-        if rx + 1 < rooms_n and not visited[ry][rx + 1]:
-            cand.append((1, 0))
-        if ry > 0 and not visited[ry - 1][rx]:
-            cand.append((0, -1))
-        if ry + 1 < rooms_m and not visited[ry + 1][rx]:
-            cand.append((0, 1))
-
-        if not cand:
+        if not dirs:
             stack.pop()
             continue
 
-        dx, dy = rng.choice(cand)
-        nrx, nry = rx + dx, ry + dy
+        dr, dc = rng.choice(dirs)
+        r2 = r + dr
+        c2 = c + dc
 
-        # Carve the wall cell between room centers.
-        cx, cy = room_to_cell(rx, ry)
-        wx, wy = cx + dx, cy + dy
-        grid[wy][wx] = "."
+        x1, y1 = cell_xy(r, c)
+        x2, y2 = cell_xy(r2, c2)
 
-        visited[nry][nrx] = True
-        stack.append((nrx, nry))
+        # carve the wall between (x1,y1) and (x2,y2)
+        wx = (x1 + x2) // 2
+        wy = (y1 + y2) // 2
 
-    # Standardized entrance/exit:
-    #   start: left boundary at (0,1)
-    #   goal : right boundary at (n-1, m-2)
-    start_x, start_y = 0, 1
-    goal_x, goal_y = n - 1, m - 2
+        open_cell[y1][x1] = True
+        open_cell[wy][wx] = True
+        open_cell[y2][x2] = True
 
-    grid[start_y][start_x] = "."
-    grid[goal_y][goal_x] = "."
+        visited[r2][c2] = True
+        stack.append((r2, c2))
 
-    # Ensure connected to interior.
-    grid[start_y][start_x + 1] = "."
-    grid[goal_y][goal_x - 1] = "."
 
-    start_w = w_of_xy(start_x, start_y, n)
-    goal_w = w_of_xy(goal_x, goal_y, n)
+def braid_maze(open_cell: list[list[bool]], braid_p: float, rng: random.Random) -> None:
+    """
+    Add loops through corridor-separating walls, preserving lattice corner posts.
+    Corner posts keep every passage one cell wide.
+    """
+    rows = len(open_cell)
+    cols = len(open_cell[0])
 
-    walls = set()
-    for y in range(m):
-        for x in range(n):
-            if grid[y][x] == "#":
-                walls.add(w_of_xy(x, y, n))
+    candidates = []
+    for y in range(1, rows - 1):
+        for x in range(1, cols - 1):
+            if open_cell[y][x]:
+                continue
+            # Keep the corner posts: open only walls between lattice cells.
+            # Every 2x2 block then retains a wall.
+            if (x + y) % 2 != 1:
+                continue
+            # If this wall has open on both sides horizontally or vertically, it's a removable wall.
+            if open_cell[y][x - 1] and open_cell[y][x + 1]:
+                candidates.append((x, y))
+            elif open_cell[y - 1][x] and open_cell[y + 1][x]:
+                candidates.append((x, y))
 
-    return {
-        "m": m,
-        "n": n,
-        "start_w": start_w,
-        "goal_w": goal_w,
-        "walls": walls,
-        "grid": grid,
-    }
+    rng.shuffle(candidates)
+    for (x, y) in candidates:
+        if rng.random() < braid_p:
+            open_cell[y][x] = True
 
-def shortest_path_len(m, n, start_w, goal_w, walls):
-    if start_w in walls or goal_w in walls:
-        return None
-    q = deque([start_w])
-    dist = {start_w: 0}
+
+# --------------------------
+# Graph utilities
+# --------------------------
+
+def bfs_farthest(open_cell: list[list[bool]], start: tuple[int, int]) -> tuple[tuple[int, int], dict[tuple[int, int], tuple[int, int] | None], dict[tuple[int, int], int]]:
+    rows = len(open_cell)
+    cols = len(open_cell[0])
+    sx, sy = start
+    if not open_cell[sy][sx]:
+        die("internal: bfs start is not open")
+
+    q = deque([start])
+    parent = {start: None}
+    dist = {start: 0}
+    far = start
+
     while q:
-        w = q.popleft()
-        if w == goal_w:
-            return dist[w]
-        x = w % n
-        y = w // n
-        # 4-neighbors
-        if x > 0:
-            u = w - 1
-            if u not in walls and u not in dist:
-                dist[u] = dist[w] + 1
-                q.append(u)
-        if x + 1 < n:
-            u = w + 1
-            if u not in walls and u not in dist:
-                dist[u] = dist[w] + 1
-                q.append(u)
-        if y > 0:
-            u = w - n
-            if u not in walls and u not in dist:
-                dist[u] = dist[w] + 1
-                q.append(u)
-        if y + 1 < m:
-            u = w + n
-            if u not in walls and u not in dist:
-                dist[u] = dist[w] + 1
-                q.append(u)
-    return None
+        x, y = q.popleft()
+        if dist[(x, y)] > dist[far]:
+            far = (x, y)
+        for nx, ny in neighbors4(x, y):
+            if not in_bounds(nx, ny, rows, cols):
+                continue
+            if not open_cell[ny][nx]:
+                continue
+            if (nx, ny) in dist:
+                continue
+            parent[(nx, ny)] = (x, y)
+            dist[(nx, ny)] = dist[(x, y)] + 1
+            q.append((nx, ny))
 
-def main(argv):
-    # Usage:
-    #   ./maze_generator.py            -> defaults to 21 41
-    #   ./maze_generator.py 21 41      -> explicit grid
-    #   ./maze_generator.py 21 41 123  -> grid + seed
-    m = 21
-    n = 41
-    seed = None
+    return far, parent, dist
 
-    if len(argv) >= 3:
-        m = int(argv[1])
-        n = int(argv[2])
-    if len(argv) >= 4:
-        seed = int(argv[3])
+
+def reconstruct_path(parent: dict[tuple[int, int], tuple[int, int] | None],
+                     end: tuple[int, int]) -> list[tuple[int, int]]:
+    path = []
+    cur = end
+    while cur is not None:
+        path.append(cur)
+        cur = parent.get(cur, None)
+    path.reverse()
+    return path
+
+
+def build_adj(open_cell: list[list[bool]]) -> tuple[list[int], dict[int, int], list[list[int]]]:
+    """
+    Build graph on open cells with 4-neighbor edges.
+    Returns:
+      - verts: list of w ids
+      - w_to_i: mapping w -> index
+      - adj: adjacency list by index
+    """
+    rows = len(open_cell)
+    cols = len(open_cell[0])
+
+    verts = []
+    w_to_i = {}
+    for y in range(rows):
+        for x in range(cols):
+            if open_cell[y][x]:
+                w = w_of_xy(x, y, cols)
+                w_to_i[w] = len(verts)
+                verts.append(w)
+
+    adj = [[] for _ in range(len(verts))]
+    for w in verts:
+        i = w_to_i[w]
+        x, y = xy_of_w(w, cols)
+        for nx, ny in neighbors4(x, y):
+            if not in_bounds(nx, ny, rows, cols):
+                continue
+            if not open_cell[ny][nx]:
+                continue
+            w2 = w_of_xy(nx, ny, cols)
+            j = w_to_i[w2]
+            adj[i].append(j)
+    return verts, w_to_i, adj
+
+
+def bridges_tarjan(adj: list[list[int]]) -> set[tuple[int, int]]:
+    """
+    Tarjan bridge-finding on an undirected graph given adjacency list.
+    Returns set of bridges as normalized (min(u,v), max(u,v)) pairs of vertex indices.
+    """
+    sys.setrecursionlimit(max(1000000, 10 * len(adj) + 1000))
+
+    n = len(adj)
+    tin = [-1] * n
+    low = [0] * n
+    timer = 0
+    bridges = set()
+
+    def dfs(v: int, p: int) -> None:
+        nonlocal timer
+        tin[v] = timer
+        low[v] = timer
+        timer += 1
+        for to in adj[v]:
+            if to == p:
+                continue
+            if tin[to] != -1:
+                low[v] = min(low[v], tin[to])
+            else:
+                dfs(to, v)
+                low[v] = min(low[v], low[to])
+                if low[to] > tin[v]:
+                    a, b = (v, to) if v < to else (to, v)
+                    bridges.add((a, b))
+
+    for v in range(n):
+        if tin[v] == -1:
+            dfs(v, -1)
+
+    return bridges
+
+
+def path_has_cycle_edge(open_cell: list[list[bool]], start: tuple[int, int], end: tuple[int, int]) -> bool:
+    """
+    We guarantee "multiple solutions" by ensuring at least one edge on a found start->end path
+    is NOT a bridge (i.e., it lies on a cycle), implying an alternate route exists.
+    """
+    # Find a path (BFS tree)
+    end2, parent, dist = bfs_farthest(open_cell, start)
+    if end2 != end:
+        # We need parent/dist for this specific end; run BFS to end explicitly
+        q = deque([start])
+        parent = {start: None}
+        dist = {start: 0}
+        rows = len(open_cell)
+        cols = len(open_cell[0])
+        while q:
+            x, y = q.popleft()
+            if (x, y) == end:
+                break
+            for nx, ny in neighbors4(x, y):
+                if not in_bounds(nx, ny, rows, cols):
+                    continue
+                if not open_cell[ny][nx]:
+                    continue
+                if (nx, ny) in dist:
+                    continue
+                parent[(nx, ny)] = (x, y)
+                dist[(nx, ny)] = dist[(x, y)] + 1
+                q.append((nx, ny))
+
+    if end not in parent:
+        return False
+
+    path = reconstruct_path(parent, end)
+    if len(path) < 2:
+        return False
+
+    verts, w_to_i, adj = build_adj(open_cell)
+    br = bridges_tarjan(adj)
+
+    # check if any path edge is NOT a bridge
+    cols = len(open_cell[0])
+    for a, b in zip(path, path[1:]):
+        wa = w_of_xy(a[0], a[1], cols)
+        wb = w_of_xy(b[0], b[1], cols)
+        ia = w_to_i.get(wa, None)
+        ib = w_to_i.get(wb, None)
+        if ia is None or ib is None:
+            continue
+        u, v = (ia, ib) if ia < ib else (ib, ia)
+        if (u, v) not in br:
+            return True
+    return False
+
+
+# --------------------------
+# Start/end selection
+# --------------------------
+
+def pick_start(open_cell: list[list[bool]], rng: random.Random) -> tuple[int, int]:
+    """
+    Choose one of the four interior corners at random.
+    """
+    rows = len(open_cell)
+    cols = len(open_cell[0])
+
+    # Try a few deterministic-ish candidates
+    candidates = [(1, 1), (1, rows - 2), (cols - 2, 1), (cols - 2, rows - 2)]
+    rng.shuffle(candidates)
+    for x, y in candidates:
+        if in_bounds(x, y, rows, cols) and open_cell[y][x]:
+            return (x, y)
+
+    # Fallback: random open
+    opens = [(x, y) for y in range(rows) for x in range(cols) if open_cell[y][x]]
+    if not opens:
+        die("no open cells in maze")
+    return rng.choice(opens)
+
+
+def pick_end_far(open_cell: list[list[bool]], start: tuple[int, int]) -> tuple[int, int]:
+    far, parent, dist = bfs_farthest(open_cell, start)
+    return far
+
+
+# --------------------------
+# Output Wayfinder parameters
+# --------------------------
+
+def build_params_json(open_cell: list[list[bool]],
+                      duration: int,
+                      start_xy: tuple[int, int],
+                      end_xy: tuple[int, int],
+                      goal_reward: int) -> dict:
+    rows = len(open_cell)
+    cols = len(open_cell[0])
+
+    excluded = []
+    cell_weight = [0] * (rows * cols)
+
+    for y in range(rows):
+        for x in range(cols):
+            if not open_cell[y][x]:
+                excluded.append(w_of_xy(x, y, cols))
+
+    start_w = w_of_xy(start_xy[0], start_xy[1], cols)
+    end_w = w_of_xy(end_xy[0], end_xy[1], cols)
+
+    # Reward each arrival at the required endpoint, including repeat arrivals.
+    if goal_reward != 0:
+        cell_weight[end_w] = int(goal_reward)
+
+    out = {
+        "grid": {"rows": rows, "cols": cols},
+        "simulation": {
+            "simulation_duration": int(duration),
+            "starting_cell_number": int(start_w),
+            "ending_cell_number": int(end_w),
+        },
+        "connected_cells": {
+            "orthogonal": True,
+            "diagonal": False,
+            "allow_self": False,
+        },
+        "cell_weight": cell_weight,
+        "excluded_cells": excluded,
+    }
+    return out
+
+
+def auto_duration(open_cell: list[list[bool]], start: tuple[int, int], end: tuple[int, int]) -> int:
+    # A decent default: shortest_path_len * 3 (gives slack for non-shortest solutions),
+    # with a floor so tiny mazes still have time.
+    rows = len(open_cell)
+    cols = len(open_cell[0])
+    q = deque([start])
+    dist = {start: 0}
+    while q:
+        x, y = q.popleft()
+        if (x, y) == end:
+            break
+        for nx, ny in neighbors4(x, y):
+            if not in_bounds(nx, ny, rows, cols):
+                continue
+            if not open_cell[ny][nx]:
+                continue
+            if (nx, ny) in dist:
+                continue
+            dist[(nx, ny)] = dist[(x, y)] + 1
+            q.append((nx, ny))
+    sp = dist.get(end, None)
+    if sp is None:
+        return max(50, rows * cols // 4)
+    return max(50, 3 * (sp + 1))
+
+
+def generate_maze_params(rows: int, cols: int, seed: int, loops: bool,
+                         goal_reward: int, duration: int | None) -> dict:
+    if rows < 5 or cols < 5 or rows % 2 == 0 or cols % 2 == 0:
+        die("rows and cols must be odd numbers >= 5 (including border walls)")
+    if duration is not None and duration < 1:
+        die("duration must be positive, or use 0 for automatic duration")
 
     rng = random.Random(seed)
-    maze = generate_perfect_maze_grid(m, n, rng)
+    for _ in range(200):
+        open_cell = [[False for _ in range(cols)] for _ in range(rows)]
+        carve_perfect_maze(open_cell, (rows - 1) // 2, (cols - 1) // 2, rng)
+        if loops:
+            # The approved loop density; retain all lattice corner posts.
+            braid_maze(open_cell, 0.18, rng)
 
-    start_w = maze["start_w"]
-    goal_w = maze["goal_w"]
-    walls = maze["walls"]
-    grid = maze["grid"]
+        start_xy = pick_start(open_cell, rng)
+        end_xy = pick_end_far(open_cell, start_xy)
+        # A cycle elsewhere is insufficient: require an alternative start-to-end route.
+        if loops and not path_has_cycle_edge(open_cell, start_xy, end_xy):
+            continue
 
-    # Build Wayfinder parameters.
-    cell_weight = [-1] * (m * n)
-    cell_weight[goal_w] = 1000
+        horizon = duration if duration is not None else auto_duration(open_cell, start_xy, end_xy)
+        return build_params_json(open_cell, horizon, start_xy, end_xy, goal_reward)
 
-    excluded_cells = sorted(walls)
+    die("could not generate alternate routes after 200 attempts; try another seed")
+    return {}
 
-    # Use the computed route length as the scheduling horizon.
-    L = shortest_path_len(m, n, start_w, goal_w, walls)
-    simulation_duration = L
 
-    obj = {
-        "grid": {"rows": m, "cols": n},
-        "cell_weight": cell_weight,
-        "excluded_cells": excluded_cells,
-        "simulation": {
-            "starting_cell_number": start_w,
-            "simulation_duration": simulation_duration,
-        },
-    }
-
-    # JSON to stdout (clean).
-    sys.stdout.write(json.dumps(obj, indent=2))
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--rows", type=int, default=21, help="actual cell rows, odd and >= 5 (default: 21)")
+    ap.add_argument("--cols", type=int, default=41, help="actual cell columns, odd and >= 5 (default: 41)")
+    ap.add_argument("--seed", type=int, default=1, help="seed for reproducible layouts (default: 1)")
+    ap.add_argument("--loops", action=argparse.BooleanOptionalAction, default=True,
+                    help="allow alternative routes; --no-loops gives a tree maze (default: on)")
+    ap.add_argument("--duration", type=int, default=0, help="simulation duration; 0 chooses automatically (default: 0)")
+    ap.add_argument("--goal-reward", type=int, default=100, help="utility per goal arrival, including revisits (default: 100)")
+    args = ap.parse_args()
+    params = generate_maze_params(args.rows, args.cols, args.seed, args.loops,
+                                  args.goal_reward, args.duration or None)
+    json.dump(params, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
-
-    # ASCII sanity check to stderr (so it doesn't pollute JSON).
-    sys.stderr.write(f"m = {m} n = {n}\n")
-    sys.stderr.write(f"start_w = {start_w} goal_w = {goal_w} walls = {len(walls)}\n")
-    sys.stderr.write(f"solvable = {is_solvable(m, n, start_w, goal_w, walls)}\n")
-    sys.stderr.write(render_ascii(grid, start_w, goal_w, m, n))
-    sys.stderr.write("\n")
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    main()

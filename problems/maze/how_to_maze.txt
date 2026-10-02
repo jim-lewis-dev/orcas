@@ -1,45 +1,48 @@
-Run from the repository root. Requires Python 3, built bin/wayfinder and bin/orcas,
-and Matplotlib for viewing. Generated files stay under ignored build/.
+Run all commands from the repository root.
+Generate: Python 3.10+. View: Matplotlib. Solve: built bin/wayfinder and bin/orcas.
+Generated files belong under ignored build/.
 
-1. Choose a generator. Both commands below make an 11x11 maze.
+GENERATE AND VIEW (NO SOLVER NEEDED)
 
-   mkdir -p build/demo
+mkdir -p build/demo
+python3 problems/maze/maze_generator.py --rows 61 --cols 61 --seed 1 > build/demo/maze_parameters.json
+python3 problems/maze/maze_viewer.py build/demo/maze_parameters.json
 
-   Corridors and dead ends, with one successful route and no loops:
-   python3 problems/maze/maze_generator.py 11 11 42 > build/demo/maze_parameters.json
-   Verified optimal utility: 967.
+Rows/cols are actual cells INCLUDING the outer wall: odd numbers >= 5.
+Loops are on by default, at the approved density (0.18 opening probability).
+Add --no-loops to the generation command for exactly one route between any
+pair of open cells. Both modes keep connected, one-cell-wide passages.
+The same seed and options reproduce the same layout.
+There are no room, island, or room-dimension options.
 
-   Loops and alternative routes, without carved rooms or wall islands:
-   python3 problems/maze/maze_generator_loops.py --rooms-rows 5 --rooms-cols 5 --seed 42 \
-     --duration 20 > build/demo/maze_parameters.json
-   Verified optimal utility: 100, with 20 moves to the required endpoint.
+Viewer: green=start, cyan=goal, red=solved route. No red route before solving.
+Add --grid to show cell lines, or --out build/demo/maze.png to save an image.
+It also accepts unsolved and solved ORCAS problem statements. Parameters store
+exact dimensions; use --rows/--cols for a problem if inference is insufficient.
+Sonar is for resource, event, and objective timelines, not spatial maze viewing.
 
-2. Generate the ORCAS problem:
-   bin/wayfinder build/demo/maze_parameters.json > build/demo/maze.json
+SMALL SOLVE EXAMPLE
 
-3. Solve it (writes the solution into build/demo/maze.json):
-   bin/orcas build/demo/maze.json --threads 1 --time-limit 15
+python3 problems/maze/maze_generator.py --rows 11 --cols 11 --seed 42 --duration 20 > build/demo/maze_parameters.json
+bin/wayfinder build/demo/maze_parameters.json > build/demo/maze.json
+bin/orcas build/demo/maze.json --threads 1 --time-limit 15
+python3 problems/maze/maze_viewer.py build/demo/maze.json
 
-4. View the maze and selected route:
-   python3 problems/maze/maze_viewer.py build/demo/maze.json --rows 11 --cols 11
-   Add --out build/demo/maze.png to save a picture instead.
+Verified optimum: 100; 20 moves to the required endpoint. This horizon equals
+the minimum route length. Without --duration, the horizon is chosen as the
+larger of 50 and 3*(shortest route length + 1).
 
-Looped generator options:
---rooms-rows R and --rooms-cols C produce a (2*R+1) by (2*C+1) grid.
---seed makes layouts reproducible; --braid controls extra openings/loops.
-Default --braid is 0.18. Corner walls are preserved to keep corridors one cell wide.
-Rooms and islands default to zero. Explicitly enabling rooms widens passages.
+The generator rewards EVERY arrival at the goal, including revisits, and has
+no move penalty. A longer horizon can reward returning to the goal repeatedly.
+Edit the parameters to express your optimization experiment. Large mazes may
+be fast to generate and slow to optimize.
 
-The looped generator rewards every arrival at the goal, including revisits,
-and imposes no move penalty. The example's 20-step horizon equals its minimum
-route length, preventing repeated goal rewards. With its default longer horizon,
-repeated goal visits can be optimal. It is not automatically a shortest-path
-optimization problem.
+CONSOLIDATION
 
-For a larger 61x61 maze using the same one-cell-wide corridors:
-   python3 problems/maze/maze_generator_loops.py --rooms-rows 30 --rooms-cols 30 --seed 1 \
-     > build/demo/large_maze_parameters.json
-
-The generator was moved from problems/ai_maze/maze_para.py. Corrected loop carving
-changes the layout for a given seed. The old Figures 1-6 and 10 used the previous
-algorithm and cannot be reproduced by repeating their seed with this version.
+The improved AI generator now lives at problems/maze/maze_generator.py.
+It replaces the original corridor generator and maze_generator_loops.py;
+--no-loops handles the corridor case. Old positional arguments and room flags
+are removed. The old corridor generator's seeds and utility 967 example no
+longer apply. The old Figures 1-6 and 10 share the earlier AI layout; corrected
+loop carving changes those layouts. The approved narrow 61x61 middle picture
+is reproduced by the first command above.
