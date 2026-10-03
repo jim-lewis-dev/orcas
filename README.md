@@ -125,9 +125,8 @@ to optimize; start with the small example when solving.
 
 `problems/wayfinder/demo_parameters.json` has optimal utility **120**.
 `problems/maze/target_parameters.json` is a small target-reward case with optimum
-**100**. `problems/roomba/roomba_parameters_easy.json` is a 6x6 coverage experiment:
+**100**. `problems/roomba/coverage_open_floor.json` is a 6x6 coverage experiment:
 a snake route proves optimum **-35**, but a 10-second CP-SAT run found no schedule.
-Its filename does not promise an easy optimization problem.
 
 There is one parameter schema: `grid.rows`, `grid.cols`, and
 `simulation.simulation_duration`; see `source/wayfinder.cpp` for all fields.
