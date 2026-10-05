@@ -4,6 +4,18 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <iomanip>
+#include <limits>
+#include <stdexcept>
+#include <cerrno>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "resource.hpp"
 #include "event.hpp"
@@ -11,8 +23,128 @@
 #include "problem_statement.hpp"
 #include "formulation_builder.hpp"
 #include "json_pretty.hpp"
+#include "schedule_validation.hpp"
 
 using json11::Json;
+
+using Clock = std::chrono::steady_clock;
+
+static double seconds_since(Clock::time_point start) {
+	return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+static int nonnegative_integer(const std::string &text) {
+	int value = 0;
+	const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+	if (text.empty() || result.ec != std::errc{} || result.ptr != text.data() + text.size() || value < 0)
+		throw std::invalid_argument("expected a nonnegative integer");
+	return value;
+}
+
+static bool read_text(const std::filesystem::path &path, std::string &text) {
+	std::ifstream stream(path, std::ios::binary);
+	if (!stream) return false;
+	std::ostringstream buffer;
+	buffer << stream.rdbuf();
+	if (stream.bad()) return false;
+	text = buffer.str();
+	return true;
+}
+
+// Check the integer assignment before decoding it into a public schedule.
+static bool check_assignment(const NeutralModel &model, const Solution &sol,
+							 long long &objective, std::string &err) {
+	const auto &values = sol.var_values;
+	if (values.size() != model.var_bounds.size()) {
+		err = "solution has the wrong number of variable values";
+		return false;
+	}
+	for (size_t i = 0; i < values.size(); ++i) {
+		if (values[i] < model.var_bounds[i].first || values[i] > model.var_bounds[i].second) {
+			err = "variable " + std::to_string(i) + " violates its bounds";
+			return false;
+		}
+	}
+	// A wide accumulator avoids overflow when large positive/negative terms cancel.
+	auto sum = [&](const std::vector<LinearTerm> &terms, __int128_t &result) {
+		result = 0;
+		for (const auto &term : terms) {
+			if (term.v.idx < 0 || static_cast<size_t>(term.v.idx) >= values.size()) {
+				err = "constraint or objective refers to an unknown variable";
+				return false;
+			}
+			result += static_cast<__int128_t>(term.coef) * values[term.v.idx];
+		}
+		return true;
+	};
+	for (size_t i = 0; i < model.constraints.size(); ++i) {
+		const auto &row = model.constraints[i];
+		__int128_t actual;
+		if (!sum(row.terms, actual)) return false;
+		const bool valid = (row.sense == '=' && actual == row.rhs) ||
+			(row.sense == '<' && actual <= row.rhs) || (row.sense == '>' && actual >= row.rhs);
+		if (!valid) {
+			err = "solution violates model constraint " + std::to_string(i);
+			return false;
+		}
+	}
+	__int128_t total;
+	if (!sum(model.objective, total)) return false;
+	if (total < std::numeric_limits<long long>::min() || total > std::numeric_limits<long long>::max()) {
+		err = "objective exceeds the supported integer range";
+		return false;
+	}
+	objective = static_cast<long long>(total);
+	if (!std::isfinite(sol.objective_value) ||
+		std::fabs(static_cast<long double>(sol.objective_value) - objective) > 0.000001L) {
+		err = "reported objective differs from the integer assignment";
+		return false;
+	}
+	return true;
+}
+
+// Install a complete result only after validation; never truncate the input first.
+static bool save_result(const std::filesystem::path &path, const std::string &original,
+						const std::string &replacement, std::string &err) {
+	std::string current;
+	if (!read_text(path, current) || current != original) {
+		err = "input changed during the solve; result was not saved";
+		return false;
+	}
+	struct stat info{};
+	if (::stat(path.c_str(), &info) != 0) {
+		err = "cannot inspect input permissions";
+		return false;
+	}
+	std::string pattern = (path.parent_path() / ("." + path.filename().string() + ".tmp.XXXXXX")).string();
+	std::vector<char> name(pattern.begin(), pattern.end());
+	name.push_back('\0');
+	const int fd = ::mkstemp(name.data());
+	if (fd < 0) {
+		err = "cannot create temporary output: " + std::string(std::strerror(errno));
+		return false;
+	}
+	bool ok = ::fchmod(fd, info.st_mode & 0777) == 0;
+	size_t offset = 0;
+	while (ok && offset < replacement.size()) {
+		const auto written = ::write(fd, replacement.data() + offset, replacement.size() - offset);
+		if (written < 0 && errno == EINTR) continue;
+		if (written <= 0) { ok = false; break; }
+		offset += static_cast<size_t>(written);
+	}
+	if (ok && ::fsync(fd) != 0) ok = false;
+	if (::close(fd) != 0) ok = false;
+	if (ok && (!read_text(path, current) || current != original)) {
+		err = "input changed during the solve; result was not saved";
+		ok = false;
+	}
+	if (ok && ::rename(name.data(), path.c_str()) != 0) ok = false;
+	if (!ok) {
+		if (err.empty()) err = "could not save the complete result; original input retained";
+		::unlink(name.data());
+	}
+	return ok;
+}
 
 static void print_usage(const char *prog) {
 	std::cerr
@@ -22,6 +154,7 @@ static void print_usage(const char *prog) {
 		<< "  --backend cp_sat|cbc|highs|glpk|scip     Select solver backend (default: cp_sat)\n"
 		<< "  --threads N                              Override solver threads (0 = default, not supported by CBC or GLPK)\n"
 		<< "  --time-limit S                           Time limit in seconds (0 = unlimited)\n"
+		<< "  --seed N                                 CP-SAT random seed (default: 1)\n"
 		<< "  --log-search                             Enable CP-SAT search progress logging\n"
 		<< "  --log-subsolver                          Enable CP-SAT subsolver statistics\n"
 		<< "  --log-stdout                             Route solver logs to stdout\n"
@@ -102,7 +235,7 @@ int main(int argc, char** argv) {
 		if (a.rfind("--threads=", 0) == 0) {
 			std::string v = a.substr(std::string("--threads=").size());
 			try {
-				opts.threads = std::stoi(v);
+				opts.threads = nonnegative_integer(v);
 			} catch (...) {
 				std::cerr << "Error: invalid --threads value\n";
 				return 2;
@@ -116,7 +249,7 @@ int main(int argc, char** argv) {
 				return 2;
 			}
 			try {
-				opts.threads = std::stoi(argv[++i]);
+				opts.threads = nonnegative_integer(argv[++i]);
 			} catch (...) {
 				std::cerr << "Error: invalid --threads value\n";
 				return 2;
@@ -127,7 +260,7 @@ int main(int argc, char** argv) {
 		if (a.rfind("--time-limit=", 0) == 0) {
 			std::string v = a.substr(std::string("--time-limit=").size());
 			try {
-				opts.time_limit_seconds = std::stoi(v);
+				opts.time_limit_seconds = nonnegative_integer(v);
 			} catch (...) {
 				std::cerr << "Error: invalid --time-limit value\n";
 				return 2;
@@ -141,9 +274,23 @@ int main(int argc, char** argv) {
 				return 2;
 			}
 			try {
-				opts.time_limit_seconds = std::stoi(argv[++i]);
+				opts.time_limit_seconds = nonnegative_integer(argv[++i]);
 			} catch (...) {
 				std::cerr << "Error: invalid --time-limit value\n";
+				return 2;
+			}
+			continue;
+		}
+
+		if (a == "--seed" || a.rfind("--seed=", 0) == 0) {
+			if (a == "--seed" && i + 1 >= argc) {
+				std::cerr << "Error: --seed requires a value\n";
+				return 2;
+			}
+			try {
+				opts.random_seed = nonnegative_integer(a == "--seed" ? argv[++i] : a.substr(7));
+			} catch (...) {
+				std::cerr << "Error: invalid --seed value\n";
 				return 2;
 			}
 			continue;
@@ -219,55 +366,46 @@ int main(int argc, char** argv) {
 		std::cerr << "Error: path is not a directory or regular file: " << input_path << "\n";
 		return 2;
 	}
-	// Load full problem spec from problem_statement.json
-	std::string err;
-	ProblemStatement init;
-
-	std::cout<<"Loading Problem Statement...";
-	if (!init.load_from_file(problem_statement_path.string(), err)) {
-		std::cerr << "Failed to load problem statement: " << problem_statement_path << "\n" << err << "\n";
+	std::string err, original;
+	std::error_code path_error;
+	problem_statement_path = std::filesystem::canonical(problem_statement_path, path_error);
+	if (path_error || !read_text(problem_statement_path, original)) {
+		std::cerr << "Status: error\nCannot read problem statement\n";
 		return 1;
 	}
-	std::cout<<"Done."<<std::endl;
+	const Json root = Json::parse(original, err);
+	ProblemStatement init;
+	if (!err.empty() || !ProblemStatement::from_json(root, init, err)) {
+		std::cerr << "Status: invalid_model\n" << err << "\n";
+		return 1;
+	}
+	const EventDictionary &ed = init.event_dictionary;
 
-	// Dictionaries now live inside ProblemStatement
-	const ResourceDictionary &rd = init.resource_dictionary;
-	const EventDictionary	&ed = init.event_dictionary;
-
-	// Build formulation using a batch-expanded copy (init stays clean for JSON I/O)
-	err.clear();
+	const auto build_start = Clock::now();
 	ProblemStatement expanded;
 	if (!init.make_batch_expansions(expanded, err)) {
-		std::cerr << "ProblemStatement batch-start expansion error:\n" << err << "\n";
+		std::cerr << "Status: invalid_model\n" << err << "\n";
 		return 1;
 	}
-
-	std::cout<<"Building Neutral Model...";
-	err.clear();
 	NeutralModel model = ModelBuilder::build_formulation_A(expanded, err);
 	if (!err.empty()) {
-		std::cerr << "Formulation build error:\n" << err << "\n";
+		std::cerr << "Status: invalid_model\n" << err << "\n";
 		return 1;
 	}
-	std::cout<<"Done."<<std::endl;
+	const double build_seconds = seconds_since(build_start);
 
 	auto backend_to_string = [](SolverBackend b) {
 		switch (b) {
 			case SolverBackend::CP_SAT: return "cp_sat";
-			case SolverBackend::CBC:	return "cbc";
-			case SolverBackend::HIGHS:	return "highs";
-			case SolverBackend::GLPK:	return "glpk";
-			case SolverBackend::SCIP:	return "scip";
+			case SolverBackend::CBC: return "cbc";
+			case SolverBackend::HIGHS: return "highs";
+			case SolverBackend::GLPK: return "glpk";
+			case SolverBackend::SCIP: return "scip";
 		}
 		return "unknown";
 	};
 
-	// Build formulation Information
-	std::cout	<< "Backend:\t" << backend_to_string(opts.backend) << "\n"
-				<< "Threads:\t" << opts.threads << "\n"
-				<< "TimeLimit:\t" << opts.time_limit_seconds << "\n"
-				<< "MipGap:\t\t" << opts.mip_gap << "\n"
-				<< "Seed:\t\t" << opts.random_seed << "\n";
+	std::cout << "Backend:\t" << backend_to_string(opts.backend) << "\n";
 
 	const std::size_t n = model.var_domain.size();
 	std::vector<char> used(n, 0);
@@ -294,174 +432,108 @@ int main(int argc, char** argv) {
 	std::cout << "Used vars:\t" << (bin_used + int_used) << " (binary=" << bin_used << ", int="	<< int_used << ")\n";
 	std::cout << "Constraints:\t" << model.constraints.size() << "\n";
 
-	// Solve (backend API)
 	Solution sol;
 	auto backend = make_solver(opts.backend);
 	if (!backend) {
-		std::cerr << "Solver factory error: unsupported backend\n";
+		std::cerr << "Status: error\nUnsupported backend\n";
 		return 1;
 	}
-	if (!backend->Solve(model, opts, sol, err)) {
-		std::cerr << "Solver error: " << err << "\n";
+	const auto solve_start = Clock::now();
+	const bool solved = backend->Solve(model, opts, sol, err);
+	const double solve_seconds = seconds_since(solve_start);
+	if (!solved || !sol.has_solution()) {
+		std::cerr << "Status: " << solve_status_name(sol.status) << "\n";
+		if (!err.empty()) std::cerr << err << "\n";
+		std::cerr << "No solution saved; input retained.\n";
 		return 1;
 	}
 
-	// Basic status
-	std::cout << "Feasible:\t" << (sol.feasible ? "true" : "false") << "\n";
-	std::cout << "Optimal:\t"  << (sol.optimal  ? "true" : "false") << "\n";
-	std::cout << "Objective:\t" << sol.objective_value << "\n\n";
-
-	if ((int)ed.events.size() != model.E) {
-		std::cerr << "Internal mismatch: model.E != event_dictionary size\n";
+	const auto check_start = Clock::now();
+	long long model_objective = 0, schedule_objective = 0;
+	if (!check_assignment(model, sol, model_objective, err)) {
+		std::cerr << "Status: error\nInvalid solver assignment: " << err << "\nNo solution saved.\n";
 		return 1;
 	}
-/*
-	// === Decode schedule (event starts) from x_vars ===
-	std::cout << "=== Schedule (event starts) ===\n";
-	for (int e_i = 0; e_i < (int)model.maps.x_vars.size(); ++e_i) {
-		const auto &evt = ed.events[e_i];
-		for (int t = 0; t < (int)model.maps.x_vars[e_i].size(); ++t) {
-			VarId v = model.maps.x_vars[e_i][t];
-			if (v.idx < 0) continue;
-			if (v.idx < (int)sol.var_values.size() && sol.var_values[v.idx] != 0) {
-				std::cout << "  t=" << t << ": start event " << evt.id << " (" << evt.name << ")\n";
-			}
-		}
+	if (model.E != static_cast<int>(ed.events.size())) {
+		std::cerr << "Status: error\nModel event count differs from problem\n";
+		return 1;
 	}
-*/
-
-#include <algorithm>  // std::sort
-#include <vector>
-
-// === Decode schedule (event starts) from x_vars ===
-std::cout << "=== Schedule (event starts, sorted by start time) ===\n";
-
-struct start_rec {
-    int t;
-    int e_i;
-};
-
-std::vector<start_rec> starts;
-starts.reserve(ed.events.size()); // optional; harmless
-
-for (int e_i = 0; e_i < (int)model.maps.x_vars.size(); ++e_i) {
-    for (int t = 0; t < (int)model.maps.x_vars[e_i].size(); ++t) {
-        VarId v = model.maps.x_vars[e_i][t];
-        if (v.idx < 0) continue;
-        if (v.idx < (int)sol.var_values.size() && sol.var_values[v.idx] != 0) {
-            starts.push_back({t, e_i});
-        }
-    }
-}
-
-std::sort(starts.begin(), starts.end(),
-          [](const start_rec& a, const start_rec& b) {
-              if (a.t != b.t) return a.t < b.t;
-              return a.e_i < b.e_i; // deterministic tie-break
-          });
-
-for (const auto& s : starts) {
-    const auto& evt = ed.events[s.e_i];
-    std::cout << "  t=" << s.t << ": start event " << evt.id
-              << " (" << evt.name << ")\n";
-}
-
-	// === Reconstruct EventTimeline from solver ===
-	EventTimeline et(model.T);	// T is the sim horizon in NeutralModel
+	EventTimeline et(model.T);
 	for (int ei = 0; ei < model.E; ++ei) {
-		int event_id = model.maps.evt_ids[ei];
-		for (int t = 0; t < (int)model.maps.x_vars[ei].size(); ++t) {
-			VarId vid = model.maps.x_vars[ei][t];
-			if (vid.idx < 0) continue;
-			if (vid.idx < (int)sol.var_values.size() && sol.var_values[vid.idx] != 0) {
-				et.starts[t].push_back(event_id);
+		for (size_t t = 0; t < model.maps.x_vars[ei].size(); ++t) {
+			const VarId v = model.maps.x_vars[ei][t];
+			if (v.idx >= 0 && sol.var_values[v.idx] != 0)
+				et.starts[t].push_back(model.maps.evt_ids[ei]);
+		}
+	}
+	ResourceTimeline rt;
+	if (!ScheduleValidator::validate(init, et, rt, schedule_objective, err) ||
+		schedule_objective != model_objective) {
+		if (err.empty()) err = "schedule utility differs from solver objective";
+		std::cerr << "Status: error\nInvalid solver schedule: " << err << "\nNo solution saved.\n";
+		return 1;
+	}
+	for (size_t r = 0; r < model.maps.res_ids.size(); ++r) {
+		const auto found = rt.levels.find(model.maps.res_ids[r]);
+		if (found == rt.levels.end()) continue; // Synthetic gates were checked in the model rows.
+		for (size_t t = 0; t < found->second.size(); ++t) {
+			if (sol.var_values[model.maps.L_vars[r][t].idx] != found->second[t]) {
+				std::cerr << "Status: error\nSolver resource levels differ from schedule replay\nNo solution saved.\n";
+				return 1;
 			}
 		}
 	}
-
-	// Validate EventTimeline against EventDictionary (+ optional restrictions/precedences)
-	{
-		std::string verr;
-		bool ok = et.is_valid(
-								ed,
-								init.event_time_restrictions,
-								init.event_order_precedences,
-								init.event_maximum_occurrences,
-								init.event_minimum_occurrences,
-								verr
-		);
-
-		if (!ok) {
-			std::cerr << "!! Solver produced INVALID event timeline: " << verr << "\n";
-		} else {
-			std::cout << "EventTimeline from solver is VALID.\n";
-		}
+	// json11 stores numbers as doubles; do not silently round an integer objective.
+	constexpr long long max_exact_json_integer = 9007199254740991LL;
+	if (schedule_objective > max_exact_json_integer || schedule_objective < -max_exact_json_integer) {
+		std::cerr << "Status: error\nObjective exceeds exact JSON integer range; no solution saved.\n";
+		return 1;
+	}
+	const double check_seconds = seconds_since(check_start);
+	auto optional_int = [](const std::optional<int> &value) -> Json {
+		return value ? Json(*value) : Json(nullptr);
+	};
+	Json::object settings{
+		{"threads", optional_int(sol.applied_threads)},
+		{"random_seed", optional_int(sol.applied_seed)},
+		{"time_limit_seconds", opts.time_limit_seconds > 0 ? Json(opts.time_limit_seconds) : Json(nullptr)},
+		{"relative_gap", 0.0}
+	};
+	// CP-SAT also has an absolute-gap stop. HiGHS' native API exposes one too.
+	if (opts.backend == SolverBackend::CP_SAT || opts.backend == SolverBackend::HIGHS)
+		settings["absolute_gap"] = 0.0;
+	auto rounded_seconds = [](double value) { return std::round(value * 1000000.0) / 1000000.0; };
+	Json::object root_obj = root.object_items();
+	root_obj["solution"] = Json::object{
+		{"status", solve_status_name(sol.status)},
+		{"objective", static_cast<double>(schedule_objective)},
+		{"best_bound", sol.best_bound ? Json(*sol.best_bound) : Json(nullptr)},
+		{"backend", backend_to_string(opts.backend)},
+		{"solver_version", sol.solver_version},
+		{"settings", settings},
+		{"timing_seconds", Json::object{
+			{"build", rounded_seconds(build_seconds)},
+			{"solve", rounded_seconds(solve_seconds)},
+			{"check", rounded_seconds(check_seconds)}}},
+		{"event_timeline", et.to_json()},
+		{"resource_timeline", rt.to_json()}
+	};
+	if (!save_result(problem_statement_path, original, pretty_dump(Json(root_obj), 0, 2) + "\n", err)) {
+		std::cerr << "Status: error\n" << err << "\n";
+		return 1;
 	}
 
-	// === Build & validate ResourceTimeline from that schedule ===
-	ResourceTimeline rt;
-	{
-		std::string verr;
-		if (!ResourceTimeline::build(rd, ed, et, init.initial_resource_levels, rt, verr)) {
-			std::cerr << "!! ResourceTimeline::build failed: " << verr << "\n";
-			return 1;
-		}
-		if (!rt.is_valid(rd, verr)) {
-			std::cerr << "!! ResourceTimeline invalid: " << verr << "\n";
-			// continue to save for inspection
-		} else {
-			std::cout << "ResourceTimeline from solver schedule is VALID.\n";
-		}
-	}
-
-	// Embed solution into problem_statement.json:
-	{
-		// Re-read original problem_statement.json
-		std::ifstream ifs(problem_statement_path.string());
-		if (!ifs) {
-			std::cerr << "Failed to reopen " << problem_statement_path << " for read\n";
-			return 1;
-		}
-		std::ostringstream buf;
-		buf << ifs.rdbuf();
-		std::string text = buf.str();
-		ifs.close();
-
-		std::string perr;
-		Json root = Json::parse(text, perr);
-		if (!perr.empty() || !root.is_object()) {
-			std::cerr << "Failed to parse " << problem_statement_path << " as JSON: " << perr << "\n";
-			return 1;
-		}
-
-		Json::object root_obj = root.object_items();
-
-		Json solution_obj = Json::object{
-			{ "objective", sol.objective_value },
-			{ "event_timeline", et.to_json() },
-			{ "resource_timeline", rt.to_json() }
-		};
-
-		root_obj["solution"] = solution_obj;
-
-		Json out_json(root_obj);
-
-		std::ofstream ofs(problem_statement_path.string());
-		if (!ofs) {
-			std::cerr << "Failed to open " << problem_statement_path << " for writing\n";
-			return 1;
-		}
-
-		ofs << pretty_dump(out_json, 0, 2) << "\n";
-
-		if (!ofs.good()) {
-			std::cerr << "Write error on " << problem_statement_path << "\n";
-			return 1;
-		}
-		ofs.close();
-	}
-
-	std::cout << "\nUpdated: " << problem_statement_path << " with solution\n";
-
+	std::cout << "Status:\t\t" << solve_status_name(sol.status) << "\n"
+		<< "Objective:\t" << schedule_objective << "\n";
+	if (sol.best_bound) std::cout << "Best bound:\t" << *sol.best_bound << "\n";
+	std::cout << std::fixed << std::setprecision(6)
+		<< "Build seconds:\t" << build_seconds << "\n"
+		<< "Solve seconds:\t" << solve_seconds << "\n"
+		<< "Check seconds:\t" << check_seconds << "\n"
+		<< "=== Validated event starts ===\n";
+	for (size_t t = 0; t < et.starts.size(); ++t)
+		for (int id : et.starts[t])
+			std::cout << "  t=" << t << ": start event " << id << "\n";
+	std::cout << "\nUpdated: " << problem_statement_path << " with validated solution\n";
 	return 0;
 }

@@ -74,6 +74,165 @@ public:
 
 	ProblemStatement() = default;
 
+	// Validate references even when the problem was built in memory rather than
+	// parsed from JSON. No solver may silently discard an unknown id.
+	bool is_valid(std::string &err) const {
+		err.clear();
+		auto fail = [&](const std::string &message) {
+			err = "ProblemStatement::is_valid(..):  " + message;
+			return false;
+		};
+		if (simulation_duration < 1 || simulation_duration > INT_MAX - 2)
+			return fail("simulation_duration must be in [1, INT_MAX-2]");
+
+		std::map<int, const Resource*> resources;
+		for (const auto &r : resource_dictionary.resources) {
+			if (!resources.emplace(r.id, &r).second)
+				return fail("duplicate resource id " + std::to_string(r.id));
+			if (r.min > r.max) return fail("resource min exceeds max for id " + std::to_string(r.id));
+			auto it = initial_resource_levels.find(r.id);
+			if (it == initial_resource_levels.end())
+				return fail("missing initial level for resource id " + std::to_string(r.id));
+			if (it->second < r.min || it->second > r.max)
+				return fail("initial level out of bounds for resource id " + std::to_string(r.id));
+		}
+		auto resource_refs_valid = [&](const auto &levels, const std::string &field) {
+			for (const auto &kv : levels) {
+				if (!resources.count(kv.first))
+					return fail(field + " refers to unknown resource id " + std::to_string(kv.first));
+			}
+			return true;
+		};
+		if (!resource_refs_valid(initial_resource_levels, "initial_resource_levels") ||
+			!resource_refs_valid(final_resource_levels, "final_resource_levels") ||
+			!resource_refs_valid(final_resource_min_levels, "final_resource_min_levels") ||
+			!resource_refs_valid(final_resource_max_levels, "final_resource_max_levels")) return false;
+		for (const auto &kv : final_resource_min_levels) {
+			auto it = final_resource_max_levels.find(kv.first);
+			if (it != final_resource_max_levels.end() && kv.second > it->second)
+				return fail("final minimum exceeds final maximum for resource id " + std::to_string(kv.first));
+		}
+		for (const auto &kv : final_resource_levels) {
+			auto lo = final_resource_min_levels.find(kv.first);
+			auto hi = final_resource_max_levels.find(kv.first);
+			if ((lo != final_resource_min_levels.end() && kv.second < lo->second) ||
+				(hi != final_resource_max_levels.end() && kv.second > hi->second))
+				return fail("exact final level violates final bounds for resource id " + std::to_string(kv.first));
+		}
+
+		std::map<int, const Event*> events;
+		for (const auto &e : event_dictionary.events) {
+			if (!events.emplace(e.id, &e).second)
+				return fail("duplicate event id " + std::to_string(e.id));
+			if (e.duration < 0 || e.duration > INT_MAX - 1)
+				return fail("invalid duration for event id " + std::to_string(e.id));
+			if (e.max_utility < -1 || (e.max_utility >= 0 && e.utility <= 0))
+				return fail("invalid max_utility for event id " + std::to_string(e.id));
+			for (const auto &ru : e.resource_use) {
+				if (!resources.count(ru.first))
+					return fail("event id " + std::to_string(e.id) + " refers to unknown resource id " + std::to_string(ru.first));
+				if (ru.second.size() != static_cast<size_t>(e.duration) + 1)
+					return fail("resource delta count must equal duration+1 for event id " + std::to_string(e.id));
+				for (int delta : ru.second) {
+					if (delta == INT_MIN)
+						return fail("resource delta INT_MIN cannot be represented as a model coefficient for event id " + std::to_string(e.id));
+				}
+			}
+		}
+		auto event_counts_valid = [&](const auto &counts, const std::string &field) {
+			for (const auto &kv : counts) {
+				if (!events.count(kv.first))
+					return fail(field + " refers to unknown event id " + std::to_string(kv.first));
+				if (kv.second < 0) return fail(field + " must be nonnegative");
+			}
+			return true;
+		};
+		if (!event_counts_valid(event_minimum_occurrences, "event_minimum_occurrences") ||
+			!event_counts_valid(event_maximum_occurrences, "event_maximum_occurrences")) return false;
+		for (const auto &kv : event_minimum_occurrences) {
+			auto it = event_maximum_occurrences.find(kv.first);
+			if (it != event_maximum_occurrences.end() && kv.second > it->second)
+				return fail("minimum occurrences exceed maximum for event id " + std::to_string(kv.first));
+		}
+		auto sets_valid = [&](const auto &counts, const std::string &field) {
+			for (const auto &kv : counts) {
+				std::vector<int> ids;
+				if (!parse_event_set_ids(kv.first, ids)) return fail(field + " has invalid set key " + kv.first);
+				if (kv.second < 0) return fail(field + " must be nonnegative");
+				for (int id : ids) {
+					if (!events.count(id)) return fail(field + " refers to unknown event id " + std::to_string(id));
+				}
+			}
+			return true;
+		};
+		if (!sets_valid(event_set_minimum_occurrences, "event_set_minimum_occurrences") ||
+			!sets_valid(event_set_maximum_occurrences, "event_set_maximum_occurrences")) return false;
+		for (const auto &kv : event_set_minimum_occurrences) {
+			auto it = event_set_maximum_occurrences.find(kv.first);
+			if (it != event_set_maximum_occurrences.end() && kv.second > it->second)
+				return fail("set minimum occurrences exceed maximum for " + kv.first);
+		}
+		for (const auto &kv : event_time_restrictions) {
+			if (!events.count(kv.first)) return fail("time restriction refers to unknown event id " + std::to_string(kv.first));
+			for (const auto &iv : kv.second) {
+				if (iv.first < 0 || iv.second < iv.first || iv.second > simulation_duration)
+					return fail("invalid forbidden interval for event id " + std::to_string(kv.first));
+			}
+		}
+		for (const auto &kv : event_order_precedences) {
+			if (!events.count(kv.first)) return fail("precedence refers to unknown dependent event id " + std::to_string(kv.first));
+			for (const auto &rule : kv.second) {
+				if (!events.count(rule.antecedent)) return fail("precedence refers to unknown antecedent event id " + std::to_string(rule.antecedent));
+				if (rule.delay < -1) return fail("precedence delay must be >=0 or -1 for completion");
+			}
+		}
+		auto batches_valid = [&](const auto &batches, const std::string &field, bool unique) {
+			for (const auto &batch : batches) {
+				if (batch.empty()) continue; // Existing expansion treats empty entries as no-ops.
+				if (batch.size() < 2) return fail(field + " requires at least two event ids");
+				std::unordered_set<int> seen;
+				for (int id : batch) {
+					if (!events.count(id)) return fail(field + " refers to unknown event id " + std::to_string(id));
+					if (unique && !seen.insert(id).second) return fail(field + " contains duplicate event ids");
+				}
+			}
+			return true;
+		};
+		if (!batches_valid(event_batch_starts, "event_batch_starts", true) ||
+			!batches_valid(event_batch_ends, "event_batch_ends", true) ||
+			!batches_valid(event_batch_sequences, "event_batch_sequences", false)) return false;
+		long long max_resource_id = 0;
+		for (const auto &r : resource_dictionary.resources) max_resource_id = std::max(max_resource_id, static_cast<long long>(r.id));
+		long long gates = 0;
+		for (const auto &batch : event_batch_starts) if (!batch.empty()) ++gates;
+		for (const auto &batch : event_batch_ends) if (!batch.empty()) ++gates;
+		for (const auto &sequence : event_batch_sequences) if (!sequence.empty()) gates += static_cast<long long>(sequence.size() - 1);
+		if (gates > INT_MAX - max_resource_id) return fail("synthetic batch resource ids would overflow int");
+		return true;
+	}
+
+	static bool parse_event_set_ids(const std::string &key, std::vector<int> &ids) {
+		ids.clear();
+		if (key.size() < 3 || key.front() != '{' || key.back() != '}') return false;
+		const std::string inner = key.substr(1, key.size() - 2);
+		std::istringstream stream(inner);
+		std::string token;
+		while (std::getline(stream, token, ',')) {
+			const auto first = token.find_first_not_of(" \t\r\n");
+			const auto last = token.find_last_not_of(" \t\r\n");
+			if (first == std::string::npos) return false;
+			token = token.substr(first, last - first + 1);
+			char *end = nullptr;
+			const long value = std::strtol(token.c_str(), &end, 10);
+			if (end != token.c_str() + token.size() || value < INT_MIN || value > INT_MAX) return false;
+			ids.push_back(static_cast<int>(value));
+		}
+		if (ids.empty() || inner.back() == ',') return false;
+		std::sort(ids.begin(), ids.end());
+		ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+		return true;
+	}
+
 	json11::Json to_json() const {
 		using json11::Json;
 		Json::object levels_obj;
@@ -888,6 +1047,7 @@ public:
 		ps.event_batch_starts = std::move(ebs);
 		ps.event_batch_ends = std::move(ebe);
 		ps.event_batch_sequences = std::move(ebsq);
+		if (!ps.is_valid(err)) return false;
 		out = std::move(ps);
 		return true;
 	}

@@ -1,146 +1,160 @@
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "solver_glpk.hpp"
+#include "ortools/base/version.h"
 #include "ortools/linear_solver/linear_solver.h"
 
-bool GlpkBackend::Solve(const NeutralModel &model,
-						const SolveOptions &opts,
-						Solution &sol,
-						std::string &err)
+bool GlpkBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
+                  Solution &sol, std::string &err)
 {
-	using operations_research::MPSolver;
-	using operations_research::MPVariable;
-	using operations_research::MPConstraint;
-	using operations_research::MPObjective;
+    using operations_research::MPSolver;
+    using operations_research::MPSolverParameters;
+    using operations_research::MPVariable;
 
-	if (model.var_domain.size() != model.var_bounds.size()) {
-		err = "NeutralModel malformed: var_domain.size != var_bounds.size";
-		return false;
-	}
+    sol = Solution{};
+    err.clear();
+    auto fail = [&](SolveStatus status, const std::string &message) {
+        sol.status = status;
+        err = message;
+        return false;
+    };
+    if (opts.threads < 0 || opts.time_limit_seconds < 0 ||
+        (opts.random_seed && *opts.random_seed < 0)) {
+        return fail(SolveStatus::Error, "Invalid solver option: values must be nonnegative");
+    }
+    if (opts.random_seed) {
+        return fail(SolveStatus::Error, "GLPK adapter does not support an explicit random seed");
+    }
+    if (model.var_domain.size() != model.var_bounds.size() ||
+        model.var_domain.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return fail(SolveStatus::InvalidModel, "NeutralModel malformed: invalid variable arrays");
+    }
 
-	// Create GLPK solver via OR-Tools factory.
-	std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("GLPK"));
-	if (!solver) {
-		err = "GLPK solver not available in this OR-Tools build";
-		return false;
-	}
+    std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("GLPK"));
+    if (!solver) {
+        return fail(SolveStatus::Error, "GLPK solver not available in this OR-Tools build");
+    }
+    sol.solver_version = solver->SolverVersion();
+    if (opts.threads > 0) {
+        return fail(SolveStatus::Error, "GLPK adapter does not support an explicit thread count");
+    }
+    if (opts.time_limit_seconds > 0) {
+        solver->set_time_limit(static_cast<std::int64_t>(opts.time_limit_seconds) * 1000);
+    }
+    if (opts.log_to_stdout) solver->EnableOutput();
 
-	if (opts.time_limit_seconds > 0) {
-		solver->set_time_limit(static_cast<int64_t>(opts.time_limit_seconds) * 1000);
-	}
+    const int n = static_cast<int>(model.var_domain.size());
+    std::vector<MPVariable *> vars;
+    vars.reserve(n);
+    // Double based MIP backends cannot represent every integer beyond 2^53.
+    constexpr long long exact_integer_limit = 9007199254740992LL;
+    auto exact_integer = [&](long long value) {
+        return value >= -exact_integer_limit && value <= exact_integer_limit;
+    };
+    for (int i = 0; i < n; ++i) {
+        auto [lb, ub] = model.var_bounds[i];
+        if (model.var_domain[i] == Domain::Binary) {
+            lb = std::max(0LL, lb);
+            ub = std::min(1LL, ub);
+        } else if (model.var_domain[i] != Domain::Int) {
+            return fail(SolveStatus::InvalidModel, "NeutralModel contains an unknown domain");
+        }
+        if (lb > ub || !exact_integer(lb) || !exact_integer(ub)) {
+            return fail(SolveStatus::InvalidModel, "Invalid bounds or integers outside the MIP exact range");
+        }
+        vars.push_back(solver->MakeIntVar(static_cast<double>(lb), static_cast<double>(ub), ""));
+        if (!vars.back()) return fail(SolveStatus::Error, "GLPK failed to create a variable");
+    }
 
-	if (opts.threads > 0) {
-		solver->SetNumThreads(opts.threads);
-	}
-	if (opts.threads > 0) {
-		const absl::Status st = solver->SetNumThreads(opts.threads);
-		if (opts.log_to_stdout && !st.ok()) {
-			std::cerr << "SetNumThreads ignored/rejected: " << st.ToString() << "\n";
-		}
-	}
+    for (const auto &c : model.constraints) {
+        if (!exact_integer(c.rhs)) {
+            return fail(SolveStatus::InvalidModel, "Constraint rhs is outside the MIP exact integer range");
+        }
+        double lb = -solver->infinity(), ub = solver->infinity();
+        if (c.sense == '=') lb = ub = static_cast<double>(c.rhs);
+        else if (c.sense == '<') ub = static_cast<double>(c.rhs);
+        else if (c.sense == '>') lb = static_cast<double>(c.rhs);
+        else return fail(SolveStatus::InvalidModel, "Unknown constraint sense");
+        auto *ct = solver->MakeRowConstraint(lb, ub);
+        for (const auto &t : c.terms) {
+            if (t.v.idx < 0 || t.v.idx >= n) {
+                return fail(SolveStatus::InvalidModel, "Constraint references an invalid VarId");
+            }
+            // A neutral expression can mention the same variable more than once.
+            const double coef = ct->GetCoefficient(vars[t.v.idx]) + static_cast<double>(t.coef);
+            if (std::abs(coef) > exact_integer_limit) {
+                return fail(SolveStatus::InvalidModel, "Combined coefficient is outside the MIP exact range");
+            }
+            ct->SetCoefficient(vars[t.v.idx], coef);
+        }
+    }
+    auto *obj = solver->MutableObjective();
+    for (const auto &t : model.objective) {
+        if (t.v.idx < 0 || t.v.idx >= n) {
+            return fail(SolveStatus::InvalidModel, "Objective references an invalid VarId");
+        }
+        const double coef = obj->GetCoefficient(vars[t.v.idx]) + static_cast<double>(t.coef);
+        if (std::abs(coef) > exact_integer_limit) {
+            return fail(SolveStatus::InvalidModel, "Combined objective coefficient is outside the MIP exact range");
+        }
+        obj->SetCoefficient(vars[t.v.idx], coef);
+    }
+    if (model.maximize) obj->SetMaximization();
+    else obj->SetMinimization();
 
-	if (opts.log_to_stdout) {
-		// Let underlying GLPK/OR-Tools print its progress and stats.
-		solver->EnableOutput();
-	}
+    MPSolverParameters params;
+    params.SetDoubleParam(MPSolverParameters::RELATIVE_MIP_GAP, 0.0);
+    const auto status = solver->Solve(params);
+    switch (status) {
+        case MPSolver::OPTIMAL: sol.status = SolveStatus::Optimal; break;
+        case MPSolver::FEASIBLE: sol.status = SolveStatus::Feasible; break;
+        case MPSolver::INFEASIBLE: sol.status = SolveStatus::Infeasible; break;
+        case MPSolver::UNBOUNDED: sol.status = SolveStatus::Unbounded; break;
+        case MPSolver::NOT_SOLVED:
+            sol.status = SolveStatus::Unknown;
+            err = "GLPK returned NOT_SOLVED; no definitive solve result";
+            break;
+        case MPSolver::MODEL_INVALID:
+            return fail(SolveStatus::InvalidModel, "GLPK rejected the model");
+        case MPSolver::ABNORMAL:
+            return fail(SolveStatus::Error, "GLPK reported ABNORMAL");
+        default:
+            // Proto based interfaces can return statuses outside ResultStatus.
+            if (static_cast<int>(status) == operations_research::MPSOLVER_UNKNOWN_STATUS) {
+                sol.status = SolveStatus::Unknown;
+                break;
+            }
+            if (static_cast<int>(status) == operations_research::MPSOLVER_MODEL_INVALID_SOLUTION_HINT ||
+                static_cast<int>(status) == operations_research::MPSOLVER_MODEL_INVALID_SOLVER_PARAMETERS) {
+                return fail(SolveStatus::InvalidModel, "GLPK rejected the model or solver parameters");
+            }
+            return fail(SolveStatus::Error, "GLPK returned an unsupported solve status");
+    }
+    if (!sol.has_solution()) return true;
 
-	const int n = static_cast<int>(model.var_domain.size());
-
-	// 1) Variables
-	std::vector<MPVariable*> vars;
-	vars.reserve(n);
-
-	for (int i = 0; i < n; ++i) {
-		const auto &b = model.var_bounds[i];
-		long long lb_ll = b.first;
-		long long ub_ll = b.second;
-
-		if (model.var_domain[i] == Domain::Binary) {
-			if (lb_ll < 0) lb_ll = 0;
-			if (ub_ll > 1) ub_ll = 1;
-		}
-
-		const double lb = static_cast<double>(lb_ll);
-		const double ub = static_cast<double>(ub_ll);
-
-		MPVariable *v = solver->MakeIntVar(lb, ub, "");
-		if (!v) {
-			err = "GLPK backend failed to create variable";
-			return false;
-		}
-		vars.push_back(v);
-	}
-
-	// 2) Constraints
-	for (const auto &c : model.constraints) {
-		double lb = -solver->infinity();
-		double ub = solver->infinity();
-
-		const double rhs = static_cast<double>(c.rhs);
-
-		if (c.sense == '=') {
-			lb = rhs; ub = rhs;
-		} else if (c.sense == '<') {
-			ub = rhs;
-		} else if (c.sense == '>') {
-			lb = rhs;
-		} else {
-			err = "unknown constraint sense";
-			return false;
-		}
-
-		MPConstraint *ct = solver->MakeRowConstraint(lb, ub);
-		for (const auto &t : c.terms) {
-			const int vidx = t.v.idx;
-			if (vidx < 0 || vidx >= n) {
-				err = "constraint references invalid VarId";
-				return false;
-			}
-			ct->SetCoefficient(vars[vidx], static_cast<double>(t.coef));
-		}
-	}
-
-	// 3) Objective
-	MPObjective *obj = solver->MutableObjective();
-	for (const auto &t : model.objective) {
-		const int vidx = t.v.idx;
-		if (vidx < 0 || vidx >= n) {
-			err = "objective references invalid VarId";
-			return false;
-		}
-		obj->SetCoefficient(vars[vidx], static_cast<double>(t.coef));
-	}
-	if (model.maximize)	{
-		obj->SetMaximization();
-	} else {
-		obj->SetMinimization();
-	}
-
-	// 4) Solve
-	const MPSolver::ResultStatus status = solver->Solve();
-
-	const bool feasible =
-		(status == MPSolver::OPTIMAL) ||
-		(status == MPSolver::FEASIBLE);
-
-	sol.feasible = feasible;
-	sol.optimal = (status == MPSolver::OPTIMAL);
-	sol.objective_value = feasible ? obj->Value() : 0.0;
-
-	sol.var_values.assign(n, 0);
-
-	if (!feasible) {
-		err = "infeasible or solver error";
-		return false;
-	}
-
-	for (int i = 0; i < n; ++i) {
-		const double v = vars[i]->solution_value();
-		sol.var_values[i] = static_cast<int>(std::llround(v));
-	}
-
-	return true;
+    sol.objective_value = obj->Value();
+    if (!std::isfinite(sol.objective_value)) {
+        return fail(SolveStatus::Error, "GLPK returned a non-finite objective");
+    }
+    // GLPK's MPSolver interface does not expose a MIP bound before optimality.
+    if (sol.status == SolveStatus::Optimal) sol.best_bound = sol.objective_value;
+    sol.var_values.reserve(n);
+    for (const auto *var : vars) {
+        const double value = var->solution_value();
+        const long double rounded = std::round(static_cast<long double>(value));
+        if (!std::isfinite(value) ||
+            rounded < static_cast<long double>(std::numeric_limits<std::int64_t>::min()) ||
+            rounded > static_cast<long double>(std::numeric_limits<std::int64_t>::max()) ||
+            std::abs(static_cast<long double>(value) - rounded) > 1e-6L) {
+            sol.var_values.clear();
+            return fail(SolveStatus::Error, "GLPK returned an invalid integer variable value");
+        }
+        sol.var_values.push_back(static_cast<std::int64_t>(rounded));
+    }
+    return true;
 }

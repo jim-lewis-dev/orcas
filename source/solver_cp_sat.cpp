@@ -4,6 +4,9 @@
 #include <memory>
 #include "solver_cp_sat.hpp"
 #include "ortools/sat/cp_model.h"
+#include "ortools/base/version.h"
+#include <limits>
+#include <cmath>
 
 bool CPSatBackend::Solve(const NeutralModel &model,
 						 const SolveOptions & opts,
@@ -17,10 +20,24 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	using operations_research::sat::LinearExpr;
 	using operations_research::sat::SolutionIntegerValue;
 
+	sol = Solution{};
+	err.clear();
+	sol.solver_version = "CP-SAT " + operations_research::OrToolsVersionString();
+	auto fail = [&](SolveStatus status, const std::string &message) {
+		sol.status = status;
+		err = message;
+		return false;
+	};
+	if (opts.threads < 0 || opts.time_limit_seconds < 0 ||
+		(opts.random_seed && *opts.random_seed < 0)) {
+		return fail(SolveStatus::Error, "Invalid solver option: values must be nonnegative");
+	}
+	if (model.var_domain.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+		return fail(SolveStatus::InvalidModel, "NeutralModel has too many variables");
+	}
 	CpModelBuilder builder;
 	if (model.var_domain.size() != model.var_bounds.size()) {
-		err = "NeutralModel malformed: var_domain.size != var_bounds.size";
-		return false;
+		return fail(SolveStatus::InvalidModel, "NeutralModel malformed: var_domain.size != var_bounds.size");
 	}
 
 	// -------------------------------------------------
@@ -43,9 +60,13 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 			int64_t bub = ub;
 			if (blb < 0) blb = 0;
 			if (bub > 1) bub = 1;
+			if (blb > bub) return fail(SolveStatus::InvalidModel, "Binary variable has an empty domain");
 			IntVar v = builder.NewIntVar(operations_research::Domain(blb, bub));
 			vars.push_back(v);
 		} else {
+			if (model.var_domain[i] != Domain::Int || lb > ub) {
+				return fail(SolveStatus::InvalidModel, "Integer variable has an invalid domain");
+			}
 			IntVar v = builder.NewIntVar(operations_research::Domain(lb, ub));
 			vars.push_back(v);
 		}
@@ -60,6 +81,9 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 
 		for (const auto &t : c.terms) {
 			const int vidx = t.v.idx;				 // VarId { int idx; }
+			if (vidx < 0 || static_cast<std::size_t>(vidx) >= vars.size()) {
+				return fail(SolveStatus::InvalidModel, "Constraint references an invalid VarId");
+			}
 			const int64_t coeff = static_cast<int64_t>(t.coef);
 			lhs += coeff * vars[vidx];
 		}
@@ -77,8 +101,7 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 				builder.AddGreaterOrEqual(lhs, rhs);
 				break;
 			default:
-				err = "unknown constraint sense";
-				return false;
+				return fail(SolveStatus::InvalidModel, "Unknown constraint sense");
 		}
 	}
 
@@ -89,6 +112,9 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 		LinearExpr obj;
 		for (const auto &t : model.objective) {
 			const int vidx = t.v.idx;
+			if (vidx < 0 || static_cast<std::size_t>(vidx) >= vars.size()) {
+				return fail(SolveStatus::InvalidModel, "Objective references an invalid VarId");
+			}
 			const int64_t coeff = static_cast<int64_t>(t.coef);
 			obj += coeff * vars[vidx];
 		}
@@ -113,12 +139,17 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 
 	Model m;
 	SatParameters p;
-	if (opts.threads > 0)			p.set_num_search_workers(opts.threads);
+	if (opts.threads > 0) {
+		p.set_num_search_workers(opts.threads);
+		sol.applied_threads = opts.threads;
+	}
 	if (opts.time_limit_seconds > 0)	p.set_max_time_in_seconds(opts.time_limit_seconds);
-	// If you ever want to allow early stop when within a gap, set these > 0:
-	if (opts.mip_gap > 0.0)		 p.set_absolute_gap_limit(opts.mip_gap);
-	// Optional: different search path
-	if (opts.random_seed > 0)		p.set_random_seed(opts.random_seed);
+	// Keep optimality tied to proof, rather than a user-selected gap tolerance.
+	p.set_absolute_gap_limit(0.0);
+	p.set_relative_gap_limit(0.0);
+	const int seed = opts.random_seed.value_or(1);
+	p.set_random_seed(seed);
+	sol.applied_seed = seed;
 	// Helpful: stream progress lines: bound, incumbent, gap, etc.
 	
 	
@@ -131,29 +162,32 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 
 	CpSolverResponse response = SolveCpModel(builder.Build(), &m);
 
-	CpSolverStatus status = response.status();
-	bool feasible =
-		(status == operations_research::sat::CpSolverStatus::OPTIMAL) ||
-		(status == operations_research::sat::CpSolverStatus::FEASIBLE);
-
-	sol.feasible = feasible;
-	sol.optimal = (status == operations_research::sat::CpSolverStatus::OPTIMAL);
-
-	sol.var_values.clear();
-	sol.var_values.resize(vars.size(), 0);
-
-	if (feasible) {
-		for (size_t i = 0; i < vars.size(); ++i) {
-			const long long v = SolutionIntegerValue(response, vars[i]);
-			sol.var_values[i] = static_cast<int>(v);
-		}
-
-		// objective_value() is double in CP-SAT
-		sol.objective_value = response.objective_value();
-
-		return true;
-	} else {
-		err = "infeasible or solver error";
-		return false;
+	switch (response.status()) {
+		case CpSolverStatus::OPTIMAL: sol.status = SolveStatus::Optimal; break;
+		case CpSolverStatus::FEASIBLE: sol.status = SolveStatus::Feasible; break;
+		case CpSolverStatus::INFEASIBLE: sol.status = SolveStatus::Infeasible; break;
+		case CpSolverStatus::UNKNOWN:
+            sol.status = SolveStatus::Unknown;
+            err = "CP-SAT returned UNKNOWN; no definitive solve result";
+            if (!response.solution_info().empty()) err += ": " + response.solution_info();
+            break;
+		case CpSolverStatus::MODEL_INVALID:
+			return fail(SolveStatus::InvalidModel, "CP-SAT rejected the model: " + response.solution_info());
+		default:
+			return fail(SolveStatus::Error, "CP-SAT returned an unsupported solve status");
 	}
+	if (!sol.has_solution()) return true;
+	sol.var_values.reserve(vars.size());
+	for (const auto &var : vars) {
+		sol.var_values.push_back(SolutionIntegerValue(response, var));
+	}
+	sol.objective_value = response.objective_value();
+	if (!std::isfinite(sol.objective_value)) {
+		sol.var_values.clear();
+		return fail(SolveStatus::Error, "CP-SAT returned a non-finite objective");
+	}
+	if (std::isfinite(response.best_objective_bound())) {
+		sol.best_bound = response.best_objective_bound();
+	}
+	return true;
 }

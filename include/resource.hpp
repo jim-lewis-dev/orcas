@@ -270,10 +270,10 @@ public:
 						std::string &err)
 	{
 		const int T = timeline.simulation_duration;
-		if (T < 0) {
-			err = "ResourceTimeline::build(..):  timeline.simulation_duration must be >= 0";
+		if (T < 0 || T > INT_MAX - 2) {
+			err = "ResourceTimeline::build(..):  invalid timeline.simulation_duration";
 			return false;}
-		if (static_cast<int>(timeline.starts.size()) != T + 1) {
+		if (timeline.starts.size() != static_cast<size_t>(T) + 1) {
 			err = "ResourceTimeline:build(..):  timeline.starts size mismatch";
 			return false;
 		}
@@ -310,9 +310,9 @@ public:
 
 		// c[resource_id][t] (size T+1) holds the delta applied at boundary t.
 		// Size is T+1 to allow a final boundary delta at t == T.
-		std::map<int, std::vector<int>> c; // deterministic order
+		std::map<int, std::vector<long long>> c; // sum simultaneous deltas without int overflow
 		for (const auto &kv : rinfo) {
-			c[kv.first] = std::vector<int>(static_cast<size_t>(T+1), 0);
+			c[kv.first] = std::vector<long long>(static_cast<size_t>(T+1), 0);
 		}
 
 		// Fill c from timeline starts (include final boundary slot t == T)
@@ -329,10 +329,13 @@ public:
 				for (const auto &ru : e.resource_use) {
 					int resource_id = ru.first;
 					const auto &deltas = ru.second;
-					// size == e.duration+1 already enforced in Event::from_json
+					if (e.duration < 0 || deltas.size() != static_cast<size_t>(e.duration) + 1) {
+						err = "ResourceTimeline::build(..):  invalid resource delta count for event id " + std::to_string(e.id);
+						return false;
+					}
 					for (int k = 0; k <= e.duration; ++k) {
-						int tt = t + k;
-						if (tt >= T+1) {
+						const long long tt = static_cast<long long>(t) + k;
+						if (tt > T) {
 							err = "ResourceTimeline::build(..):  event id " + std::to_string(e.id) + " scheduled at t="
 								+ std::to_string(t) + " exceeds simulation horizon";
 							return false;
@@ -343,7 +346,14 @@ public:
 								+ std::to_string(resource_id);
 							return false;
 						}
-						c[resource_id][static_cast<size_t>(tt)] += deltas[static_cast<size_t>(k)];
+						auto &sum = c[resource_id][static_cast<size_t>(tt)];
+						const long long delta = deltas[static_cast<size_t>(k)];
+						if ((delta > 0 && sum > LLONG_MAX - delta) ||
+							(delta < 0 && sum < LLONG_MIN - delta)) {
+							err = "ResourceTimeline::build(..):  boundary delta overflow for resource " + std::to_string(resource_id);
+							return false;
+						}
+						sum += delta;
 					}
 				}
 			}
@@ -356,12 +366,13 @@ public:
 			std::vector<int> L(static_cast<size_t>(T + 2), 0);
 			L[0] = initial_levels.at(resource_id);
 			for (int t = 0; t <= T; ++t) {
-				long next = static_cast<long>(L[static_cast<size_t>(t)]) + static_cast<long>(c[resource_id][static_cast<size_t>(t)]);
-				if (next < INT_MIN || next > INT_MAX) {
+				const long long delta = c[resource_id][static_cast<size_t>(t)];
+				const long long level = L[static_cast<size_t>(t)];
+				if (delta < static_cast<long long>(INT_MIN) - level || delta > static_cast<long long>(INT_MAX) - level) {
 					err = "ResourceTimeline::build(..):  level overflow for resource " + std::to_string(resource_id) + " at t=" + std::to_string(t);
 					return false;
 				}
-				L[static_cast<size_t>(t + 1)] = static_cast<int>(next);
+				L[static_cast<size_t>(t + 1)] = static_cast<int>(level + delta);
 			}
 			rt.levels.emplace(resource_id, std::move(L));
 		}
@@ -373,10 +384,20 @@ public:
 	// Validate against ResourceDictionary min/max across all boundaries t=0..T.
 	// Returns false and sets err with "resource <id> violates <min/max> at t=<t>".
 	bool is_valid(const ResourceDictionary &resource_dictionary, std::string &err) const {
+		if (simulation_duration < 0 || simulation_duration > INT_MAX - 2) {
+			err = "ResourceTimeline::is_valid(..):  invalid simulation_duration";
+			return false;
+		}
 		// Build rinfo once
 		struct RInfo { int minv; int maxv; };
 		std::map<int, RInfo> rinfo;
 		for (const auto &r : resource_dictionary.resources) rinfo.emplace(r.id, RInfo{r.min, r.max});
+		for (const auto &kv : rinfo) {
+			if (!levels.count(kv.first)) {
+				err = "ResourceTimeline::is_valid(..):  missing resource id " + std::to_string(kv.first);
+				return false;
+			}
+		}
 
 		// For every resource we track, check bounds for t=0..T
 		for (const auto &kv : levels) {
@@ -448,4 +469,3 @@ should resource levels be doubles or floats instead of ints?  how much will that
 */
 
 #endif
-

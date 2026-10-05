@@ -30,7 +30,7 @@ LDFLAGS  := -L$(ORTOOLS_LIBDIR) -Wl,-rpath,$(ORTOOLS_LIBDIR)
 
 # Link against libortools (shared), plus the usual deps
 # CBC backend pulls Abseil symbols directly
-LIBS     := -lortools -labsl_status -labsl_log_internal_check_op -labsl_time -lprotobuf -lpthread -lz -ldl
+LIBS     := -lortools -labsl_status -labsl_log_internal_check_op -labsl_log_internal_message -labsl_log_internal_nullguard -labsl_time -lprotobuf -lpthread -lz -ldl
 
 # === Outputs ===
 OBJDIR   := build
@@ -59,6 +59,13 @@ DEPS := $(OBJS:.o=.d)
 WAYFINDER_OBJS := $(WAYFINDER_SRCS:%.cpp=$(OBJDIR)/%.o)
 WAYFINDER_DEPS := $(WAYFINDER_OBJS:.o=.d)
 
+TEST_VALIDATION := $(OBJDIR)/tests/test_validation
+TEST_SAVE := $(OBJDIR)/tests/test_save
+TEST_SOLVERS := $(OBJDIR)/tests/test_solvers
+SOLVER_OBJS := $(filter $(OBJDIR)/source/solver_%.o,$(OBJS))
+
+.PHONY: all test clean rebuild
+
 # === Default target ===
 all: $(TARGET) $(WAYFINDER_TARGET)
 
@@ -69,6 +76,24 @@ $(TARGET): $(OBJS) | $(BINDIR)
 # Link generator binary (no OR-Tools link needed)
 $(WAYFINDER_TARGET): $(WAYFINDER_OBJS) | $(BINDIR)
 	$(CXX) $(WAYFINDER_OBJS) -o $@
+
+$(TEST_VALIDATION): tests/test_validation.cpp third_party/json11/json11.cpp $(wildcard include/*.hpp)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) tests/test_validation.cpp third_party/json11/json11.cpp -o $@
+
+$(TEST_SAVE): tests/test_save.cpp source/main.cpp third_party/json11/json11.cpp $(wildcard include/*.hpp)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) tests/test_save.cpp third_party/json11/json11.cpp -o $@
+
+$(TEST_SOLVERS): tests/test_solvers.cpp $(SOLVER_OBJS) include/solver_api.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) tests/test_solvers.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
+
+test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS)
+	$(TEST_VALIDATION)
+	$(TEST_SAVE)
+	$(TEST_SOLVERS)
+	python3 -m unittest discover -s tests -p 'test_*.py'
 
 # Compile .cpp -> .o
 $(OBJDIR)/%.o: %.cpp | $(OBJDIR)
@@ -87,4 +112,3 @@ clean:
 rebuild: clean all
 
 -include $(DEPS) $(WAYFINDER_DEPS)
-

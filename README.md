@@ -29,6 +29,81 @@ Backends are `cp_sat` (default), `cbc`, `highs`, `glpk`, and `scip`. All five
 compiled and solved the washer example at optimal utility **200** with the
 supplied dependency build. Availability depends on the OR-Tools build.
 
+Use `--threads 1 --seed 1` for controlled CP-SAT experiments. A fixed seed alone
+does not guarantee identical schedules: parallel scheduling, wall-clock limits,
+solver versions, and multiple optima can change the result. Other adapters reject
+explicit seeds rather than pretend to apply them. CBC and GLPK reject explicit
+thread overrides. The bundled HiGHS adapter uses OR-Tools' proto solve entry point
+because its MPSolver interface does not forward all requested parameters.
+
+## Results and validation
+
+Outcomes are `optimal`, `feasible`, `infeasible`, `unbounded`, `unknown`,
+`invalid_model`, and `error`. `feasible` means a schedule exists but optimality
+has not been proved; `unknown` means no conclusive result or usable schedule was
+returned. `infeasible` requires the solver to report that no feasible assignment
+exists. Invalid input and solver failures have separate diagnostics. Solver
+proofs retain each backend's numerical tolerances; the integer assignment is
+checked exactly before it is accepted.
+
+The supplied GLPK wrapper reports some infeasible models as `ABNORMAL`; ORCAS
+reports those as `error`, since the wrapper has not supplied an infeasibility
+proof. CP-SAT, CBC, HiGHS, and SCIP distinguished the infeasible test cases.
+
+Only validated feasible or optimal schedules are saved. ORCAS checks every
+integer model row, independently checks the schedule's rules and utility, and
+replays its resources. Failure exits nonzero and retains the input file,
+including any previous solution. A successful save replaces the file atomically
+after checking that its contents have not changed during the solve. If input
+requirements are edited later, rerun ORCAS; an older embedded solution does not
+become valid for those edits automatically.
+
+Alongside the existing `objective`, `event_timeline`, and `resource_timeline`,
+saved `solution` has these fields:
+
+| Field | Purpose |
+|---|---|
+| `status` | Distinguish a feasible schedule from a proved optimum. |
+| `best_bound` | Quantify remaining potential improvement; `null` if unavailable. For maximization this is an upper bound. |
+| `backend`, `solver_version` | Identify the solver that produced the result. |
+| `settings` | Record applied threads, seed, time limit, and gap stops. `null` threads/seed mean backend defaults; `null` time limit means unlimited. |
+| `timing_seconds` | Separate model build, backend solve, and independent check costs. |
+
+Relative gap stops are set to zero; CP-SAT and HiGHS also explicitly set their
+absolute gap stops to zero. Build time covers the neutral model; solve time
+includes backend translation. There are no model hashes, duplicate raw statuses,
+validation stamps, or application version fields.
+
+## Updates and source exports
+
+Download the patch as `~/Downloads/ORCAS.zip`. The first installation can bootstrap
+the updater directly from the archive (replace the project path):
+
+```bash
+unzip -p ~/Downloads/ORCAS.zip update.py | python3 - --project ~/projects/orcas
+```
+
+Subsequent updates and source exports run from the repository root:
+
+```bash
+python3 update.py
+make -j2
+python3 export.py
+```
+
+The updater applies changed files, commits only those files, then removes the
+downloaded ZIP after a successful commit. It refuses existing tracked changes
+and collisions with untracked files that the patch would replace. Unrelated
+untracked files are preserved. Commit or otherwise resolve tracked work before
+updating. An optional archive path, `--downloads`, and `--project` are supported;
+see `python3 update.py --help`.
+
+The exporter creates `ORCAS-snapshot.zip`, including source, documentation,
+examples, and Git/environment context in `project-state.json`. It includes
+uncommitted source work but excludes build outputs, archives, and the OR-Tools
+tree. Keep the native dependency archive with the snapshot for a new environment.
+Use `python3 export.py -o PATH` to choose another output.
+
 ## Problem statements
 
 - Choose an integer time unit. An event of duration `d` has `d+1` resource deltas:
@@ -72,9 +147,7 @@ not implemented.
 | `problems/utility_cap/` | Capped event utility | Optimal 50 |
 | `problems/capture_data/` | Larger camera/chiller experiment | Known feasible utility 400; a 15-second CP-SAT run returned no schedule |
 
-These are observed results, not runtime guarantees. The generic solver failure
-message does not distinguish proven infeasibility from finding no schedule in
-time. Old solved experiment files are preserved in
+These are observed results, not runtime guarantees. Old solved experiment files are preserved in
 the cleanup archive, rather than presented as fresh solver results.
 
 ## Wayfinder and mazes
@@ -147,17 +220,17 @@ objective plot ignores utility caps. Echo has design notes in
 `docs/echo_design.txt`, but no implementation.
 
 ```bash
-python3 tests/test_wayfinder.py
+make test
 ```
 
-Nine focused generator tests cover count bounds, reward variants, entries,
-initial occupancy, endpoints, invalid inputs, and reward-count overflow.
+Tests cover independent schedule validation, save refusal and concurrent edits,
+the five solver adapters, update/export workflows, and nine focused generator
+cases (counts, rewards, entries, endpoints, invalid inputs, and overflow).
 [The six interval fixtures](tests/AI/README.md) document four optimal results and
 two expected input rejections. They are useful fixtures, not an automated full
 pipeline suite.
 
-Next priorities: complete schedule validation and stop saving after validation
-errors; save solver status/bounds/settings; fix Sonar and polish a mission demo.
-Other known gaps include permissive parsing in parts of the core and inconsistent
-instantaneous-event behavior at touching forbidden intervals. These limits are
-reasons for focused fixes, not a requirement to finish every feature first.
+Next priorities: fix Sonar, polish a mission demo, then add partial-schedule hints
+and locks and a test for alternate optimal schedules. Core numeric JSON parsing
+remains permissive in places. Simultaneous resource effects still use net changes
+at each boundary; the model and validator both merge touching forbidden windows.

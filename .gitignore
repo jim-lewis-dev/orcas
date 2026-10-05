@@ -10,3 +10,8 @@
 *.bak
 .DS_Store
 /third_party/or-tools/
+/native_runtime/
+/ORCAS.zip
+/ORCAS-snapshot.zip
+__pycache__/
+.pytest_cache/

@@ -11,6 +11,7 @@
 #include <utility>
 #include <unordered_set>
 #include <unordered_map>
+#include <algorithm>
 #include "json11.hpp"
 
 class Event {
@@ -396,6 +397,11 @@ private:
 	};
 
 	bool validate_base(const EventDictionary &ed, validation_ctx &ctx, std::string &err) const {
+		if (simulation_duration < 0 || simulation_duration > INT_MAX - 2 ||
+			starts.size() != static_cast<size_t>(simulation_duration) + 1) {
+			err = "EventTimeline::validate_base(..):  invalid horizon or starts size";
+			return false;
+		}
 		ctx.dur.clear();
 		ctx.dur.reserve(ed.events.size());
 		for (const auto &e : ed.events) {
@@ -450,7 +456,7 @@ private:
 					return false;
 				}
 
-				if (t + d > simulation_duration) {
+				if (static_cast<long long>(t) + d > simulation_duration) {
 					err = "EventTimeline::validate_base(..):  event id " +
 						std::to_string(id) + " at t=" + std::to_string(t) +
 						" with duration " + std::to_string(d) +
@@ -473,10 +479,24 @@ private:
 			return true;
 		}
 
+		// Match the model's existing union of overlapping/touching windows.
+		// In particular, an instantaneous event at a touching boundary is
+		// evaluated against that union, not against each original window.
+		std::map<int, std::vector<std::pair<int,int>>> merged_restrictions;
+		for (const auto &kv : event_time_restrictions) {
+			auto intervals = kv.second;
+			std::sort(intervals.begin(), intervals.end());
+			auto &merged = merged_restrictions[kv.first];
+			for (const auto &iv : intervals) {
+				if (merged.empty() || iv.first > merged.back().second) merged.push_back(iv);
+				else merged.back().second = std::max(merged.back().second, iv.second);
+			}
+		}
+
 		for (int t = 0; t <= simulation_duration; ++t) {
 			for (int id : starts[static_cast<size_t>(t)]) {
-				auto rit = event_time_restrictions.find(id);
-				if (rit == event_time_restrictions.end()) continue;
+				auto rit = merged_restrictions.find(id);
+				if (rit == merged_restrictions.end()) continue;
 
 				int d = ctx.dur.at(id);
 				int start_t = t;

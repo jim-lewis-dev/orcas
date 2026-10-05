@@ -6,6 +6,8 @@
 #include <utility>
 #include <memory>
 #include <unordered_map>
+#include <cstdint>
+#include <optional>
 
 //---------------------------------------------------------------------
 // 1. Core Solver API Definitions
@@ -17,8 +19,7 @@ struct SolveOptions {
 	SolverBackend backend = SolverBackend::CP_SAT;
 	int threads = 0;			   // 0 = solver default
 	int time_limit_seconds = 0;	// 0 = unlimited
-	double mip_gap = 0.0;		  // 0 = exact
-	int random_seed = 0;		   // 0 = default
+	std::optional<int> random_seed; // unset = backend default
 	// NEW: logging controls
 	bool log_search_progress = false;	   // huge per-iteration feed
 	bool log_subsolver_statistics = false;  // the long Task timing / SAT stats blocks
@@ -69,11 +70,33 @@ struct NeutralModel {
 //---------------------------------------------------------------------
 // 3. Generic Solution Container
 //---------------------------------------------------------------------
+enum class SolveStatus { Optimal, Feasible, Infeasible, Unbounded, Unknown, InvalidModel, Error };
+
+inline const char *solve_status_name(SolveStatus status) {
+	switch (status) {
+		case SolveStatus::Optimal: return "optimal";
+		case SolveStatus::Feasible: return "feasible";
+		case SolveStatus::Infeasible: return "infeasible";
+		case SolveStatus::Unbounded: return "unbounded";
+		case SolveStatus::Unknown: return "unknown";
+		case SolveStatus::InvalidModel: return "invalid_model";
+		case SolveStatus::Error: return "error";
+	}
+	return "error";
+}
+
 struct Solution {
-	bool feasible = false;
-	bool optimal = false;
+	SolveStatus status = SolveStatus::Unknown;
 	double objective_value = 0.0;
-	std::vector<int> var_values; // aligned with var indices
+	std::optional<double> best_bound;
+	std::vector<std::int64_t> var_values; // aligned with var indices
+	std::string solver_version;
+	std::optional<int> applied_threads;
+	std::optional<int> applied_seed;
+
+	bool has_solution() const {
+		return status == SolveStatus::Optimal || status == SolveStatus::Feasible;
+	}
 };
 
 //---------------------------------------------------------------------
