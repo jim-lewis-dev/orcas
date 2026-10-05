@@ -1,0 +1,11 @@
+// Require seven instantaneous occurrences, but reward only five.
+// Utility 10 and max utility 51 pay floor(51/10)*10 = 50, not 51.
+// The utility cap limits reward, not the number of starts.
+
+simulation duration 10
+
+add resource "dummy" id 1 minimum 0 maximum 0 units "" initial level 0
+
+add event "farm_bonus" id 10 duration 0 utility 10 max utility 51
+
+occurrences "farm_bonus" exactly 7

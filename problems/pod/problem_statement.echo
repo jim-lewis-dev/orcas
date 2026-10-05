@@ -1,0 +1,28 @@
+// A completion-token model: A enables B; B enables a celebration.
+// Each token is consumed, so B/celebration require fresh physical tokens.
+// A separate bounded counter allows D at most twice. The optimum is 1122.
+
+simulation duration 10
+
+add resource "Event A Complete" id 1 minimum 0 maximum 1000 units "" initial level 0
+
+add resource "Event B Complete" id 2 minimum 0 maximum 1000 units "" initial level 0
+
+add resource "Event D Counter" id 3 minimum 0 maximum 2 units "" initial level 0
+
+add event "Event A" id 1 duration 5 utility 10
+using resources
+  "Event A Complete" +1 at end
+
+add event "Event B" id 2 duration 3 utility 100
+using resources
+  "Event A Complete" -1 at start
+  "Event B Complete" +1 at end
+
+add event "Event C(elebrate)" id 3 duration 1 utility 1000
+using resources
+  "Event B Complete" -1 at start
+
+add event "Event D" id 4 duration 1 utility 1
+using resources
+  "Event D Counter" +1 at end

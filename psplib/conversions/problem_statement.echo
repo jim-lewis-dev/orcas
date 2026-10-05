@@ -1,0 +1,38 @@
+// Earn USD, convert USD to euros and euros to yen, then buy teddy bears.
+// Instantaneous conversions can occur together: boundary effects are summed
+// before resource bounds are checked. The zero-capacity gate couples follow-on
+// steps; it does not disable checking bounds. Only teddy bears earn utility.
+
+simulation duration 6
+
+add resource "USD" id 1 minimum 0 maximum 1000 units "" initial level 0
+
+add resource "YEN" id 2 minimum 0 maximum 100000 units "" initial level 0
+
+add resource "Teddy Bears" id 3 minimum 0 maximum 2 units "" initial level 0
+
+add resource "EUROS" id 4 minimum 0 maximum 1000 units "" initial level 0
+
+add resource "Instant Event Doesn't check bounds (but does force immediate follow-on, that is sort of neat)" id 5 minimum 0 maximum 0 units "" initial level 0
+
+add event "Work for USD" id 1 duration 3 utility 0
+using resources
+  "USD" +20 at end
+
+add event "Convert EURO --> YEN" id 2 duration 0 utility 0
+using resources
+  "YEN" +2000 at start
+  "EUROS" -20 at start
+  "Instant Event Doesn't check bounds (but does force immediate follow-on, that is sort of neat)" +1 at start
+
+add event "Convert USD --> EURO" id 4 duration 0 utility 0
+using resources
+  "USD" -20 at start
+  "EUROS" +20 at start
+  "Instant Event Doesn't check bounds (but does force immediate follow-on, that is sort of neat)" -2 at start
+
+add event "Buy Teddy Bear in Yen" id 3 duration 0 utility 13
+using resources
+  "YEN" -2000 at start
+  "Teddy Bears" +1 at start
+  "Instant Event Doesn't check bounds (but does force immediate follow-on, that is sort of neat)" +1 at start

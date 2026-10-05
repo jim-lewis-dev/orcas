@@ -1,0 +1,70 @@
+// A small camera mission exercising every current ORCAS constraint family.
+// Prepare/cool together, capture immediately afterward, and downlink images.
+// The optimum is 26: two rewarded captures (20) plus two downlinks (6).
+// One feasible optimum: t=0 prepare/cool/authorize; t=2 capture;
+// t=3 prepare/cool/downlink; t=5 capture; t=6 downlink. Battery use is 14.
+//
+// Edit this Echo source, compile to build/camera.json, then solve that JSON.
+// All effects sharing a boundary are simultaneous; there is no internal order.
+
+simulation duration 10
+
+// Resources have descriptive units; Echo performs no unit conversions.
+add resource "Battery" id 1 minimum 0 maximum 20 units "energy units" initial level 20
+
+add resource "Camera free" id 2 minimum 0 maximum 1 units "cameras" initial level 1
+
+add resource "Image buffer" id 3 minimum 0 maximum 2 units "images" initial level 0
+
+// Separate deltas at offsets 0 and 1 consume energy each interval.
+add event "Prepare camera" id 1 duration 2 utility 0
+using resources
+  "Battery" -1 at start
+  "Battery" -1 at time 1
+  "Camera free" -1 at start
+  "Camera free" +1 at end
+
+add event "Run cooler" id 2 duration 3 utility 0
+using resources
+  "Battery" -1 at start
+  "Battery" -1 at time 1
+  "Battery" -1 at time 2
+
+// Cap 25 rewards only two whole utility-10 occurrences; it does not cap starts.
+add event "Capture image" id 3 duration 1 utility 10 max utility 25
+using resources
+  "Battery" -1 at start
+  "Camera free" -1 at start
+  "Camera free" +1 at end
+  "Image buffer" +1 at end
+
+add event "Downlink image" id 4 duration 1 utility 3
+using resources
+  "Battery" -1 at start
+  "Image buffer" -1 at start
+
+// Zero duration, no resource effects: this event is a logical authorization.
+add event "Authorize downlinks" id 5 duration 0 utility 0
+
+// Individual and combined-set occurrence bounds count starts, not reward.
+occurrences "Prepare camera" at least 1
+occurrences "Authorize downlinks" exactly 1
+occurrences "Prepare camera" at most 2
+occurrences {"Capture image", "Downlink image"} at least 2
+occurrences {"Capture image", "Downlink image"} at most 4
+// Absolute forbidden run intervals. An event may touch their endpoints.
+forbid "Capture image" during [0, 2)
+forbid "Capture image" during [8, 10)
+forbid "Downlink image" during [0, 3)
+// Counted completion prerequisite: each capture needs eligible preparation.
+require "Capture image" after "Prepare camera" finishes
+// One authorization permanently unlocks downlinks at that same boundary.
+require "Downlink image" after "Authorize downlinks" starts delay 0 once
+// These relationships apply to every occurrence, with no gaps in the sequence.
+batch starts {"Prepare camera", "Run cooler"}
+batch ends {"Run cooler", "Capture image"}
+sequence {"Prepare camera", "Capture image"}
+// Final levels include effects at the horizon boundary.
+final level "Camera free" = 1
+final level "Battery" at least 6
+final level "Image buffer" at most 0

@@ -1,0 +1,24 @@
+// Drying unlocks nine time units after the first eligible washing start.
+// "once" means this unlock persists; it does not require one washing token
+// for every drying occurrence. Wet clothes still constrain material flow.
+
+simulation duration 15
+
+add resource "Dirty Clothes" id 3 minimum 0 maximum 100 units "" initial level 5
+
+add resource "Wet Clothes" id 4 minimum 0 maximum 100 units "" initial level 0
+
+add resource "Dry Clothes" id 5 minimum 0 maximum 100 units "" initial level 0
+
+add event "Wash Clothes" id 1 duration 6 utility 0
+using resources
+  "Dirty Clothes" -1 at start
+  "Wet Clothes" +1 at end
+
+add event "Dry Clothes" id 2 duration 3 utility 100
+using resources
+  "Wet Clothes" -1 at start
+  "Dry Clothes" +1 at end
+
+forbid "Dry Clothes" during [0, 0)
+require "Dry Clothes" after "Wash Clothes" starts delay 9 once

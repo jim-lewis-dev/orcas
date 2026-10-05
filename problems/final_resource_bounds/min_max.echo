@@ -1,0 +1,10 @@
+// A model does not need events: the resource stays at its initial level 2.
+// The final minimum of 2 and maximum of 4 are both satisfied.
+// The optimum is 0 and the empty schedule is valid.
+
+simulation duration 3
+
+add resource "r" id 1 minimum 0 maximum 10 units "" initial level 2
+
+final level "r" at least 2
+final level "r" at most 4

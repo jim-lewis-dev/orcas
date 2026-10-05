@@ -1,0 +1,30 @@
+// Events of duration 1, 2, and 3 must finish at the same boundaries.
+// They may therefore start at different times. Occurrence limits constrain
+// whole batches. Empty [0,0) and self-precedence are retained from the JSON.
+
+simulation duration 10
+
+add resource "Resource #1" id 1 minimum 0 maximum 60 units "" initial level 0
+
+add event "Event #1" id 1 duration 1 utility 10
+using resources
+  "Resource #1" +1 at start
+
+add event "Event #2" id 2 duration 2 utility 20
+using resources
+  "Resource #1" +1 at start
+  "Resource #1" +1 at time 1
+
+add event "Event #3" id 3 duration 3 utility 30
+using resources
+  "Resource #1" +1 at start
+  "Resource #1" +1 at time 1
+  "Resource #1" +1 at time 2
+
+occurrences "Event #1" at least 0
+occurrences "Event #1" at most 2
+forbid "Event #1" during [0, 0)
+forbid "Event #3" during [1, 2)
+forbid "Event #3" during [9, 10)
+require "Event #1" after "Event #1" starts delay 0
+batch ends {"Event #1", "Event #2", "Event #3"}

@@ -1,93 +1,170 @@
-ECHO
+ECHO — readable ORCAS models
 
-an English-like syntax for creating
+Echo compiles human-readable declarations into ordinary ORCAS problem JSON.
+It covers every current ORCAS modeling field. ORCAS remains the scheduler;
+Echo does not add a second solver or change resource/timing semantics.
 
-	1.	resource dictionary
-	2.	event dictionary
-	3.	initial conditions
+RUN
 
+  make
+  bin/echo problems/washer_problem/problem_statement.echo -o build/washer.json
+  bin/orcas build/washer.json --backend cp_sat --log-search
+  python3 sonar.py build/washer.json
 
-Syntax Conventions
+  bin/echo --check problems/washer_problem/problem_statement.echo
+  bin/echo --from-json build/washer.json -o build/washer.echo
+  bin/echo - < problems/washer_problem/problem_statement.echo
 
-	[ abc ]			means that abc is optional
+With no -o, the converted model goes to standard output. --check validates
+without producing a converted file. A dash reads standard input. Errors go
+to standard error and return a nonzero exit code. JSON-to-Echo exports the
+model only: saved solution results are deliberately not authoring commands.
+Conversion produces canonical text, not the original comments/whitespace.
+Keep Echo as the editable source and compile working JSON under build/.
 
-	[ abc | def ]	means that using abd or def is optional (cannot use both)
+LEXICAL RULES
 
-	{ abc | def }	means that using abd or def is mandatory (cannot use both)
+Keywords ignore case; names are case-sensitive. Quote names and units with
+JSON-style double-quoted strings (including escapes such as \" and \\).
+Use // comments or /* block comments */. Whitespace and line breaks are free;
+commas may separate declaration fields. Statements end when the next
+statement begins. Semicolons are optional.
 
-	INTEGER				any valid integer value
-	STRING				any valid string
-	POSITIVE_INTEGER	any integer value > 0
-	TIME_INTEGER		any integer value in [0, simulation_duration-1]
+Numbers are exact signed 32-bit integers; fractions are rejected. Scale
+fractional quantities yourself, for example milliseconds or millijoules.
+Durations/counts/delays are nonnegative; the horizon is positive. Model
+limits may reject extreme integers even if they fit the numeric syntax.
+Echo reports syntax/reference errors with source positions.
 
+REF below means a quoted name or a numeric ID. Resources and events have
+separate ID/name spaces. References can precede declarations. Explicit IDs
+are reserved first; omitted IDs get the lowest unused positive number in
+declaration order. Numeric references are useful when names are ambiguous.
 
-	NOTE:	case doesn't matter for keywords, whitespace/newlines don't matter, +/- supported
-			should support C style comments // and /* */
+DECLARE TIME, RESOURCES, AND EVENTS
 
+  simulation duration 15
 
-Syntax for adding Resources to Resource Dictionary
+  add resource "Washer" id 1, min 0, max 1, initial level 1
+  add resource "Dirty clothes" max 100, units "loads", initial level 5
+  add resource "Wet clothes" max 100, units "loads"
 
-	add resource "resource name"
-	[ id [ = | is ] INTEGER[,] ]
-	[ min[imum] [ = | is ] INTEGER[,] ]
-	[ max[imum]  [ = | is ] INTEGER[,] ]
-	[ units [ = | are ] STRING[,] ]
-	[ initial level [ = | is ] INTEGER[,] ]
+  add event "Wash" duration 6, utility 0
+  using resources
+    "Washer"        -1 at start
+    "Washer"        +1 at end
+    "Dirty clothes" -1 at time 0
+    "Wet clothes"   +1 at time 6
 
-if id is omitted, default to whatever number resource it is (starting at 1)
-if min is omitted, default to 0
-if max is omitted, default to MAX_INTEGER_VALUE
-if units is omitted, default to ""
-if initial level is omitted, default to 0
+  add event "Authorize" duration 0
 
-the fields for id, min, max, units, and initial level may occur in any order (but must be immediately following add resource "resource name")
+Resource fields, in any order:
+  id INT             default: lowest unused positive ID
+  min / minimum INT  default: 0
+  max / maximum INT  default: 2147483647
+  units STRING       default: empty string
+  initial level INT  default: 0
 
+Event fields, in any order:
+  id INT             default: lowest unused positive ID
+  duration INT       default: 1
+  utility INT        default: 0
+  max utility INT    default: no utility cap
 
-Syntax for adding Events to Event Dictionary
+Optional = or is may precede numeric values; units accepts = or are.
+"using resources" is optional for events with no resource effects.
+An effect is REF DELTA [at | @] OFFSET. OFFSET can be start, end,
+an integer, or t/time [= | is] INT. Offsets are relative to the event start
+and include both 0 and duration. Repeated effects on the same resource and
+offset add together; unspecified offsets contribute zero.
 
-	add event "event name"
-	[ id INTEGER[,] ]
-	[ duration [ = | is ] INTEGER[,] ]
-	[ utility [ = | is ] INTEGER[,] ]
-	using resources
-		{ resource name | resource id } { +/-delta_integer [ at | @ ] t[ime] [=] TIME_INTEGER [ [,]
-		{ resource name | resource id } { +/-delta_integer [ at | @ ] t[ime] [=] TIME_INTEGER[,]
-			...
-		{ resource name | resource id } { +/-delta_integer [ at | @ ] t[ime] [=] TIME_INTEGER ]
+For duration 6, start means offset 0 and end means offset 6. A resource
+change at offset 2 is a one-time delta, not a rate over the event's duration.
+To consume one unit per interval, write deltas at each relevant offset.
 
-if id is omitted, default to whatever number event it is (starting at 1)
-if duration is omitted, default to 1
-if utility is omitted, default to 0
-using resources is required with a least one resource delta; after "using resources" resources may occur in any order
+CONSTRAIN OCCURRENCE COUNTS
 
+  occurrences "Wash" at least 1
+  occurrences "Wash" at most 3
+  occurrences "Authorize" exactly 1
+  occurrences {"Wash", "Authorize"} at most 4
 
+A set counts total starts across its distinct members. A maximum of zero
+disables the event/set. Omitted limits do not impose a minimum or count cap.
+These statements map to event_minimum_occurrences and
+event_maximum_occurrences, including their {id,id,...} set keys.
 
+FORBID RUNNING DURING AN INTERVAL
 
-Syntax for adding Initial Conditions
+  forbid "Wash" during [4, 6)
 
-	simulation duration [ = | is ] POSITIVE_INTEGER
+Intervals are absolute simulation times, 0 <= start <= end <= horizon.
+They prohibit running overlap, not merely starting within the interval.
+A duration-2 event may end at 4 or start at 6, but cannot start at 3, 4, or 5.
+For a duration-0 event, ORCAS blocks a start strictly inside a forbidden
+interval; the interval endpoints remain legal. Overlapping/touching
+intervals are merged before this test. Prefer explicit nonempty intervals.
 
+DECLARE PREREQUISITES
 
+  require "Dry" after "Wash" finishes
+  require "Dry" after "Wash" starts delay 9
+  require "Downlink" after "Authorize" starts once
 
+The dependent event is written first. "finishes" means the antecedent's
+duration; "starts delay N" means N after its start. "starts" alone has
+delay 0 and permits the same boundary. To require a gap after completion,
+use starts delay (antecedent duration + gap), calculated as one integer.
 
-EXAMPLE (the washer problem)
+Without once, each dependent start needs an eligible antecedent occurrence:
+at every boundary, the cumulative dependent count cannot exceed the eligible
+antecedent count. With once, one eligible antecedent unlocks all subsequent
+dependent starts. Separate rules all apply (AND). Antecedent occurrences are
+not a consumable pool shared across different dependent event types; model
+such a pool with a resource. Precedence alone does not force either event.
 
-add resource "Washers Available" id = 1, min = 0, max = 1, units = "Washers", initial level = 1
-add resource "Dryers Available" id = 2, min = 0, max = 1, units = "Dryers", initial level = 1
-add resource "Dirty Clothes" id = 3, min = 0, max = 10, units = "Loads", initial level = 5
-add resource "Wet Clothes" id = 4, min = 0, max = 10, units = "Loads", initial level = 0
-add resource "Dry Clothes" id = 5, min = 0, max = 10, units = "Loads", initial level = 0
+SYNCHRONIZE EVENTS
 
-add event "Wash Clothes" id = 1, duration = 6, utility = 0
-using resources
-	"Washers Available" -1 at t = 0
-	"Washers Available" +1 at t = 6
-	"Dirty Clothes" -1 at t = 0
-	"Wet Clothes" +1 at t = 6
+  batch starts {"Prepare", "Cool"}
+  batch ends {"Cool", "Capture"}
+  sequence {"Prepare", "Capture", "Downlink"}
 
-add event "Dry Clothes" id = 2, duration = 3, utility = 100
-	"Dryers Available" -1 at t = 0
-	"Dryers Available" +1 at t = 3
-	"Wet Clothes" -1 at t = 0
-	"Dry Clothes" +1 at t = 3
+Batch groups use at least two distinct event IDs. A sequence is ordered:
+each event starts exactly when the previous one ends. These relationships
+couple every occurrence; they do not force an occurrence by themselves.
+Use occurrence minima when the group must run. Echo emits ORCAS's native
+event_batch_starts, event_batch_ends, and event_batch_sequences fields.
 
+REQUIRE A FINAL RESOURCE LEVEL
+
+  final level "Washer" = 1
+  final level "Battery" at least 6
+  final level "Image buffer" at most 0
+
+"is" also means exact equality. These requirements apply after all effects
+at the horizon boundary, in addition to the resource's ordinary min/max.
+
+SCHEDULING SEMANTICS THAT MATTER
+
+* Horizon T contains T intervals and boundaries 0..T. An event of duration d
+  can start at 0..T-d. Duration-0 events can also start at T.
+* Starts are binary per event ID and boundary. Repeated positive-duration
+  occurrences of the same ID cannot overlap. Use separate event IDs for
+  concurrent copies; shared resources control their combined capacity.
+* All resource effects at a boundary are summed simultaneously. A resource
+  released or produced there may be consumed there. Conversion chains can
+  therefore run at one boundary. There is no hidden within-boundary order.
+* Utilities are summed over occurrences. For positive utility u and cap c,
+  at most floor(c/u) occurrences earn utility. A cap does not limit starts.
+  Example: utility 10, max utility 25 earns at most 20, not 25.
+* Resources describe level changes. They do not automatically integrate
+  rates, check individual operations in an arbitrary sequence, or impose
+  dimensional consistency between descriptive units.
+
+WHAT ECHO DOES NOT ADD
+
+No variables, arithmetic expressions, loops, imports, alternative/nested
+prerequisites, variable durations, interrupted events, or nonlinear effects.
+Those would need explicit modeling/compiler support. An existing solution
+is not a warm-start hint or a proof of optimality merely because it is in
+the JSON file. See echo_examples.md for runnable models and their purpose.

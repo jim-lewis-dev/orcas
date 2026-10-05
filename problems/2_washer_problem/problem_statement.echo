@@ -1,0 +1,43 @@
+// Two washers and two dryers can process loads concurrently.
+// Separate event IDs model the simultaneous copies: one event ID cannot
+// overlap itself. Shared machine resources limit total capacity to two.
+
+simulation duration 15
+
+add resource "Washers Available" id 1 minimum 0 maximum 2 units "" initial level 2
+
+add resource "Dryers Available" id 2 minimum 0 maximum 2 units "" initial level 2
+
+add resource "Dirty Clothes" id 3 minimum 0 maximum 100 units "" initial level 5
+
+add resource "Wet Clothes" id 4 minimum 0 maximum 100 units "" initial level 0
+
+add resource "Dry Clothes" id 5 minimum 0 maximum 100 units "" initial level 0
+
+add event "Wash Clothes Machine #1" id 1 duration 6 utility 0
+using resources
+  "Washers Available" -1 at start
+  "Washers Available" +1 at end
+  "Dirty Clothes" -1 at start
+  "Wet Clothes" +1 at end
+
+add event "Wash Clothes Machine #2" id 3 duration 6 utility 0
+using resources
+  "Washers Available" -1 at start
+  "Washers Available" +1 at end
+  "Dirty Clothes" -1 at start
+  "Wet Clothes" +1 at end
+
+add event "Dry Clothes Machine #1" id 2 duration 3 utility 100
+using resources
+  "Dryers Available" -1 at start
+  "Dryers Available" +1 at end
+  "Wet Clothes" -1 at start
+  "Dry Clothes" +1 at end
+
+add event "Dry Clothes Machine #2" id 4 duration 3 utility 100
+using resources
+  "Dryers Available" -1 at start
+  "Dryers Available" +1 at end
+  "Wet Clothes" -1 at start
+  "Dry Clothes" +1 at end

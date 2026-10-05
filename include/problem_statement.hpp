@@ -547,22 +547,22 @@ public:
 
 		// Consistency checks:
 		// - If exact final_resource_levels[r] is provided and a min/max is also provided for r,
-		//   it must match exactly.
+		//   the exact value must lie within those bounds.
 		for (const auto &kv : fr) {
 			const int rid = kv.first;
 			const int exact = kv.second;
 
 			auto it_min = frmin.find(rid);
-			if (it_min != frmin.end() && it_min->second != exact) {
+			if (it_min != frmin.end() && exact < it_min->second) {
 				err = "ProblemStatement::from_json(..):  final_resource_levels[" + std::to_string(rid) +
-					  "] does not match final_resource_min_levels[" + std::to_string(rid) + "]";
+					  "] is below final_resource_min_levels[" + std::to_string(rid) + "]";
 				return false;
 			}
 
 			auto it_max = frmax.find(rid);
-			if (it_max != frmax.end() && it_max->second != exact) {
+			if (it_max != frmax.end() && exact > it_max->second) {
 				err = "ProblemStatement::from_json(..):  final_resource_levels[" + std::to_string(rid) +
-					  "] does not match final_resource_max_levels[" + std::to_string(rid) + "]";
+					  "] exceeds final_resource_max_levels[" + std::to_string(rid) + "]";
 				return false;
 			}
 		}

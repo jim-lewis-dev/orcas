@@ -1,0 +1,14 @@
+// Three instantaneous increments raise the resource from 2 to exactly 5.
+// An instantaneous event can start at any boundary including the horizon.
+// One event ID can start at most once at a particular boundary.
+
+simulation duration 5
+
+add resource "r" id 1 minimum 0 maximum 10 units "" initial level 2
+
+add event "inc" id 10 duration 0 utility 0
+using resources
+  "r" +1 at start
+
+occurrences "inc" exactly 3
+final level "r" = 5

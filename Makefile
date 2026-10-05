@@ -37,6 +37,7 @@ OBJDIR   := build
 BINDIR   := bin
 TARGET   := $(BINDIR)/orcas
 WAYFINDER_TARGET   := $(BINDIR)/wayfinder
+ECHO_TARGET := $(BINDIR)/echo
 
 # === Sources & Objects ===
 SRCS := \
@@ -58,6 +59,8 @@ DEPS := $(OBJS:.o=.d)
 
 WAYFINDER_OBJS := $(WAYFINDER_SRCS:%.cpp=$(OBJDIR)/%.o)
 WAYFINDER_DEPS := $(WAYFINDER_OBJS:.o=.d)
+ECHO_OBJS := $(OBJDIR)/source/echo.o $(OBJDIR)/third_party/json11/json11.o
+ECHO_DEPS := $(ECHO_OBJS:.o=.d)
 
 TEST_VALIDATION := $(OBJDIR)/tests/test_validation
 TEST_SAVE := $(OBJDIR)/tests/test_save
@@ -67,7 +70,7 @@ SOLVER_OBJS := $(filter $(OBJDIR)/source/solver_%.o,$(OBJS))
 .PHONY: all test clean rebuild
 
 # === Default target ===
-all: $(TARGET) $(WAYFINDER_TARGET)
+all: $(TARGET) $(WAYFINDER_TARGET) $(ECHO_TARGET)
 
 # Link final binary
 $(TARGET): $(OBJS) | $(BINDIR)
@@ -76,6 +79,10 @@ $(TARGET): $(OBJS) | $(BINDIR)
 # Link generator binary (no OR-Tools link needed)
 $(WAYFINDER_TARGET): $(WAYFINDER_OBJS) | $(BINDIR)
 	$(CXX) $(WAYFINDER_OBJS) -o $@
+
+# Echo compiles problem definitions; it does not need OR-Tools.
+$(ECHO_TARGET): $(ECHO_OBJS) | $(BINDIR)
+	$(CXX) $(ECHO_OBJS) -o $@
 
 $(TEST_VALIDATION): tests/test_validation.cpp third_party/json11/json11.cpp $(wildcard include/*.hpp)
 	@mkdir -p $(dir $@)
@@ -111,4 +118,4 @@ clean:
 # Full rebuild
 rebuild: clean all
 
--include $(DEPS) $(WAYFINDER_DEPS)
+-include $(DEPS) $(WAYFINDER_DEPS) $(ECHO_DEPS)

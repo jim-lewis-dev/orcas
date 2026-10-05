@@ -1,7 +1,8 @@
 # ORCAS
 
 ORCAS maximizes event utility subject to resource constraints over a finite,
-integer time horizon. It translates a JSON problem statement into a
+integer time horizon. Echo lets you write those problems as readable text and
+converts them to the same JSON model. ORCAS translates a JSON problem statement into a
 solver-neutral integer model, solves it through OR-Tools, and saves event and
 resource timelines. Mission scheduling and grid planning use the same core.
 
@@ -104,6 +105,54 @@ uncommitted source work but excludes build outputs, archives, and the OR-Tools
 tree. Keep the native dependency archive with the snapshot for a new environment.
 Use `python3 export.py -o PATH` to choose another output.
 
+## Echo: readable problem definitions
+
+Echo supports every current ORCAS modeling field: resources, event effects and
+utility caps, occurrence bounds over individual events or sets, forbidden
+windows, counted or one-time prerequisites, batches, sequences, and final
+resource requirements. It accepts names or IDs, forward references, signed
+integers, and `//` or `/* */` comments. No solver dependency is needed to build it.
+
+```bash
+make bin/echo
+bin/echo problems/washer_problem/problem_statement.echo -o build/washer.json
+bin/orcas build/washer.json --threads 1 --time-limit 15
+python3 sonar.py build/washer.json
+```
+
+For example, the resource effects of a six-tick wash are written as:
+
+```text
+add event "Wash Clothes" duration 6 utility 0
+using resources
+  "Washers Available" -1 at start
+  "Washers Available" +1 at end
+  "Dirty Clothes" -1 at start
+  "Wet Clothes" +1 at end
+```
+
+The full example also declares its resources and simulation duration. Effect
+times are offsets from the event start; `end` means its duration. Omit the
+`using resources` block for an event without resource effects.
+
+Existing JSON problems can become editable Echo definitions:
+
+```bash
+bin/echo --from-json problems/washer_problem/problem_statement.json -o build/washer.echo
+bin/echo build/washer.echo --check
+```
+
+Conversion preserves the scheduling model, including IDs. It generates
+canonical text and excludes saved solutions; comments and original formatting
+are not reconstructed. Input files are never edited. An explicit `-o` replaces
+its output only after successful parsing and validation; otherwise output goes
+to stdout. Use `-` for stdin. `--check` validates without producing output.
+
+[The Echo language reference](docs/echo_design.txt) specifies the syntax and
+semantics. [The example catalog](docs/echo_examples.md) describes every distinct
+working problem example and how to convert generated Wayfinder/maze problems.
+Keep authored `.echo` files as source and compiled/solved JSON under `build/`.
+
 ## Problem statements
 
 - Choose an integer time unit. An event of duration `d` has `d+1` resource deltas:
@@ -126,10 +175,9 @@ Use `python3 export.py -o PATH` to choose another output.
 - `max_utility` rewards only whole occurrences up to the cap. It does not forbid
   additional occurrences; use an occurrence bound for that.
 
-[The commented camera mission](docs/drafts/camera_mission_example.json) is a
-**rough example draft, not a fill-in template**. It illustrates all current
-model fields and solves to optimal utility 26 after stripping comments with
-JSONIC. A proper authoring template remains to be written.
+[The commented camera mission](docs/drafts/camera_mission_example.echo) is a
+complete Echo example covering every current model field, with optimal utility
+26. Its older commented JSON draft remains as reference material.
 
 Variable durations, preemption, uncertainty, and resource-level integrals are
 not implemented.
@@ -214,23 +262,27 @@ Keep generated and solved output under ignored `build/`.
 
 ## Tools, tests, and remaining work
 
-Sonar (`sonar.py`, Python + Matplotlib) plots saved timelines. Event plots work;
-resource/objective plots need a color-cycle fix on Matplotlib 3.10.8, and the
-objective plot ignores utility caps. Echo has design notes in
-`docs/echo_design.txt`, but no implementation.
+Sonar (`sonar.py`, Python + Matplotlib) plots saved event, resource, and objective
+timelines. Objective credit appears at event start, includes whole-occurrence
+utility caps and negative costs, and is checked against the saved objective.
+Instantaneous events have visible markers. Available status and bound metadata
+appear in plot titles; Sonar does not independently prove optimality.
 
 ```bash
 make test
 ```
 
 Tests cover independent schedule validation, save refusal and concurrent edits,
-the five solver adapters, update/export workflows, and nine focused generator
-cases (counts, rewards, entries, endpoints, invalid inputs, and overflow).
+the five solver adapters, Echo conversion and errors, headless Sonar rendering,
+update/export workflows, and nine focused generator cases (counts, rewards,
+entries, endpoints, invalid inputs, and overflow). Sonar tests require Matplotlib.
 [The six interval fixtures](tests/AI/README.md) document four optimal results and
 two expected input rejections. They are useful fixtures, not an automated full
 pipeline suite.
 
-Next priorities: fix Sonar, polish a mission demo, then add partial-schedule hints
-and locks and a test for alternate optimal schedules. Core numeric JSON parsing
-remains permissive in places. Simultaneous resource effects still use net changes
-at each boundary; the model and validator both merge touching forbidden windows.
+Next priorities: partial-schedule hints and locks, alternate-optimum detection,
+and WAVE scenario comparisons. Echo rejects malformed integers and unknown
+model fields; direct core JSON parsing remains permissive in places.
+Simultaneous resource effects still use net changes at each boundary; the model
+and validator both merge touching forbidden windows. Exact final levels may be
+combined with compatible broader final minimum/maximum bounds.

@@ -1,0 +1,113 @@
+// Construction with reusable crews/machines and counted prerequisites.
+// Separate require statements mean AND: insulation needs plumbing, electrical,
+// and HVAC work. Inspection unlocks the party permanently through "once".
+// Construction counts are capped; party occurrences use bounded goodwill.
+
+simulation duration 35
+
+add resource "crew" id 1 minimum 0 maximum 4 units "" initial level 4
+
+add resource "machine" id 2 minimum 0 maximum 3 units "" initial level 3
+
+add resource "goodwill" id 3 minimum 0 maximum 2 units "" initial level 2
+
+add event "Foundation" id 1 duration 4 utility 20
+using resources
+  "crew" -2 at start
+  "crew" +2 at end
+  "machine" -1 at start
+  "machine" +1 at end
+
+add event "Framing" id 2 duration 6 utility 25
+using resources
+  "crew" -3 at start
+  "crew" +3 at end
+  "machine" -1 at start
+  "machine" +1 at end
+
+add event "Roofing" id 3 duration 3 utility 15
+using resources
+  "crew" -2 at start
+  "crew" +2 at end
+  "machine" -1 at start
+  "machine" +1 at end
+
+add event "Plumbing" id 4 duration 4 utility 15
+using resources
+  "crew" -1 at start
+  "crew" +1 at end
+
+add event "Electrical" id 5 duration 3 utility 15
+using resources
+  "crew" -1 at start
+  "crew" +1 at end
+
+add event "HVAC" id 6 duration 4 utility 15
+using resources
+  "crew" -2 at start
+  "crew" +2 at end
+  "machine" -1 at start
+  "machine" +1 at end
+
+add event "Insulation" id 7 duration 2 utility 10
+using resources
+  "crew" -2 at start
+  "crew" +2 at end
+
+add event "Drywall" id 8 duration 5 utility 20
+using resources
+  "crew" -3 at start
+  "crew" +3 at end
+
+add event "Painting" id 9 duration 3 utility 12
+using resources
+  "crew" -2 at start
+  "crew" +2 at end
+
+add event "Flooring" id 10 duration 3 utility 12
+using resources
+  "crew" -2 at start
+  "crew" +2 at end
+
+add event "Fixtures" id 11 duration 2 utility 10
+using resources
+  "crew" -1 at start
+  "crew" +1 at end
+
+add event "Inspection" id 12 duration 1 utility 24
+using resources
+  "crew" -1 at start
+  "crew" +1 at end
+
+add event "House Party" id 13 duration 0 utility 213
+using resources
+  "goodwill" -1 at start
+
+occurrences "Foundation" at most 1
+occurrences "Framing" at most 1
+occurrences "Roofing" at most 1
+occurrences "Plumbing" at most 1
+occurrences "Electrical" at most 1
+occurrences "HVAC" at most 1
+occurrences "Insulation" at most 1
+occurrences "Drywall" at most 1
+occurrences "Painting" at most 1
+occurrences "Flooring" at most 1
+occurrences "Fixtures" at most 1
+occurrences "Inspection" at most 1
+forbid "Inspection" during [0, 15)
+require "Framing" after "Foundation" finishes
+require "Roofing" after "Framing" finishes
+require "Plumbing" after "Roofing" finishes
+require "Electrical" after "Roofing" finishes
+require "HVAC" after "Roofing" finishes
+require "Insulation" after "Plumbing" finishes
+require "Insulation" after "Electrical" finishes
+require "Insulation" after "HVAC" finishes
+require "Drywall" after "Insulation" finishes
+require "Painting" after "Drywall" finishes
+require "Flooring" after "Drywall" finishes
+require "Fixtures" after "Painting" finishes
+require "Fixtures" after "Flooring" finishes
+require "Inspection" after "Fixtures" finishes
+require "House Party" after "Inspection" finishes once
