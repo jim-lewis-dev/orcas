@@ -15,10 +15,17 @@
 
 enum class SolverBackend { CP_SAT, CBC, HIGHS , GLPK, SCIP };
 
+// Capabilities of the pinned OR-Tools adapters, rather than of the native
+// solvers in general. Hints guide search and do not constrain the answer.
+inline bool backend_supports_solution_hint(SolverBackend backend) {
+	// The pinned HiGHS proto hint path crashes with a nonempty assignment.
+	return backend == SolverBackend::CP_SAT || backend == SolverBackend::SCIP;
+}
+
 struct SolveOptions {
 	SolverBackend backend = SolverBackend::CP_SAT;
 	int threads = 0;			   // 0 = solver default
-	int time_limit_seconds = 0;	// 0 = unlimited
+	double time_limit_seconds = 0;	// 0 = unlimited; fractional remaining budget allowed
 	std::optional<int> random_seed; // unset = backend default
 	// NEW: logging controls
 	bool log_search_progress = false;	   // huge per-iteration feed
@@ -65,7 +72,41 @@ struct NeutralModel {
 	std::vector<std::string> debug_var_name;
 	std::vector<Domain> var_domain;
 	std::vector<std::pair<long long,long long>> var_bounds;
+	std::vector<std::pair<VarId, std::int64_t>> solution_hint;
 };
+
+// Validate even for an adapter without native hint support. An assignment may
+// violate constraints (it is guidance), but must refer to distinct variables
+// and assign values in their domains.
+inline bool validate_solution_hint(const NeutralModel &model, std::string &err) {
+	err.clear();
+	if (model.var_domain.size() != model.var_bounds.size()) {
+		err = "NeutralModel malformed: invalid variable arrays";
+		return false;
+	}
+	if (model.solution_hint.empty()) return true;
+	std::vector<bool> seen(model.var_domain.size(), false);
+	for (const auto &[variable, value] : model.solution_hint) {
+		if (variable.idx < 0 || static_cast<std::size_t>(variable.idx) >= seen.size()) {
+			err = "Solution hint references an invalid VarId";
+			return false;
+		}
+		if (seen[variable.idx]) {
+			err = "Solution hint assigns the same VarId more than once";
+			return false;
+		}
+		seen[variable.idx] = true;
+		const auto [lower, upper] = model.var_bounds[variable.idx];
+		const auto domain = model.var_domain[variable.idx];
+		if ((domain != Domain::Binary && domain != Domain::Int) ||
+			value < lower || value > upper ||
+			(domain == Domain::Binary && (value < 0 || value > 1))) {
+			err = "Solution hint value is outside its variable domain";
+			return false;
+		}
+	}
+	return true;
+}
 
 //---------------------------------------------------------------------
 // 3. Generic Solution Container

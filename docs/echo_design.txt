@@ -94,6 +94,31 @@ disables the event/set. Omitted limits do not impose a minimum or count cap.
 These statements map to event_minimum_occurrences and
 event_maximum_occurrences, including their {id,id,...} set keys.
 
+COMMIT TO AN EVENT START
+
+  lock "Wash" at 0
+  lock "Wash" at 6
+
+A lock requires that event to start at the given absolute simulation time.
+It does not forbid extra occurrences or reserve any unlisted time. Combine
+locks with occurrence limits if you want an exact list of starts. References
+can precede declarations, as elsewhere in Echo. Times must be nonnegative
+and leave enough room for the event to finish; a duration-0 event may be
+locked at the horizon. Duplicate event/time locks are rejected.
+
+Locks remain ordinary model constraints, saved in JSON as, for example,
+event_start_locks: {"1": [0, 6]}. An otherwise valid lock that conflicts with
+a window, resource, or another rule makes the scheduling problem infeasible.
+It is never silently moved or discarded. The solver must resolve feasibility.
+
+For a suggested start that ORCAS may change, supply a hint to the solver:
+
+  bin/orcas build/washer.json --hint previous_result.json
+
+The --hint and --lock CLI options can read saved schedules or sparse start
+lists; see the README's schedule-improvement section. Hints are runtime
+search suggestions, so Echo does not store them as hard model constraints.
+
 FORBID RUNNING DURING AN INTERVAL
 
   forbid "Wash" during [4, 6)
@@ -166,5 +191,7 @@ WHAT ECHO DOES NOT ADD
 No variables, arithmetic expressions, loops, imports, alternative/nested
 prerequisites, variable durations, interrupted events, or nonlinear effects.
 Those would need explicit modeling/compiler support. An existing solution
-is not a warm-start hint or a proof of optimality merely because it is in
-the JSON file. See echo_examples.md for runnable models and their purpose.
+is used as a hint only when explicitly passed with --hint. A saved schedule
+does not prove optimality for an edited model. Locking listed starts does not
+freeze all past decisions or reconstruct an in-progress event. See
+echo_examples.md for runnable models and their purpose.

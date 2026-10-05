@@ -129,6 +129,10 @@ inline std::string write(const ProblemStatement &problem) {
     }
 
     std::ostringstream constraints;
+    for (const auto &kv : problem.event_start_locks) {
+        for (int time : kv.second)
+            constraints << "lock " << events(kv.first) << " at " << time << '\n';
+    }
     writer_detail::occurrences(constraints, problem.event_minimum_occurrences,
                               problem.event_maximum_occurrences,
                               [&](int id) { return events(id); });

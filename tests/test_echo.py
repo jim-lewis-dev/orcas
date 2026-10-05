@@ -66,6 +66,12 @@ def normalized(problem):
                   "final_resource_max_levels"):
         if not result.get(field):
             result.pop(field, None)
+    locks = {str(int(key)): sorted(times)
+             for key, times in result.get("event_start_locks", {}).items() if times}
+    if locks:
+        result["event_start_locks"] = locks
+    else:
+        result.pop("event_start_locks", None)
     return result
 
 
@@ -135,6 +141,7 @@ class EchoTests(unittest.TestCase):
             "event_batch_starts": [[40, 2], []],
             "event_batch_ends": [[2, 11]],
             "event_batch_sequences": [[11, 40, 11]],
+            "event_start_locks": {"40": [2, 4], "2": [6]},
             "final_resource_levels": {"8": 5},
             "final_resource_min_levels": {"8": 3, "-3": -1},
             "final_resource_max_levels": {"8": 7, "-3": 2},
@@ -150,6 +157,9 @@ class EchoTests(unittest.TestCase):
         self.assertIn('require "Collect" after "Instant" starts delay 0 once', text)
         self.assertIn('require "Collect" after "Free" finishes', text)
         self.assertIn('sequence {"Free", "Collect", "Free"}', text)
+        self.assertIn('lock "Collect" at 2', text)
+        self.assertIn('lock "Instant" at 6', text)
+        self.assertEqual(converted["event_start_locks"], {"2": [6], "40": [2, 4]})
         self.assertNotIn("solution", converted)
 
     def test_existing_fixture_families_roundtrip_without_solver(self):
@@ -189,6 +199,48 @@ class EchoTests(unittest.TestCase):
         self.assertEqual(problem["event_minimum_occurrences"][str(event["id"])], 1)
         self.assertEqual(problem["event_maximum_occurrences"][str(event["id"])], 1)
         self.roundtrip(problem)
+
+    def test_start_locks_support_forward_names_ids_and_horizon(self):
+        problem = self.parse('''
+            LOCK "Work" AT 3
+            lock 9 at 5
+            simulation duration 5
+            add event "Work" id 4 duration 2 utility 0
+            add event "Instant" id 9 duration 0 utility 0
+        ''')
+        self.assertEqual(problem["event_start_locks"], {"4": [3], "9": [5]})
+        self.assertNotIn("event_maximum_occurrences", problem)
+        self.roundtrip(problem)
+
+    def test_invalid_start_locks_fail_at_source_position(self):
+        base = 'simulation duration 5\nadd event "Work" id 4 duration 2 utility 0\n'
+        for rule in ('lock "Missing" at 0', 'lock 404 at 0',
+                     'lock "Work" at -1', 'lock "Work" at 4',
+                     'lock "Work" at 1.5', 'lock "Work" at 2147483648',
+                     'lock "Work" at 1\nlock 4 at 1'):
+            with self.subTest(rule=rule):
+                self.failed(self.cli("-", text=base + rule), position=True)
+
+    def test_contradictory_lock_is_a_valid_model_for_solver_infeasibility(self):
+        # Syntax/model validation must not mistake contradictory constraints
+        # for malformed input. ORCAS's solver establishes infeasibility.
+        problem = self.parse('''simulation duration 5
+            add event "Work" id 4 duration 2 utility 0
+            lock "Work" at 1
+            forbid "Work" during [0,5)
+            occurrences "Work" exactly 0
+        ''')
+        self.assertEqual(problem["event_start_locks"], {"4": [1]})
+        self.roundtrip(problem)
+
+    def test_json_lock_validation_rejects_invalid_ids_times_and_duplicates(self):
+        for locks in ({"404": [0]}, {"40": [-1]}, {"40": [5]},
+                      {"40": [1, 1]}, {"40": [True]}, {"40": [1.5]},
+                      {"40": 1}, {"40": [2147483648]}):
+            problem = self.complete()
+            problem["event_start_locks"] = locks
+            with self.subTest(locks=locks):
+                self.failed(self.cli("--from-json", "-", text=json.dumps(problem)))
 
     def test_explicit_ids_are_reserved_before_automatic_assignment(self):
         problem = self.parse('''simulation duration 2
@@ -271,6 +323,7 @@ class EchoTests(unittest.TestCase):
             ("event_batch_starts", 0, 0),
             ("event_batch_ends", 0, 0),
             ("event_batch_sequences", 0, 0),
+            ("event_start_locks", "40", 0),
             ("final_resource_levels", "8"),
             ("final_resource_min_levels", "8"),
             ("final_resource_max_levels", "8"),

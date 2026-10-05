@@ -288,6 +288,29 @@ struct ModelBuilder {
 		//--------------------------------------------------------------
 		// 3. Constraints
 		//--------------------------------------------------------------
+		// Locks require selected starts; pruning can already have proven one
+		// impossible. Preserve that contradiction as 0 = 1 for every backend.
+		if (!init.event_start_locks.empty()) {
+			std::unordered_map<int, int> event_indices;
+			for (int e = 0; e < m.E; ++e) event_indices[m.maps.evt_ids[e]] = e;
+			for (const auto &kv : init.event_start_locks) {
+				auto found = event_indices.find(kv.first);
+				if (found == event_indices.end()) {
+					err = "ModelBuilder: start lock refers to unknown event id " + std::to_string(kv.first);
+					return m;
+				}
+				const auto &starts = m.maps.x_vars[found->second];
+				for (int time : kv.second) {
+					if (time < 0 || static_cast<size_t>(time) >= starts.size()) {
+						err = "ModelBuilder: start lock is outside event horizon for event id " + std::to_string(kv.first);
+						return m;
+					}
+					if (starts[time].idx < 0) add_constant_guard_constraint('=', 1);
+					else m.constraints.push_back({{{starts[time], 1}}, 1, '='});
+				}
+			}
+		}
+
 		// 3.0 Initial resource levels
 		for (int r = 0; r < m.R; ++r) {
 			int rid = m.maps.res_ids[r];

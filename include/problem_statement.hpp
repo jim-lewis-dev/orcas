@@ -10,6 +10,8 @@
 #include <vector>
 #include <algorithm>
 #include <unordered_map>
+#include <charconv>
+#include <cmath>
 #include "json11.hpp"
 #include "resource.hpp"
 #include "event.hpp"
@@ -47,6 +49,9 @@ public:
 
 	// Optional: event_id -> list of order precedence rules that must be satisfied for this event's starts
 	std::map<int, std::vector<EventOrderPrecedenceRule>> event_order_precedences;
+
+	// Required event starts. Other start decisions remain free.
+	std::map<int, std::vector<int>> event_start_locks;
 
 	// Optional: batches of event ids that must start together.
 	// JSON format:
@@ -184,6 +189,17 @@ public:
 			for (const auto &rule : kv.second) {
 				if (!events.count(rule.antecedent)) return fail("precedence refers to unknown antecedent event id " + std::to_string(rule.antecedent));
 				if (rule.delay < -1) return fail("precedence delay must be >=0 or -1 for completion");
+			}
+		}
+		for (const auto &kv : event_start_locks) {
+			auto it = events.find(kv.first);
+			if (it == events.end()) return fail("start lock refers to unknown event id " + std::to_string(kv.first));
+			std::unordered_set<int> seen;
+			for (int time : kv.second) {
+				if (time < 0 || time > simulation_duration - it->second->duration)
+					return fail("start lock is outside event horizon for event id " + std::to_string(kv.first));
+				if (!seen.insert(time).second)
+					return fail("duplicate start lock for event id " + std::to_string(kv.first) + " at time " + std::to_string(time));
 			}
 		}
 		auto batches_valid = [&](const auto &batches, const std::string &field, bool unique) {
@@ -335,6 +351,16 @@ public:
 			}
 
 			obj["event_order_precedences"] = eop_obj;
+		}
+
+		if (!event_start_locks.empty()) {
+			Json::object locks;
+			for (const auto &kv : event_start_locks) {
+				Json::array times;
+				for (int time : kv.second) times.push_back(time);
+				locks[std::to_string(kv.first)] = times;
+			}
+			obj["event_start_locks"] = locks;
 		}
 
 		if (!event_batch_starts.empty()) {
@@ -941,6 +967,42 @@ public:
 			}
 		}
 
+		// Optional: fixed positive start decisions. Validate numeric representation
+		// here, before int_value() could truncate fractions or out-of-range values.
+		std::map<int, std::vector<int>> start_locks;
+		if (j.object_items().count("event_start_locks")) {
+			const auto &locks = j["event_start_locks"];
+			if (!locks.is_object()) {
+				err = "event_start_locks: expected an object of event IDs to start-time arrays";
+				return false;
+			}
+			for (const auto &kv : locks.object_items()) {
+				const std::string path = "event_start_locks[" + Json(kv.first).dump() + "]";
+				int id = 0;
+				const auto result = std::from_chars(kv.first.data(), kv.first.data() + kv.first.size(), id);
+				if (result.ec != std::errc() || result.ptr != kv.first.data() + kv.first.size() ||
+					std::to_string(id) != kv.first) {
+					err = path + ": expected a canonical integer event ID";
+					return false;
+				}
+				if (!kv.second.is_array()) {
+					err = path + ": expected an array of integer start times";
+					return false;
+				}
+				auto &times = start_locks[id];
+				for (size_t i = 0; i < kv.second.array_items().size(); ++i) {
+					const auto &value = kv.second[i];
+					const double number = value.number_value();
+					if (!value.is_number() || !std::isfinite(number) || std::floor(number) != number ||
+						number < 0 || number > INT_MAX) {
+						err = path + "[" + std::to_string(i) + "]: expected a nonnegative integer start time";
+						return false;
+					}
+					times.push_back(value.int_value());
+				}
+			}
+		}
+
 		// Optional: event_batch_starts (array of arrays)
 		std::vector<std::vector<int>> ebs;
 
@@ -1044,6 +1106,7 @@ public:
 		ps.event_set_minimum_occurrences = std::move(emin_set);
 		ps.event_time_restrictions = std::move(etr);
 		ps.event_order_precedences = std::move(eop);
+		ps.event_start_locks = std::move(start_locks);
 		ps.event_batch_starts = std::move(ebs);
 		ps.event_batch_ends = std::move(ebe);
 		ps.event_batch_sequences = std::move(ebsq);

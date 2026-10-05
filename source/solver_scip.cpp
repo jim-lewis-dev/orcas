@@ -23,9 +23,9 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         err = message;
         return false;
     };
-    if (opts.threads < 0 || opts.time_limit_seconds < 0 ||
+    if (opts.threads < 0 || !std::isfinite(opts.time_limit_seconds) || opts.time_limit_seconds < 0 ||
         (opts.random_seed && *opts.random_seed < 0)) {
-        return fail(SolveStatus::Error, "Invalid solver option: values must be nonnegative");
+        return fail(SolveStatus::Error, "Invalid solver option: values must be finite and nonnegative");
     }
     if (opts.random_seed) {
         return fail(SolveStatus::Error, "SCIP adapter does not support an explicit random seed");
@@ -34,6 +34,7 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         model.var_domain.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         return fail(SolveStatus::InvalidModel, "NeutralModel malformed: invalid variable arrays");
     }
+    if (!validate_solution_hint(model, err)) return fail(SolveStatus::InvalidModel, err);
 
     std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("SCIP"));
     if (!solver) {
@@ -51,7 +52,11 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         return fail(SolveStatus::Error, "SCIP rejected exact stopping parameters");
     }
     if (opts.time_limit_seconds > 0) {
-        solver->set_time_limit(static_cast<std::int64_t>(opts.time_limit_seconds) * 1000);
+        const long double milliseconds = std::ceil(static_cast<long double>(opts.time_limit_seconds) * 1000);
+        if (milliseconds > std::numeric_limits<std::int64_t>::max()) {
+            return fail(SolveStatus::Error, "Time limit is too large for the SCIP interface");
+        }
+        solver->set_time_limit(std::max<std::int64_t>(1, static_cast<std::int64_t>(milliseconds)));
     }
     if (opts.log_to_stdout) solver->EnableOutput();
 
@@ -113,6 +118,18 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     }
     if (model.maximize) obj->SetMaximization();
     else obj->SetMinimization();
+
+    if (!model.solution_hint.empty()) {
+        std::vector<std::pair<const MPVariable *, double>> hint;
+        hint.reserve(model.solution_hint.size());
+        for (const auto &[variable, value] : model.solution_hint) {
+            if (!exact_integer(value)) {
+                return fail(SolveStatus::InvalidModel, "Solution hint is outside the MIP exact integer range");
+            }
+            hint.emplace_back(vars[variable.idx], static_cast<double>(value));
+        }
+        solver->SetHint(std::move(hint));
+    }
 
     MPSolverParameters params;
     params.SetDoubleParam(MPSolverParameters::RELATIVE_MIP_GAP, 0.0);

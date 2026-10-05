@@ -1,6 +1,7 @@
 #include "solver_api.hpp"
 
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -47,6 +48,50 @@ void check_backend(SolverBackend backend, const std::string &name) {
     require(result.sol.var_values.size() == 1 && result.sol.var_values[0] == 1 &&
             result.sol.objective_value == 5, "Duplicate objective terms must add");
     require(!result.sol.solver_version.empty(), "Solver version must be available");
+
+    auto hinted = tiny();
+    hinted.solution_hint = {{{0}, 0}};
+    result = solve(backend, hinted);
+    require(result.ok && result.sol.status == SolveStatus::Optimal &&
+            result.sol.var_values[0] == 1, "A hint must permit a better solution");
+
+    hinted.constraints = {{{{{0}, 1}}, 0, '='}};
+    hinted.solution_hint = {{{0}, 1}};
+    result = solve(backend, hinted);
+    require(result.ok && result.sol.status == SolveStatus::Optimal &&
+            result.sol.var_values[0] == 0, "An infeasible assignment is guidance, not a lock");
+
+    hinted = tiny();
+    hinted.var_domain.push_back(Domain::Binary);
+    hinted.var_bounds.push_back({0, 1});
+    hinted.constraints = {{{{{0}, 1}, {{1}, 1}}, 1, '='}};
+    hinted.solution_hint = {{{1}, 1}};
+    result = solve(backend, hinted);
+    require(result.ok && result.sol.status == SolveStatus::Optimal &&
+            result.sol.var_values[0] == 1 && result.sol.var_values[1] == 0,
+            "Partial hints must preserve the original optimum");
+
+    for (const auto &hint : std::vector<std::vector<std::pair<VarId, std::int64_t>>>{
+             {{{-1}, 0}}, {{{1}, 0}}, {{{0}, 2}}, {{{0}, 0}, {{0}, 0}}}) {
+        hinted = tiny();
+        hinted.solution_hint = hint;
+        result = solve(backend, hinted);
+        require(!result.ok && result.sol.status == SolveStatus::InvalidModel && !result.err.empty(),
+                "Malformed hints must fail on every backend, even without native support");
+    }
+
+    opts = SolveOptions{};
+    opts.time_limit_seconds = 0.25;
+    result = solve(backend, tiny(), opts);
+    require(result.ok && result.sol.status == SolveStatus::Optimal,
+            "A fractional time budget must be accepted");
+    for (double limit : {std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN(), -0.1}) {
+        opts.time_limit_seconds = limit;
+        result = solve(backend, tiny(), opts);
+        require(!result.ok && result.sol.status == SolveStatus::Error && !result.err.empty(),
+                "Non-finite or negative time limits must be rejected");
+    }
 
     auto model = tiny();
     model.constraints = {{{{{0}, 1}, {{0}, 1}}, 1, '<'}};

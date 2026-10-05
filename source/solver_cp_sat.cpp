@@ -28,9 +28,9 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 		err = message;
 		return false;
 	};
-	if (opts.threads < 0 || opts.time_limit_seconds < 0 ||
+	if (opts.threads < 0 || !std::isfinite(opts.time_limit_seconds) || opts.time_limit_seconds < 0 ||
 		(opts.random_seed && *opts.random_seed < 0)) {
-		return fail(SolveStatus::Error, "Invalid solver option: values must be nonnegative");
+		return fail(SolveStatus::Error, "Invalid solver option: values must be finite and nonnegative");
 	}
 	if (model.var_domain.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
 		return fail(SolveStatus::InvalidModel, "NeutralModel has too many variables");
@@ -39,6 +39,7 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	if (model.var_domain.size() != model.var_bounds.size()) {
 		return fail(SolveStatus::InvalidModel, "NeutralModel malformed: var_domain.size != var_bounds.size");
 	}
+	if (!validate_solution_hint(model, err)) return fail(SolveStatus::InvalidModel, err);
 
 	// -------------------------------------------------
 	// 1. OR-Tools vars for each NeutralModel var
@@ -70,6 +71,9 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 			IntVar v = builder.NewIntVar(operations_research::Domain(lb, ub));
 			vars.push_back(v);
 		}
+	}
+	for (const auto &[variable, value] : model.solution_hint) {
+		builder.AddHint(vars[variable.idx], value);
 	}
 
 	// -------------------------------------------------

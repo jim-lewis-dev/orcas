@@ -170,7 +170,7 @@ public:
                 "resource_dictionary", "event_dictionary", "simulation_duration", "initial_resource_levels",
                 "final_resource_min_levels", "final_resource_max_levels", "final_resource_levels",
                 "event_minimum_occurrences", "event_maximum_occurrences", "event_time_restrictions",
-                "event_order_precedences", "event_batch_starts", "event_batch_ends", "event_batch_sequences",
+                "event_order_precedences", "event_start_locks", "event_batch_starts", "event_batch_ends", "event_batch_sequences",
                 "solution"}) ||
             !integer(value["simulation_duration"], "$.simulation_duration", 1, INT_MAX - 2) ||
             !resources(value["resource_dictionary"]) || !events(value["event_dictionary"]) ||
@@ -181,6 +181,14 @@ public:
             if (has(value, field) && !levels(value[field], std::string("$.") + field, true)) return false;
         if (has(value, "event_time_restrictions") && !restrictions(value["event_time_restrictions"])) return false;
         if (has(value, "event_order_precedences") && !precedences(value["event_order_precedences"])) return false;
+        if (has(value, "event_start_locks")) {
+            const auto &locks = value["event_start_locks"];
+            if (!object(locks, "$.event_start_locks")) return false;
+            for (const auto &entry : locks.object_items()) {
+                const std::string path = key_path("$.event_start_locks", entry.first);
+                if (!id_key(entry.first, path) || !integer_array(entry.second, path)) return false;
+            }
+        }
         for (const char *field : {"event_batch_starts", "event_batch_ends", "event_batch_sequences"}) {
             if (!has(value, field)) continue;
             const std::string path = std::string("$.") + field;

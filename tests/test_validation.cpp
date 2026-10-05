@@ -3,6 +3,7 @@
 #include <string>
 #include "formulation_builder.hpp"
 #include "schedule_validation.hpp"
+#include "echo_json.hpp"
 
 static int checks = 0;
 static void expect(bool condition, const std::string &description) {
@@ -224,5 +225,81 @@ int main() {
 	expect(validate(problem, changed, &objective) && objective == 2, "preserve simultaneous net conversion semantics");
 	resources = ResourceTimeline(1);
 	expect(!resources.is_valid(problem.resource_dictionary, err), "reject resource timeline missing required resources");
+
+	problem = base();
+	problem.event_start_locks = {{1,{0}}};
+	expect(problem.is_valid(err), "accept an ordinary positive start lock");
+	expect(validate(problem, events), "accept schedule containing required locked start");
+	changed = EventTimeline(3);
+	changed.starts[1] = {1};
+	expect(!validate(problem, changed), "reject moving a locked start");
+	changed = events;
+	changed.starts[2] = {1};
+	expect(validate(problem, changed), "locks leave unlisted starts free");
+	expect(ProblemStatement::from_json(problem.to_json(), parsed, err) &&
+		parsed.event_start_locks == problem.event_start_locks, "start locks survive JSON round trip");
+	expect(echo::from_json(problem.to_json(), parsed, err), "Echo accepts canonical start-lock JSON");
+	ProblemStatement expanded;
+	problem.event_batch_starts = {{1,2}};
+	expect(problem.make_batch_expansions(expanded, err) && expanded.event_start_locks == problem.event_start_locks,
+		"batch expansion preserves start locks");
+	problem = base();
+	problem.event_start_locks = {{1,{0,0}}};
+	expect(!problem.is_valid(err), "reject duplicate locks for one event and time");
+	problem.event_start_locks = {{999,{0}}};
+	expect(!problem.is_valid(err), "reject unknown locked event");
+	problem.event_start_locks = {{1,{-1}}};
+	expect(!problem.is_valid(err), "reject negative lock time");
+	problem.event_start_locks = {{1,{3}}};
+	expect(!problem.is_valid(err), "reject locked event extending past horizon");
+	problem.event_dictionary.events[0].duration = 0;
+	problem.event_dictionary.events[0].resource_use[1] = {1};
+	expect(problem.is_valid(err), "allow instantaneous lock at final boundary");
+	changed = EventTimeline(3);
+	changed.starts[3] = {1};
+	expect(validate(problem, changed), "validate instantaneous final-boundary lock");
+	for (const auto &bad : std::vector<json11::Json>{0.5, 2147483648.0, -1, true, "0", nullptr}) {
+		auto json = base().to_json().object_items();
+		json["event_start_locks"] = json11::Json::object{{"1", json11::Json::array{bad}}};
+		expect(!ProblemStatement::from_json(json, parsed, err), "reject malformed numeric lock time in core JSON loader");
+		expect(!echo::from_json(json, parsed, err), "reject malformed numeric lock time in Echo JSON loader");
+	}
+	for (const auto &key : {"01", "1x", "2147483648"}) {
+		auto json = base().to_json().object_items();
+		json["event_start_locks"] = json11::Json::object{{key, json11::Json::array{0}}};
+		expect(!ProblemStatement::from_json(json, parsed, err), "reject malformed event ID in lock JSON");
+	}
+	auto contains_contradiction = [&](const NeutralModel &locked_model) {
+		for (const auto &row : locked_model.constraints) {
+			if (row.sense != '=' || row.rhs != 1 || row.terms.size() != 1 || row.terms[0].coef != 1) continue;
+			const auto &bounds = locked_model.var_bounds[row.terms[0].v.idx];
+			if (bounds.first == 0 && bounds.second == 0) return true;
+		}
+		return false;
+	};
+	problem = base();
+	problem.event_start_locks = {{1,{0}}};
+	err.clear();
+	const auto locked_model = ModelBuilder::build_formulation_A(problem, err);
+	bool forces_start = false;
+	for (const auto &row : locked_model.constraints)
+		if (row.sense == '=' && row.rhs == 1 && row.terms.size() == 1 && row.terms[0].coef == 1 &&
+			row.terms[0].v.idx == locked_model.maps.x_vars[0][0].idx) forces_start = true;
+	expect(err.empty() && forces_start, "model requires the exact selected start variable");
+	problem.event_maximum_occurrences[1] = 0;
+	expect(problem.is_valid(err), "lock and zero occurrence cap are a contradictory valid model");
+	err.clear();
+	expect(contains_contradiction(ModelBuilder::build_formulation_A(problem, err)) && err.empty(),
+		"zero-cap-pruned lock creates infeasible row instead of invalid model");
+	problem.event_maximum_occurrences.clear();
+	problem.event_time_restrictions[1] = {{0,1}};
+	err.clear();
+	expect(contains_contradiction(ModelBuilder::build_formulation_A(problem, err)) && err.empty(),
+		"window-pruned lock creates infeasible row instead of invalid model");
+	problem.event_time_restrictions.clear();
+	problem.event_order_precedences[1] = {{2,-1,false}};
+	err.clear();
+	expect(contains_contradiction(ModelBuilder::build_formulation_A(problem, err)) && err.empty(),
+		"precedence-pruned lock creates infeasible row instead of invalid model");
 	std::cout << "Passed " << checks << " validation checks.\n";
 }

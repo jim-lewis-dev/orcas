@@ -38,6 +38,16 @@ struct ScheduleValidator {
 				ends.at(id).push_back(t + durations.at(id));
 			}
 		}
+		for (const auto &kv : problem.event_start_locks) {
+			const auto &actual = starts.at(kv.first);
+			for (int time : kv.second) {
+				if (!std::binary_search(actual.begin(), actual.end(), time)) {
+					err = "ScheduleValidator: missing locked start for event id " + std::to_string(kv.first) +
+						" at time " + std::to_string(time);
+					return false;
+				}
+			}
+		}
 		auto check_sets = [&](const auto &limits, bool minimum) {
 			for (const auto &kv : limits) {
 				std::vector<int> ids;

@@ -23,9 +23,9 @@ bool CbcBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         err = message;
         return false;
     };
-    if (opts.threads < 0 || opts.time_limit_seconds < 0 ||
+    if (opts.threads < 0 || !std::isfinite(opts.time_limit_seconds) || opts.time_limit_seconds < 0 ||
         (opts.random_seed && *opts.random_seed < 0)) {
-        return fail(SolveStatus::Error, "Invalid solver option: values must be nonnegative");
+        return fail(SolveStatus::Error, "Invalid solver option: values must be finite and nonnegative");
     }
     if (opts.random_seed) {
         return fail(SolveStatus::Error, "CBC adapter does not support an explicit random seed");
@@ -34,6 +34,8 @@ bool CbcBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         model.var_domain.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         return fail(SolveStatus::InvalidModel, "NeutralModel malformed: invalid variable arrays");
     }
+    if (!validate_solution_hint(model, err)) return fail(SolveStatus::InvalidModel, err);
+    // CBC's bundled MPSolver interface does not consume solution hints.
 
     std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("CBC"));
     if (!solver) {
@@ -44,7 +46,11 @@ bool CbcBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         return fail(SolveStatus::Error, "CBC adapter does not support an explicit thread count");
     }
     if (opts.time_limit_seconds > 0) {
-        solver->set_time_limit(static_cast<std::int64_t>(opts.time_limit_seconds) * 1000);
+        const long double milliseconds = std::ceil(static_cast<long double>(opts.time_limit_seconds) * 1000);
+        if (milliseconds > std::numeric_limits<std::int64_t>::max()) {
+            return fail(SolveStatus::Error, "Time limit is too large for the CBC interface");
+        }
+        solver->set_time_limit(std::max<std::int64_t>(1, static_cast<std::int64_t>(milliseconds)));
     }
     if (opts.log_to_stdout) solver->EnableOutput();
 

@@ -75,6 +75,67 @@ absolute gap stops to zero. Build time covers the neutral model; solve time
 includes backend translation. There are no model hashes, duplicate raw statuses,
 validation stamps, or application version fields.
 
+## Improve a schedule or keep committed starts
+
+Use `--hint FILE` to suggest a starting schedule. Use `--lock FILE` when the
+listed event starts are commitments the solver must preserve. Both are
+explicit: an embedded `solution` is never reused automatically.
+
+```bash
+bin/echo problems/replanning/problem_statement.echo -o build/replan.json
+bin/orcas build/replan.json --hint problems/replanning/starts.json --threads 1
+
+bin/echo problems/replanning/problem_statement.echo -o build/committed.json
+bin/orcas build/committed.json --lock problems/replanning/starts.json --threads 1
+```
+
+In this example, the suggested routine check at time 1 earns 4 and blocks a
+more valuable job. A hint allows ORCAS to move it and fit both jobs for **14**.
+A lock keeps it at 1, so the best possible score is **4**.
+
+Each option accepts a full saved problem with `solution`, a saved solution
+object, a bare `event_timeline`, or a sparse list such as:
+
+```json
+[{"event_id": 1, "time": 1}]
+```
+
+A full timeline hints both listed starts and absent starts. A sparse list
+hints only its entries; omissions remain unspecified. Locks always require
+only the listed starts: they allow extra occurrences unless the model's
+other constraints forbid them. You can supply one hint file and one lock
+file together. Referenced event IDs and times must fit the current model.
+Complete timelines must have the current model's horizon; sparse lists are
+useful when adapting selected starts to a different horizon.
+
+Committed starts are model constraints. They are saved as
+`event_start_locks`, survive JSON/Echo conversion, and remain active on later
+runs. Echo can declare them directly:
+
+```text
+lock "Routine check" at 1
+```
+
+For all five backends, ORCAS first attempts to complete the hint into a valid
+schedule. It allocates at most one second or 10% of the requested time limit,
+whichever is smaller; an unlimited run gives it one second. If it finds a
+validated schedule, its score becomes a lower bound for the full solve and
+that schedule is retained if the main solve is inconclusive. Both stages
+share the original time budget; setup and solver stopping granularity can
+add elapsed time. An optimum for the restricted completion
+attempt is never reported as proof of a global optimum.
+
+CP-SAT and SCIP additionally receive native hints during the full solve and
+may repair infeasible suggestions. CBC, GLPK, and HiGHS use the portable
+completion and objective-bound approach. The supplied OR-Tools build crashes
+when passing a native hint through its HiGHS proto interface, so ORCAS avoids
+that dependency path.
+
+Hints do not guarantee faster solving or a particular schedule. Locks can
+make the problem infeasible; they are never relaxed.
+This does not freeze the entire past, resume solver search state, or model an
+event already partly executed.
+
 ## Updates and source exports
 
 Download the patch as `~/Downloads/ORCAS.zip`. The first installation can bootstrap
@@ -109,7 +170,7 @@ Use `python3 export.py -o PATH` to choose another output.
 
 Echo supports every current ORCAS modeling field: resources, event effects and
 utility caps, occurrence bounds over individual events or sets, forbidden
-windows, counted or one-time prerequisites, batches, sequences, and final
+windows, committed starts, counted or one-time prerequisites, batches, sequences, and final
 resource requirements. It accepts names or IDs, forward references, signed
 integers, and `//` or `/* */` comments. No solver dependency is needed to build it.
 
@@ -166,7 +227,7 @@ Keep authored `.echo` files as source and compiled/solved JSON under `build/`.
   allow it. Effects at a shared boundary are summed; released resources can be
   reused there.
 - Constraints include forbidden run intervals, individual/event-set occurrence
-  bounds, final resource levels, precedence, batch starts/ends, and sequences.
+  bounds, committed starts, final resource levels, precedence, batch starts/ends, and sequences.
   Batch relationships expand into synthetic resource gates.
 - An explicit precedence `delay` is measured from the antecedent's **start**.
   Omitting it waits for completion; `delay: 0` permits simultaneous starts.
@@ -176,8 +237,10 @@ Keep authored `.echo` files as source and compiled/solved JSON under `build/`.
   additional occurrences; use an occurrence bound for that.
 
 [The commented camera mission](docs/drafts/camera_mission_example.echo) is a
-complete Echo example covering every current model field, with optimal utility
-26. Its older commented JSON draft remains as reference material.
+complete Echo example combining the main scheduling constraints, with optimal
+utility 26. [Replanning](problems/replanning/problem_statement.echo) demonstrates
+soft hints and committed starts. The older commented camera JSON draft remains
+as reference material.
 
 Variable durations, preemption, uncertainty, and resource-level integrals are
 not implemented.
@@ -280,8 +343,8 @@ entries, endpoints, invalid inputs, and overflow). Sonar tests require Matplotli
 two expected input rejections. They are useful fixtures, not an automated full
 pipeline suite.
 
-Next priorities: partial-schedule hints and locks, alternate-optimum detection,
-and WAVE scenario comparisons. Echo rejects malformed integers and unknown
+Next priorities: alternate-optimum detection and WAVE scenario comparisons.
+Echo rejects malformed integers and unknown
 model fields; direct core JSON parsing remains permissive in places.
 Simultaneous resource effects still use net changes at each boundary; the model
 and validator both merge touching forbidden windows. Exact final levels may be

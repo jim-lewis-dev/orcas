@@ -7,7 +7,8 @@ preserved so the two representations can be compared directly. Edit Echo
 as the authoring source and compile working JSON under `build/`.
 
 Start with the washer, then the camera mission. The camera mission combines
-every current constraint family in a small model with a known optimum.
+the main constraint families in a small model with a known optimum. The
+replanning example demonstrates hints and committed starts.
 
 ```bash
 make
@@ -39,11 +40,38 @@ untouched; ORCAS saves a solution into the compiled JSON.
 | [Housebuilding](../psplib/housebuilding/problem_statement.echo) | Reusable crews and machines, multiple prerequisites together, a forbidden inspection window, and a final one-time unlock. |
 | [Capture data](../problems/capture_data/problem_statement.echo) | A longer satellite scenario combines charging, aiming, cooling, storage, downlink windows, synchronized finishes, and immediate follow-on actions. |
 | [Camera mission](drafts/camera_mission_example.echo) | A compact example of resource effects, capped utility, individual/set counts, forbidden intervals, both precedence modes, start/end batches, sequences, and all final-level forms. Its optimum is 26. |
+| [Replanning](../problems/replanning/problem_statement.echo) | Improve a partial schedule with a soft hint, or preserve its listed starts with hard locks. The same suggested start yields optimum 14 as a hint and 4 as a lock. |
 
 The camera optimum is easy to audit: at most two captures earn 20 total,
 and two downlinks add 6. A schedule attaining 26 is prepare/cool/authorize
 at 0; capture at 2; prepare/cool/downlink at 3; capture at 5; downlink at 6.
 It uses 14 battery units. Other equally good schedules can exist.
+
+## Partial schedules and commitments
+
+The replanning model has one machine, a three-tick routine check worth 4,
+and a two-tick priority job worth 10. Both fit in five ticks if arranged well.
+The [start list](../problems/replanning/starts.json) places the routine check
+at time 1, leaving only a single free tick at each end.
+
+```bash
+bin/echo problems/replanning/problem_statement.echo -o build/replan.json
+bin/orcas build/replan.json --hint problems/replanning/starts.json --threads 1
+# Optimal 14: the hint may move so both jobs fit.
+
+bin/echo problems/replanning/problem_statement.echo -o build/committed.json
+bin/orcas build/committed.json --lock problems/replanning/starts.json --threads 1
+# Optimal 4: the routine check must start at 1.
+bin/echo --from-json build/committed.json -o build/committed.echo
+```
+
+The exported Echo includes `lock "Routine check" at 1`. You can also add that
+line directly to an Echo model. Locks persist as model constraints and only
+require listed starts; unlisted starts remain available. An ordinary hint is
+not saved as a constraint. The same `--hint` option accepts a complete saved
+result when you want to continue improving an earlier schedule. This
+restarts optimization with a suggestion; it does not restore a solver's
+internal search state.
 
 ## Generated problems and duplicate fixtures
 

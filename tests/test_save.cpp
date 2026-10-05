@@ -8,6 +8,7 @@
 
 #include <memory>
 #include <optional>
+#include <thread>
 
 namespace {
 bool corrupt_assignment = false;
@@ -75,6 +76,131 @@ const std::string fixture = R"({
   "initial_resource_levels": {"1": 0},
   "solution": {"note": "keep these original bytes if the new result fails"}
 })";
+
+// Control the two solve stages independently. This verifies the provenance of
+// a proof/bound and recovery behavior without relying on solver timing luck.
+class GuidanceBackend : public ISolverBackend {
+public:
+	SolveStatus seed_status = SolveStatus::Optimal;
+	SolveStatus main_status = SolveStatus::Unknown;
+	std::optional<double> main_bound;
+	bool main_ok = true;
+	bool corrupt_seed = false;
+	bool exhaust_budget = false;
+	int calls = 0;
+	std::vector<NeutralModel> models;
+	std::vector<double> budgets;
+
+	bool Solve(const NeutralModel &model, const SolveOptions &options,
+			   Solution &sol, std::string &err) override {
+		models.push_back(model);
+		budgets.push_back(options.time_limit_seconds);
+		const bool seed = calls++ == 0;
+		sol = Solution{};
+		sol.status = seed ? seed_status : main_status;
+		sol.solver_version = seed ? "seed test backend" : "main test backend";
+		if (sol.has_solution()) {
+			sol.var_values.assign(model.var_bounds.size(), 0);
+			if (seed) sol.var_values.at(model.maps.x_vars.at(0).at(0).idx) = corrupt_seed ? 2 : 1;
+			sol.objective_value = seed ? -3 : 0;
+		}
+		if (seed) sol.best_bound = -3; // Conditional proof; never a global bound.
+		else sol.best_bound = main_bound;
+		if (seed && exhaust_budget) std::this_thread::sleep_for(std::chrono::milliseconds(60));
+		if (!seed && !main_ok) err = "injected backend failure";
+		return seed || main_ok;
+	}
+};
+
+void guidance_checks() {
+	ProblemStatement problem;
+	problem.simulation_duration = 1;
+	problem.event_dictionary.events.emplace_back(1, "optional cost", 0, -3);
+	problem.event_maximum_occurrences[1] = 1;
+	std::string err;
+	require(problem.is_valid(err), "invalid guidance test fixture: " + err);
+	const auto fresh = [&] {
+		err.clear();
+		auto model = ModelBuilder::build_formulation_A(problem, err);
+		require(err.empty(), "could not build guidance fixture: " + err);
+		model.solution_hint = {{model.maps.x_vars.at(0).at(0), 1}};
+		return model;
+	};
+	SolveOptions options;
+	options.time_limit_seconds = 10;
+	for (const auto global_bound : std::vector<std::optional<double>>{std::nullopt, 0.0}) {
+		auto model = fresh();
+		const auto original_rows = model.constraints.size();
+		GuidanceBackend backend;
+		backend.main_bound = global_bound;
+		Solution solution;
+		require(solve_with_guidance(problem, model, options, backend, solution, err),
+				"UNKNOWN main solve lost validated seed: " + err);
+		require(solution.status == SolveStatus::Feasible && solution.objective_value == -3,
+				"conditional optimal seed was not retained as feasible");
+		require(solution.best_bound == global_bound, "conditional seed bound leaked into global result");
+		require(backend.calls == 2 && backend.models[0].constraints.size() == original_rows + 1 &&
+				backend.models[0].constraints.back().sense == '=' &&
+				backend.models[1].constraints.size() == original_rows + 1 &&
+				backend.models[1].constraints.back().sense == '>' &&
+				backend.models[1].constraints.back().rhs == -3,
+				"seed decisions leaked into the main model or signed objective floor was wrong");
+		require(backend.budgets[0] == 1 && backend.budgets[1] > 0 && backend.budgets[1] < 10,
+				"the two stages did not share the time budget");
+		EventTimeline events;
+		ResourceTimeline resources;
+		long long objective = 0;
+		require(validate_solution(problem, model, solution, events, resources, objective, err),
+				"retained seed no longer satisfies the original model: " + err);
+	}
+	{
+		auto model = fresh();
+		const auto original_rows = model.constraints.size();
+		GuidanceBackend backend;
+		backend.seed_status = SolveStatus::Infeasible;
+		backend.main_status = SolveStatus::Optimal;
+		backend.main_bound = 0;
+		Solution solution;
+		require(solve_with_guidance(problem, model, options, backend, solution, err) &&
+				solution.status == SolveStatus::Optimal && solution.objective_value == 0,
+				"infeasible completion constrained the free main solve");
+		require(backend.models[1].constraints.size() == original_rows,
+				"failed completion added an objective restriction");
+	}
+	for (bool failure : {false, true}) {
+		auto model = fresh();
+		GuidanceBackend backend;
+		backend.main_status = failure ? SolveStatus::Error : SolveStatus::Infeasible;
+		backend.main_ok = !failure;
+		Solution solution;
+		require(!solve_with_guidance(problem, model, options, backend, solution, err) &&
+				solution.status == SolveStatus::Error,
+				"a backend error/contradiction was hidden by the retained incumbent");
+	}
+	{
+		auto model = fresh();
+		GuidanceBackend backend;
+		backend.corrupt_seed = true;
+		Solution solution;
+		require(!solve_with_guidance(problem, model, options, backend, solution, err) &&
+				backend.calls == 1 && solution.status == SolveStatus::Error,
+				"an invalid seed assignment was accepted as an incumbent");
+	}
+	for (bool seed_found : {false, true}) {
+		auto model = fresh();
+		GuidanceBackend backend;
+		backend.exhaust_budget = true;
+		if (!seed_found) backend.seed_status = SolveStatus::Unknown;
+		SolveOptions short_options;
+		short_options.time_limit_seconds = 0.03;
+		Solution solution;
+		require(solve_with_guidance(problem, model, short_options, backend, solution, err),
+				"budget exhaustion should return a truthful solve status");
+		require(backend.calls == 1, "exhausted remaining time became an unlimited main solve");
+		require(solution.status == (seed_found ? SolveStatus::Feasible : SolveStatus::Unknown) &&
+				!solution.best_bound, "budget exhaustion retained a conditional proof or invented a result");
+	}
+}
 } // namespace
 
 std::unique_ptr<ISolverBackend> make_solver(SolverBackend) {
@@ -91,6 +217,7 @@ int main() {
 	}
 	const std::filesystem::path folder(name.data());
 	try {
+		guidance_checks();
 		const auto input = folder / "problem with spaces.json";
 		put(input, fixture);
 		corrupt_assignment = true;

@@ -1,0 +1,23 @@
+// One machine, two jobs, five ticks: both jobs fit if placed back-to-back.
+// The supplied starts.json suggests the routine check at time 1. That leaves
+// only one free tick on either side, preventing the two-tick priority job.
+// --hint may move the check to fit both jobs (optimum 14).
+// --lock commits to the check at 1 (optimum 4).
+// To put that commitment in the model itself, add: lock "Routine check" at 1
+
+simulation duration 5
+
+add resource "Machine" id 1 min 0 max 1 initial level 1
+
+add event "Routine check" id 1 duration 3 utility 4
+using resources
+  "Machine" -1 at start
+  "Machine" +1 at end
+
+add event "Priority job" id 2 duration 2 utility 10
+using resources
+  "Machine" -1 at start
+  "Machine" +1 at end
+
+occurrences "Routine check" at most 1
+occurrences "Priority job" at most 1

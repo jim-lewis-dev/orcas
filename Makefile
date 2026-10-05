@@ -65,6 +65,7 @@ ECHO_DEPS := $(ECHO_OBJS:.o=.d)
 TEST_VALIDATION := $(OBJDIR)/tests/test_validation
 TEST_SAVE := $(OBJDIR)/tests/test_save
 TEST_SOLVERS := $(OBJDIR)/tests/test_solvers
+TEST_GUIDANCE := $(OBJDIR)/tests/test_guidance
 SOLVER_OBJS := $(filter $(OBJDIR)/source/solver_%.o,$(OBJS))
 
 .PHONY: all test clean rebuild
@@ -96,10 +97,15 @@ $(TEST_SOLVERS): tests/test_solvers.cpp $(SOLVER_OBJS) include/solver_api.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_solvers.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
 
-test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS)
+$(TEST_GUIDANCE): tests/test_guidance.cpp third_party/json11/json11.cpp $(wildcard include/*.hpp)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) tests/test_guidance.cpp third_party/json11/json11.cpp -o $@
+
+test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_GUIDANCE)
 	$(TEST_VALIDATION)
 	$(TEST_SAVE)
 	$(TEST_SOLVERS)
+	$(TEST_GUIDANCE)
 	python3 -m unittest discover -s tests -p 'test_*.py'
 
 # Compile .cpp -> .o

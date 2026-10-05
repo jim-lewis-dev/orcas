@@ -23,9 +23,9 @@ bool HighsBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         err = message;
         return false;
     };
-    if (opts.threads < 0 || opts.time_limit_seconds < 0 ||
+    if (opts.threads < 0 || !std::isfinite(opts.time_limit_seconds) || opts.time_limit_seconds < 0 ||
         (opts.random_seed && *opts.random_seed < 0)) {
-        return fail(SolveStatus::Error, "Invalid solver option: values must be nonnegative");
+        return fail(SolveStatus::Error, "Invalid solver option: values must be finite and nonnegative");
     }
     if (opts.random_seed) {
         return fail(SolveStatus::Error, "HiGHS adapter does not support an explicit random seed");
@@ -34,6 +34,7 @@ bool HighsBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         model.var_domain.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         return fail(SolveStatus::InvalidModel, "NeutralModel malformed: invalid variable arrays");
     }
+    if (!validate_solution_hint(model, err)) return fail(SolveStatus::InvalidModel, err);
 
     std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("HIGHS"));
     if (!solver) {
@@ -47,9 +48,6 @@ bool HighsBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     // SolveWithProto below forwards these options to the native solver.
     std::string native_params = "mip_rel_gap=0\nmip_abs_gap=0";
     native_params += opts.log_to_stdout ? "\noutput_flag=true" : "\noutput_flag=false";
-    if (opts.time_limit_seconds > 0) {
-        native_params += "\ntime_limit=" + std::to_string(opts.time_limit_seconds);
-    }
     if (opts.threads > 0) native_params += "\nthreads=" + std::to_string(opts.threads);
     if (sol.solver_version.find("HiGHS") == std::string::npos &&
         sol.solver_version.find("HIGHS") == std::string::npos) {
@@ -119,7 +117,11 @@ bool HighsBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
 
     operations_research::MPModelRequest request;
     solver->ExportModelToProto(request.mutable_model());
+    // The bundled HighsSolveProto hint path writes through empty vectors and
+    // crashes. Keep hints out of this request; the caller can guide completion
+    // through neutral constraints and an incumbent objective cutoff.
     request.set_solver_type(operations_research::MPModelRequest::HIGHS_MIXED_INTEGER_PROGRAMMING);
+    if (opts.time_limit_seconds > 0) request.set_solver_time_limit_seconds(opts.time_limit_seconds);
     request.set_solver_specific_parameters(native_params);
     request.set_enable_internal_solver_output(opts.log_to_stdout);
     operations_research::MPSolutionResponse response;

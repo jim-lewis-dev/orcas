@@ -1,9 +1,11 @@
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <iostream>
 #include <filesystem>
 #include <string>
 #include <vector>
+#include <unordered_set>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -24,6 +26,7 @@
 #include "formulation_builder.hpp"
 #include "json_pretty.hpp"
 #include "schedule_validation.hpp"
+#include "schedule_guidance.hpp"
 
 using json11::Json;
 
@@ -103,6 +106,121 @@ static bool check_assignment(const NeutralModel &model, const Solution &sol,
 	return true;
 }
 
+// Recheck both the solver's exact integer assignment and the public schedule.
+// Used for a seed incumbent as well as the final result.
+static bool validate_solution(const ProblemStatement &problem, const NeutralModel &model,
+                              const Solution &sol, EventTimeline &events,
+                              ResourceTimeline &resources, long long &objective,
+                              std::string &err) {
+    long long model_objective = 0;
+    if (!check_assignment(model, sol, model_objective, err)) {
+        err = "Invalid solver assignment: " + err;
+        return false;
+    }
+    if (model.E != static_cast<int>(problem.event_dictionary.events.size())) {
+        err = "Model event count differs from problem";
+        return false;
+    }
+    events = EventTimeline(model.T);
+    for (int e = 0; e < model.E; ++e)
+        for (size_t t = 0; t < model.maps.x_vars[e].size(); ++t) {
+            const VarId v = model.maps.x_vars[e][t];
+            if (v.idx >= 0 && sol.var_values[v.idx] != 0)
+                events.starts[t].push_back(model.maps.evt_ids[e]);
+        }
+    if (!ScheduleValidator::validate(problem, events, resources, objective, err) ||
+        objective != model_objective) {
+        if (err.empty()) err = "schedule utility differs from solver objective";
+        err = "Invalid solver schedule: " + err;
+        return false;
+    }
+    for (size_t r = 0; r < model.maps.res_ids.size(); ++r) {
+        const auto found = resources.levels.find(model.maps.res_ids[r]);
+        if (found == resources.levels.end()) continue; // Synthetic gates are checked in model rows.
+        for (size_t t = 0; t < found->second.size(); ++t)
+            if (sol.var_values[model.maps.L_vars[r][t].idx] != found->second[t]) {
+                err = "Solver resource levels differ from schedule replay";
+                return false;
+            }
+    }
+    return true;
+}
+
+// A short completion attempt makes hints useful even for adapters without a
+// native warm-start API. Only a validated incumbent may restrict the objective;
+// provisional hint equalities never enter the main optimization model.
+static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &model,
+                                const SolveOptions &options, ISolverBackend &backend,
+                                Solution &solution, std::string &err) {
+    const auto started = Clock::now();
+    solution = Solution{};
+    err.clear();
+    Solution incumbent;
+    if (!model.solution_hint.empty()) {
+        NeutralModel seed_model = model;
+        for (const auto &[variable, value] : model.solution_hint)
+            seed_model.constraints.push_back({{{variable, 1}}, value, '='});
+        seed_model.solution_hint.clear();
+        SolveOptions seed_options = options;
+        seed_options.time_limit_seconds = options.time_limit_seconds > 0
+            ? std::min(1.0, options.time_limit_seconds * 0.1) : 1.0;
+        Solution trial;
+        std::string seed_error;
+        const bool completed = backend.Solve(seed_model, seed_options, trial, seed_error);
+        if (completed && trial.has_solution()) {
+            EventTimeline events;
+            ResourceTimeline resources;
+            long long objective = 0;
+            if (!validate_solution(problem, seed_model, trial, events, resources, objective, err)) {
+                solution.status = SolveStatus::Error;
+                return false;
+            }
+            incumbent = std::move(trial);
+            // A proof/bound under provisional hint equalities is not a global proof/bound.
+            incumbent.status = SolveStatus::Feasible;
+            incumbent.best_bound.reset();
+            if (!model.objective.empty())
+                model.constraints.push_back({model.objective, objective, model.maximize ? '>' : '<'});
+            model.solution_hint.clear();
+            for (size_t i = 0; i < incumbent.var_values.size(); ++i)
+                model.solution_hint.push_back({VarId{static_cast<int>(i)}, incumbent.var_values[i]});
+            std::cout << "Hint completion: validated incumbent, objective " << objective << "\n";
+        } else {
+            std::cout << "Hint completion: no incumbent; continuing with free hint decisions\n";
+        }
+    }
+
+    SolveOptions remaining = options;
+    if (options.time_limit_seconds > 0) {
+        remaining.time_limit_seconds = options.time_limit_seconds - seconds_since(started);
+        if (remaining.time_limit_seconds <= 0) {
+            if (incumbent.has_solution()) {
+                solution = std::move(incumbent);
+                return true;
+            }
+            solution.status = SolveStatus::Unknown;
+            err = "Time limit reached before the main solve; no validated incumbent";
+            return true;
+        }
+    }
+    const bool solved = backend.Solve(model, remaining, solution, err);
+    if (!solved) return false;
+    if (!solution.has_solution() && incumbent.has_solution()) {
+        if (solution.status == SolveStatus::Unknown) {
+            incumbent.best_bound = solution.best_bound;
+            solution = std::move(incumbent);
+            err.clear();
+            std::cout << "Main solve inconclusive; retaining the validated hint incumbent\n";
+        } else {
+            err = "Backend result contradicts the validated incumbent: " +
+                std::string(solve_status_name(solution.status)) + (err.empty() ? "" : ": " + err);
+            solution.status = SolveStatus::Error;
+            return false;
+        }
+    }
+    return true;
+}
+
 // Install a complete result only after validation; never truncate the input first.
 static bool save_result(const std::filesystem::path &path, const std::string &original,
 						const std::string &replacement, std::string &err) {
@@ -154,6 +272,8 @@ static void print_usage(const char *prog) {
 		<< "  --backend cp_sat|cbc|highs|glpk|scip     Select solver backend (default: cp_sat)\n"
 		<< "  --threads N                              Override solver threads (0 = default, not supported by CBC or GLPK)\n"
 		<< "  --time-limit S                           Time limit in seconds (0 = unlimited)\n"
+		<< "  --hint FILE                              Guide search from a saved schedule or event/time list\n"
+		<< "  --lock FILE                              Require listed starts; save these model constraints\n"
 		<< "  --seed N                                 CP-SAT random seed (default: 1)\n"
 		<< "  --log-search                             Enable CP-SAT search progress logging\n"
 		<< "  --log-subsolver                          Enable CP-SAT subsolver statistics\n"
@@ -194,7 +314,7 @@ int main(int argc, char** argv) {
 	}
 
 	SolveOptions opts; // defaults to CP_SAT
-	std::filesystem::path input_path;
+	std::filesystem::path input_path, hint_path, lock_path;
 	bool input_set = false;
 
 	// Minimal flag parser:
@@ -206,6 +326,27 @@ int main(int argc, char** argv) {
 			print_usage(argv[0]);
 			return 0;
 		}
+
+        if (a == "--hint" || a.rfind("--hint=", 0) == 0 ||
+            a == "--lock" || a.rfind("--lock=", 0) == 0) {
+            const bool hint = a.rfind("--hint", 0) == 0;
+            const std::string flag = hint ? "--hint" : "--lock";
+            auto &path = hint ? hint_path : lock_path;
+            if (!path.empty()) {
+                std::cerr << "Error: " << flag << " may be given only once\n";
+                return 2;
+            }
+            if (a == flag && i + 1 >= argc) {
+                std::cerr << "Error: " << flag << " requires a file\n";
+                return 2;
+            }
+            path = a == flag ? argv[++i] : a.substr(flag.size() + 1);
+            if (path.empty()) {
+                std::cerr << "Error: " << flag << " requires a file\n";
+                return 2;
+            }
+            continue;
+        }
 
 		if (a.rfind("--backend=", 0) == 0) {
 			std::string v = a.substr(std::string("--backend=").size());
@@ -379,7 +520,29 @@ int main(int argc, char** argv) {
 		std::cerr << "Status: invalid_model\n" << err << "\n";
 		return 1;
 	}
-	const EventDictionary &ed = init.event_dictionary;
+    schedule_guidance::Guidance hints;
+    auto load_guidance = [&](const std::filesystem::path &path,
+                             schedule_guidance::Guidance &guidance) {
+        std::string contents;
+        if (!read_text(path, contents)) {
+            err = "Cannot read schedule guidance: " + path.string();
+            return false;
+        }
+        const auto data = Json::parse(contents, err);
+        return err.empty() && schedule_guidance::parse(data, guidance, err);
+    };
+    if (!lock_path.empty()) {
+        schedule_guidance::Guidance locks;
+        if (!load_guidance(lock_path, locks) || !schedule_guidance::merge_locks(locks, init, err)) {
+            std::cerr << "Status: invalid_model\nInvalid locks: " << err << "\nNo solution saved.\n";
+            return 1;
+        }
+    }
+    if (!hint_path.empty() && !load_guidance(hint_path, hints)) {
+        std::cerr << "Error: invalid hint input: " << err << "\nNo solution saved.\n";
+        return 2;
+    }
+
 
 	const auto build_start = Clock::now();
 	ProblemStatement expanded;
@@ -392,6 +555,32 @@ int main(int argc, char** argv) {
 		std::cerr << "Status: invalid_model\n" << err << "\n";
 		return 1;
 	}
+    if (!hint_path.empty()) {
+        std::vector<std::pair<int, std::int64_t>> values;
+        size_t ignored = 0;
+        if (!schedule_guidance::make_hints(hints, model, values, ignored, err)) {
+            std::cerr << "Error: invalid hint input: " << err << "\nNo solution saved.\n";
+            return 2;
+        }
+        // Mandatory starts take precedence over conflicting soft guidance.
+        std::unordered_set<int> locked_indices;
+        for (size_t e = 0; e < model.maps.evt_ids.size(); ++e) {
+            const auto found = init.event_start_locks.find(model.maps.evt_ids[e]);
+            if (found == init.event_start_locks.end()) continue;
+            for (int t : found->second) locked_indices.insert(model.maps.x_vars[e][t].idx);
+        }
+        size_t overridden = 0;
+        for (const auto &[index, value] : values) {
+            if (value == 0 && locked_indices.count(index)) ++overridden;
+            else model.solution_hint.push_back({VarId{index}, value});
+        }
+        std::cout << "Hints: " << model.solution_hint.size() << " decisions";
+        if (ignored) std::cout << ", " << ignored << " impossible starts ignored";
+        if (overridden) std::cout << ", " << overridden << " superseded by locks";
+        std::cout << "\n";
+        if (!backend_supports_solution_hint(opts.backend))
+            std::cout << "Hint mode: bounded completion and incumbent objective bound\n";
+    }
 	const double build_seconds = seconds_since(build_start);
 
 	auto backend_to_string = [](SolverBackend b) {
@@ -439,7 +628,7 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	const auto solve_start = Clock::now();
-	const bool solved = backend->Solve(model, opts, sol, err);
+	const bool solved = solve_with_guidance(init, model, opts, *backend, sol, err);
 	const double solve_seconds = seconds_since(solve_start);
 	if (!solved || !sol.has_solution()) {
 		std::cerr << "Status: " << solve_status_name(sol.status) << "\n";
@@ -449,40 +638,13 @@ int main(int argc, char** argv) {
 	}
 
 	const auto check_start = Clock::now();
-	long long model_objective = 0, schedule_objective = 0;
-	if (!check_assignment(model, sol, model_objective, err)) {
-		std::cerr << "Status: error\nInvalid solver assignment: " << err << "\nNo solution saved.\n";
-		return 1;
-	}
-	if (model.E != static_cast<int>(ed.events.size())) {
-		std::cerr << "Status: error\nModel event count differs from problem\n";
-		return 1;
-	}
-	EventTimeline et(model.T);
-	for (int ei = 0; ei < model.E; ++ei) {
-		for (size_t t = 0; t < model.maps.x_vars[ei].size(); ++t) {
-			const VarId v = model.maps.x_vars[ei][t];
-			if (v.idx >= 0 && sol.var_values[v.idx] != 0)
-				et.starts[t].push_back(model.maps.evt_ids[ei]);
-		}
-	}
-	ResourceTimeline rt;
-	if (!ScheduleValidator::validate(init, et, rt, schedule_objective, err) ||
-		schedule_objective != model_objective) {
-		if (err.empty()) err = "schedule utility differs from solver objective";
-		std::cerr << "Status: error\nInvalid solver schedule: " << err << "\nNo solution saved.\n";
-		return 1;
-	}
-	for (size_t r = 0; r < model.maps.res_ids.size(); ++r) {
-		const auto found = rt.levels.find(model.maps.res_ids[r]);
-		if (found == rt.levels.end()) continue; // Synthetic gates were checked in the model rows.
-		for (size_t t = 0; t < found->second.size(); ++t) {
-			if (sol.var_values[model.maps.L_vars[r][t].idx] != found->second[t]) {
-				std::cerr << "Status: error\nSolver resource levels differ from schedule replay\nNo solution saved.\n";
-				return 1;
-			}
-		}
-	}
+    long long schedule_objective = 0;
+    EventTimeline et;
+    ResourceTimeline rt;
+    if (!validate_solution(init, model, sol, et, rt, schedule_objective, err)) {
+        std::cerr << "Status: error\n" << err << "\nNo solution saved.\n";
+        return 1;
+    }
 	// json11 stores numbers as doubles; do not silently round an integer objective.
 	constexpr long long max_exact_json_integer = 9007199254740991LL;
 	if (schedule_objective > max_exact_json_integer || schedule_objective < -max_exact_json_integer) {
@@ -504,6 +666,9 @@ int main(int argc, char** argv) {
 		settings["absolute_gap"] = 0.0;
 	auto rounded_seconds = [](double value) { return std::round(value * 1000000.0) / 1000000.0; };
 	Json::object root_obj = root.object_items();
+    if (!lock_path.empty() && !init.event_start_locks.empty()) {
+        root_obj["event_start_locks"] = init.to_json()["event_start_locks"];
+    }
 	root_obj["solution"] = Json::object{
 		{"status", solve_status_name(sol.status)},
 		{"objective", static_cast<double>(schedule_objective)},

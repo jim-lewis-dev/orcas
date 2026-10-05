@@ -120,6 +120,7 @@ struct Forbidden { Reference event; int begin, end; Position at; };
 struct Precedence { Reference dependent, antecedent; int delay; bool once; Position at; };
 struct Batch { std::vector<Reference> refs; std::string kind; Position at; };
 struct Final { Reference resource; Bound bound; int value; Position at; };
+struct StartLock { Reference event; int time; Position at; };
 
 class Parser {
 	std::vector<Token> tokens;
@@ -131,6 +132,7 @@ class Parser {
 	std::vector<Precedence> precedences;
 	std::vector<Batch> batches;
 	std::vector<Final> finals;
+	std::vector<StartLock> locks;
 	std::optional<int> duration;
 	Position duration_at;
 	const Token &peek() const { return tokens[cursor]; }
@@ -270,6 +272,10 @@ class Parser {
 				if (accept("resource")) resource_declaration();
 				else if (accept("event")) event_declaration();
 				else fail(peek().at, "expected 'resource' or 'event' after 'add'");
+			} else if (accept("lock")) {
+				const auto ref = reference(); expect("at"); const auto time = number();
+				if (time.value < 0) fail(time.at, "locked start time must be nonnegative");
+				locks.push_back({ref, time.value, time.at});
 			} else if (accept("occurrences")) {
 				const bool set = peek().text == "{" && peek().kind == Kind::Symbol;
 				auto refs = set ? reference_set() : std::vector<Reference>{reference()};
@@ -387,6 +393,19 @@ class Parser {
 					profile[change.first] = static_cast<int>(change.second);
 			}
 			model.event_dictionary.events.push_back(std::move(decl.event));
+		}
+		std::map<int, int> event_durations;
+		if (!locks.empty()) {
+			for (const auto &event : model.event_dictionary.events) event_durations[event.id] = event.duration;
+		}
+		for (const auto &lock : locks) {
+			const int id = resolve(lock.event, event_ids, event_names, "event");
+			if (lock.time > *duration - event_durations.at(id))
+				fail(lock.at, "locked event must finish within the simulation duration");
+			auto &starts = model.event_start_locks[id];
+			if (std::find(starts.begin(), starts.end(), lock.time) != starts.end())
+				fail(lock.at, "duplicate locked start for this event and time");
+			starts.push_back(lock.time);
 		}
 		for (const auto &limit : limits) {
 			std::vector<int> ids;
