@@ -1,6 +1,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <functional>
 #include "formulation_builder.hpp"
 #include "schedule_validation.hpp"
 #include "echo_json.hpp"
@@ -271,7 +272,7 @@ int main() {
 	}
 	auto contains_contradiction = [&](const NeutralModel &locked_model) {
 		for (const auto &row : locked_model.constraints) {
-			if (row.sense != '=' || row.rhs != 1 || row.terms.size() != 1 || row.terms[0].coef != 1) continue;
+			if ((row.sense != '=' && row.sense != '>') || row.rhs != 1 || row.terms.size() != 1 || row.terms[0].coef != 1) continue;
 			const auto &bounds = locked_model.var_bounds[row.terms[0].v.idx];
 			if (bounds.first == 0 && bounds.second == 0) return true;
 		}
@@ -301,5 +302,190 @@ int main() {
 	err.clear();
 	expect(contains_contradiction(ModelBuilder::build_formulation_A(problem, err)) && err.empty(),
 		"precedence-pruned lock creates infeasible row instead of invalid model");
+
+	// The solver and Echo must reject malformed representations identically,
+	// before any JSON number can be truncated into an int or any typo ignored.
+	auto reject_json = [&](const json11::Json &json, const std::string &description) {
+		ProblemStatement core, echo_problem;
+		std::string core_error, echo_error;
+		expect(!ProblemStatement::from_json(json, core, core_error), description + " (core)");
+		expect(!echo::from_json(json, echo_problem, echo_error), description + " (Echo)");
+		expect(!core_error.empty() && core_error == echo_error, description + " (same diagnostic)");
+	};
+	for (const auto &bad : std::vector<json11::Json>{1.25, 2147483648.0, true, "3", nullptr}) {
+		auto json = base().to_json().object_items();
+		json["simulation_duration"] = bad;
+		reject_json(json, "reject malformed integer horizon");
+		json = base().to_json().object_items();
+		json["initial_resource_levels"] = json11::Json::object{{"1",bad}};
+		reject_json(json, "reject malformed initial level");
+		json = base().to_json().object_items();
+		json["event_maximum_occurrences"] = json11::Json::object{{"1",bad}};
+		reject_json(json, "reject malformed occurrence count");
+		json = base().to_json().object_items();
+		json["event_order_precedences"] = json11::Json::object{{"2",json11::Json::object{
+			{"precedences",json11::Json::array{json11::Json::object{{"antecedent",1},{"delay",bad}}}}}}};
+		reject_json(json, "reject malformed precedence delay");
+	}
+	for (const char *field : {"final_resource_levels", "final_resource_min_levels", "final_resource_max_levels",
+		"event_time_restrictions", "event_order_precedences", "event_start_locks", "event_batch_starts",
+		"event_batch_ends", "event_batch_sequences", "solution"}) {
+		auto json = base().to_json().object_items();
+		json[field] = nullptr;
+		reject_json(json, std::string("reject null optional ") + field);
+	}
+	for (const char *field : {"event_maximum_occurrances", "event_start_lock", "comment"}) {
+		auto json = base().to_json().object_items();
+		json[field] = json11::Json::object{};
+		reject_json(json, std::string("reject unknown root field ") + field);
+	}
+	for (const char *key : {"01", "+1", "1x", "2147483648", "", " 1"}) {
+		auto json = base().to_json().object_items();
+		json["initial_resource_levels"] = json11::Json::object{{key,0}};
+		reject_json(json, "reject noncanonical resource ID key");
+	}
+	for (const char *key : {"{1,}", "{1,,2}", "{01,2}", "{1,2147483648}", "{}"}) {
+		auto json = base().to_json().object_items();
+		json["event_maximum_occurrences"] = json11::Json::object{{key,1}};
+		reject_json(json, "reject malformed event set");
+	}
+	{
+		auto json = base().to_json().object_items();
+		json["event_maximum_occurrences"] = json11::Json::object{{"{1,2}",1},{"{2, 1}",2}};
+		reject_json(json, "reject duplicate normalized event sets");
+		json = base().to_json().object_items();
+		auto event = base().event_dictionary.events.front().to_json().object_items();
+		event["resource_use"] = json11::Json::object{{"1",json11::Json::array{0.5,-1}}};
+		json["event_dictionary"] = json11::Json::object{{"events",json11::Json::array{event}}};
+		reject_json(json, "reject fractional nested resource delta");
+		event = base().event_dictionary.events.front().to_json().object_items();
+		event["resource_uses"] = json11::Json::object{};
+		json["event_dictionary"] = json11::Json::object{{"events",json11::Json::array{event}}};
+		reject_json(json, "reject misspelled nested event field");
+		json = base().to_json().object_items();
+		json["solution"] = json11::Json::object{{"note","preserve arbitrary saved metadata"}};
+		expect(ProblemStatement::from_json(json, parsed, err), "permit saved solution object without interpreting its metadata");
+	}
+	for (const char *number : {"1.0000000000000001", "2.99999999999999999999", "1e-9999"}) {
+		std::string text = base().to_json().dump();
+		const auto field = text.find("\"simulation_duration\"");
+		const auto start = text.find(':', field) + 1;
+		const auto end = text.find_first_of(",}", start);
+		text.replace(start, end - start, number);
+		const auto json = json11::Json::parse(text, err);
+		expect(err.empty(), "fractional JSON number remains parseable before schema validation");
+		reject_json(json, "reject fraction whose double representation rounds to an integer");
+	}
+	{
+		// Exercise every numeric schema location, including deeply nested arrays,
+		// against the same nonintegral value instead of sampling only top-level fields.
+		auto complete = base();
+		complete.event_dictionary.events[0].max_utility = 20;
+		complete.final_resource_min_levels = {{1,0}};
+		complete.final_resource_max_levels = {{1,4}};
+		complete.final_resource_levels = {{1,0}};
+		complete.event_minimum_occurrences = {{1,0}};
+		complete.event_maximum_occurrences = {{1,3}};
+		complete.event_set_minimum_occurrences = {{"{1,2}",0}};
+		complete.event_set_maximum_occurrences = {{"{1,2}",6}};
+		complete.event_time_restrictions = {{1,{{2,3}}}};
+		complete.event_order_precedences = {{2,{{1,0,true}}}};
+		complete.event_start_locks = {{1,{0}}};
+		complete.event_batch_starts = {{1,2}};
+		complete.event_batch_ends = {{1,2}};
+		complete.event_batch_sequences = {{1,2}};
+		expect(ProblemStatement::from_json(complete.to_json(), parsed, err), "all-feature schema fixture is structurally valid");
+		std::function<std::vector<json11::Json>(const json11::Json &)> fractions;
+		fractions = [&](const json11::Json &value) {
+			std::vector<json11::Json> variants;
+			if (value.is_number()) variants.emplace_back(1.5);
+			else if (value.is_object()) {
+				for (const auto &entry : value.object_items()) {
+					for (const auto &replacement : fractions(entry.second)) {
+						auto changed_object = value.object_items();
+						changed_object[entry.first] = replacement;
+						variants.emplace_back(std::move(changed_object));
+					}
+				}
+			} else if (value.is_array()) {
+				for (size_t i = 0; i < value.array_items().size(); ++i) {
+					for (const auto &replacement : fractions(value[i])) {
+						auto changed_array = value.array_items();
+						changed_array[i] = replacement;
+						variants.emplace_back(std::move(changed_array));
+					}
+				}
+			}
+			return variants;
+		};
+		const auto variants = fractions(complete.to_json());
+		expect(variants.size() >= 30, "all-feature fixture covers at least thirty numeric positions");
+		for (const auto &json : variants) reject_json(json, "reject fraction at each numeric schema location");
+	}
+	{
+		Event event;
+		Resource resource;
+		EventDictionary event_dictionary;
+		ResourceDictionary resource_dictionary;
+		auto event_json = base().event_dictionary.events.front().to_json().object_items();
+		event_json["utility"] = 0.5;
+		expect(!Event::from_json(event_json, event, err), "direct event parser rejects fractional utility");
+		expect(!EventDictionary::from_json(json11::Json::object{{"events",json11::Json::array{event_json}}},
+			event_dictionary, err), "direct event dictionary parser rejects fractional utility");
+		auto resource_json = base().resource_dictionary.resources.front().to_json().object_items();
+		resource_json["max"] = 4.5;
+		expect(!Resource::from_json(resource_json, resource, err), "direct resource parser rejects fractional maximum");
+		expect(!ResourceDictionary::from_json(json11::Json::object{{"resources",json11::Json::array{resource_json}}},
+			resource_dictionary, err), "direct resource dictionary parser rejects fractional maximum");
+		auto timeline_json = events.to_json().object_items();
+		timeline_json["starts"] = json11::Json::array{json11::Json::array{1.5},json11::Json::array{},
+			json11::Json::array{},json11::Json::array{}};
+		expect(!EventTimeline::from_json(timeline_json, changed, err), "direct timeline parser rejects fractional event IDs");
+		timeline_json = json11::Json::object{{"simulation_duration",0},
+			{"levels",json11::Json::object{{"1",json11::Json::array{0,0.5}}}}};
+		expect(!ResourceTimeline::from_json(timeline_json, resources, err), "direct resource timeline rejects fractional levels");
+		event_json = base().event_dictionary.events.front().to_json().object_items();
+		event_json["duration_seconds"] = 1;
+		expect(!Event::from_json(event_json, event, err), "direct event parser rejects unknown fields");
+		resource_json = base().resource_dictionary.resources.front().to_json().object_items();
+		resource_json["units"] = nullptr;
+		expect(!Resource::from_json(resource_json, resource, err), "direct resource parser rejects null optional units");
+	}
+	problem = base();
+	problem.event_batch_sequences = {{1,1}};
+	expect(problem.make_batch_expansions(expanded, err), "expand repeated positive-duration sequence event");
+	expect(expanded.event_dictionary.events[0].resource_use.at(2) == std::vector<int>({1,-1}),
+		"self-sequence gate preserves both start and end contributions");
+	changed = EventTimeline(3);
+	changed.starts[0] = {1};
+	expect(!validate(problem, changed) && !validate(expanded, changed),
+		"positive-duration self-sequence rejects a nonempty schedule before and after expansion");
+	problem.event_dictionary.events[0].duration = 0;
+	problem.event_dictionary.events[0].resource_use[1] = {0};
+	problem.event_start_locks = {{1,{0}}};
+	expect(problem.make_batch_expansions(expanded, err), "expand repeated instantaneous sequence event");
+	expect(expanded.event_dictionary.events[0].resource_use.at(2) == std::vector<int>({0}),
+		"instantaneous self-sequence gate cancels instead of overwriting");
+	changed = EventTimeline(3);
+	changed.starts[0] = {1};
+	expect(validate(problem, changed) && validate(expanded, changed),
+		"instantaneous self-sequence remains feasible before and after expansion");
+	for (int duration : {4,5,INT_MAX-1}) {
+		problem = base();
+		problem.event_dictionary.events[0].duration = duration;
+		problem.event_dictionary.events[0].resource_use.clear();
+		err.clear();
+		expect(problem.is_valid(err), "over-horizon event remains a structurally valid definition");
+		const auto optional_model = ModelBuilder::build_formulation_A(problem, err);
+		expect(err.empty() && optional_model.maps.x_vars[0].empty(), "over-horizon event has no start variables");
+		expect(optional_model.var_bounds.size() < 20, "huge inactive duration does not allocate a huge model");
+		changed = EventTimeline(3);
+		expect(validate(problem, changed), "optional over-horizon event permits an empty schedule");
+		problem.event_minimum_occurrences[1] = 1;
+		err.clear();
+		expect(contains_contradiction(ModelBuilder::build_formulation_A(problem, err)) && err.empty(),
+			"required over-horizon event becomes infeasible rather than invalid");
+		expect(!validate(problem, changed), "required over-horizon event rejects empty schedule");
+	}
 	std::cout << "Passed " << checks << " validation checks.\n";
 }

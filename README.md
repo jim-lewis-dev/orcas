@@ -136,6 +136,59 @@ make the problem infeasible; they are never relaxed.
 This does not freeze the entire past, resume solver search state, or model an
 event already partly executed.
 
+## Optional uniqueness check
+
+```bash
+bin/orcas build/replan.json --time-limit 30 --uniqueness-time-limit 5
+```
+
+The main solve keeps its own time limit. The optional check receives a separate,
+positive integer budget in seconds and runs only after the main optimum is
+proved and its validated result saved. It holds that score fixed and excludes
+the original event/start decisions. Existing locks remain in force.
+
+- `unique`: the second model was proved infeasible; no other event schedule
+  attains the optimum under these requirements.
+- `multiple`: another validated schedule attains the same optimum. The terminal
+  lists its added and removed starts.
+- `undetermined`: the check timed out or the backend could not establish an answer.
+  Any backend error is reported separately; the saved primary solution is retained.
+- `not_checked`: the primary run did not prove optimality.
+
+Auxiliary variable changes do not make a schedule different. A one-tick shift of
+an event does. This finds one alternative, without enumerating all schedules or
+optimizing how similar the alternative is. The bundled GLPK adapter may report
+an error rather than proven infeasibility; that cannot establish uniqueness.
+
+Uniqueness and its alternative are currently terminal reports. Saved result
+fields remain unchanged pending a decision on persistent analysis output.
+
+## Input validation
+
+Core JSON and Echo JSON import share the same model schema. Unknown fields,
+wrong types, explicit nulls in optional model fields, fractional integer fields,
+out-of-range values, invalid references, and duplicate normalized occurrence-set
+keys are rejected. Errors identify the offending field. Integer validation uses
+the original numeric token's mathematical value, so a tiny fractional part cannot
+round away into an accepted integer. Integral spellings such as `1.0` and `1e0`
+remain valid.
+
+The bundled JSON reader rejects duplicate object keys, non-finite numbers,
+invalid UTF-8, and unpaired Unicode surrogate escapes. Duplicate keys are checked
+after escape decoding. JSON comments are not accepted by the public JSON CLIs;
+Echo provides comments for authored models. Model integers are signed 32-bit;
+this does not turn the underlying JSON library into arbitrary-precision arithmetic.
+
+An optional event longer than the horizon has no available starts. Requiring
+it makes the scheduling problem infeasible; its duration alone is not a malformed
+model. Repeated IDs in sequences retain the existing end/start equality semantics,
+including a zero-duration event sequenced with itself.
+
+Saved `solution` objects are output metadata, not requirements. A normal solve
+recomputes and validates its result. Importing a saved schedule with `--hint` or
+`--lock` separately validates the relevant event timeline against the current
+problem. Invalid input never authorizes overwriting the previous result.
+
 ## Updates and source exports
 
 Download the patch as `~/Downloads/ORCAS.zip`. The first installation can bootstrap
@@ -343,9 +396,9 @@ entries, endpoints, invalid inputs, and overflow). Sonar tests require Matplotli
 two expected input rejections. They are useful fixtures, not an automated full
 pipeline suite.
 
-Next priorities: alternate-optimum detection and WAVE scenario comparisons.
-Echo rejects malformed integers and unknown
-model fields; direct core JSON parsing remains permissive in places.
+Next priorities: [WAVE scenario analysis](docs/wave_design.md) and native concurrent
+copies of an event. The WAVE document is a proposal for discussion, not an
+implemented command.
 Simultaneous resource effects still use net changes at each boundary; the model
 and validator both merge touching forbidden windows. Exact final levels may be
 combined with compatible broader final minimum/maximum bounds.

@@ -25,8 +25,7 @@ struct Guidance {
 namespace detail {
 inline bool error(std::string &err, const std::string &message) { err = message; return false; }
 inline bool integer(const json11::Json &value, int &out, const std::string &path, std::string &err) {
-	if (!value.is_number() || !std::isfinite(value.number_value()) ||
-		std::floor(value.number_value()) != value.number_value() ||
+	if (!value.is_integer() || !std::isfinite(value.number_value()) ||
 		value.number_value() < INT_MIN || value.number_value() > INT_MAX)
 		return error(err, path + " must be a signed 32-bit integer");
 	out = static_cast<int>(value.number_value());

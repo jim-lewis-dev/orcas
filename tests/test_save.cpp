@@ -50,8 +50,9 @@ struct Run {
 	std::string output, error;
 };
 
-Run run_cli(const std::filesystem::path &input) {
+Run run_cli(const std::filesystem::path &input, bool uniqueness = false) {
 	std::vector<std::string> arguments{"orcas", input.string(), "--threads", "1"};
+	if (uniqueness) { arguments.push_back("--uniqueness-time-limit"); arguments.push_back("1"); }
 	std::vector<char *> argv;
 	for (auto &argument : arguments) argv.push_back(argument.data());
 	std::ostringstream output, error;
@@ -252,6 +253,12 @@ int main() {
 		require(::stat(input.c_str(), &permissions) == 0 && (permissions.st_mode & 0777) == 0640,
 				"saving changed the input permissions");
 		no_temporary_files(folder);
+
+        put(input, fixture);
+        const auto unproved = run_cli(input, true);
+        require(unproved.code == 0 && unproved.output.find("Uniqueness: not_checked") != std::string::npos,
+                "an unproved primary solution received a uniqueness claim");
+        require(get(input) != fixture, "skipped uniqueness prevented saving the validated primary result");
 
 		const auto link = folder / "problem-link.json";
 		std::filesystem::create_symlink(input, link);

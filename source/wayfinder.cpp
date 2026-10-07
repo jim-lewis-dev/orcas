@@ -123,15 +123,13 @@ static void check_fields(const json11::Json& obj,
 
 static int require_int_field(const json11::Json& obj, const std::string& k) {
     const auto& v = get_obj_field_or_die(obj, k);
-    if (!v.is_number()) die("field '" + k + "' must be an integer");
+    if (!v.is_integer()) die("field '" + k + "' must be an integer");
     const double d = v.number_value();
-    const double rd = std::round(d);
-    if (std::fabs(d - rd) > 1e-9) die("field '" + k + "' must be an integer");
-    if (rd < static_cast<double>(std::numeric_limits<int>::min()) ||
-        rd > static_cast<double>(std::numeric_limits<int>::max())) {
+    if (!std::isfinite(d) || d < static_cast<double>(std::numeric_limits<int>::min()) ||
+        d > static_cast<double>(std::numeric_limits<int>::max())) {
         die("field '" + k + "' out of int range");
     }
-    return static_cast<int>(rd);
+    return static_cast<int>(d);
 }
 
 static int optional_int_field(const json11::Json& obj, const std::string& k, int default_value) {
@@ -139,15 +137,13 @@ static int optional_int_field(const json11::Json& obj, const std::string& k, int
     const auto o = obj.object_items();
     auto it = o.find(k);
     if (it == o.end()) return default_value;
-    if (!it->second.is_number()) die("field '" + k + "' must be an integer");
+    if (!it->second.is_integer()) die("field '" + k + "' must be an integer");
     const double d = it->second.number_value();
-    const double rd = std::round(d);
-    if (std::fabs(d - rd) > 1e-9) die("field '" + k + "' must be an integer");
-    if (rd < static_cast<double>(std::numeric_limits<int>::min()) ||
-        rd > static_cast<double>(std::numeric_limits<int>::max())) {
+    if (!std::isfinite(d) || d < static_cast<double>(std::numeric_limits<int>::min()) ||
+        d > static_cast<double>(std::numeric_limits<int>::max())) {
         die("field '" + k + "' out of int range");
     }
-    return static_cast<int>(rd);
+    return static_cast<int>(d);
 }
 
 static bool optional_bool_field(const json11::Json& obj, const std::string& k, bool default_value) {
@@ -165,15 +161,13 @@ static std::vector<int> require_int_array_field(const json11::Json& obj, const s
     std::vector<int> out;
     out.reserve(v.array_items().size());
     for (const auto& x : v.array_items()) {
-        if (!x.is_number()) die("field '" + k + "' must be an int array");
+        if (!x.is_integer()) die("field '" + k + "' must be an int array");
         const double d = x.number_value();
-        const double rd = std::round(d);
-        if (std::fabs(d - rd) > 1e-9) die("field '" + k + "' must be an int array");
-        if (rd < static_cast<double>(std::numeric_limits<int>::min()) ||
-            rd > static_cast<double>(std::numeric_limits<int>::max())) {
+        if (!std::isfinite(d) || d < static_cast<double>(std::numeric_limits<int>::min()) ||
+            d > static_cast<double>(std::numeric_limits<int>::max())) {
             die("field '" + k + "' element out of int range");
         }
-        out.push_back(static_cast<int>(rd));
+        out.push_back(static_cast<int>(d));
     }
     return out;
 }
@@ -187,15 +181,13 @@ static std::vector<int> optional_int_array_field(const json11::Json& obj, const 
     std::vector<int> out;
     out.reserve(it->second.array_items().size());
     for (const auto& x : it->second.array_items()) {
-        if (!x.is_number()) die("field '" + k + "' must be an int array");
+        if (!x.is_integer()) die("field '" + k + "' must be an int array");
         const double d = x.number_value();
-        const double rd = std::round(d);
-        if (std::fabs(d - rd) > 1e-9) die("field '" + k + "' must be an int array");
-        if (rd < static_cast<double>(std::numeric_limits<int>::min()) ||
-            rd > static_cast<double>(std::numeric_limits<int>::max())) {
+        if (!std::isfinite(d) || d < static_cast<double>(std::numeric_limits<int>::min()) ||
+            d > static_cast<double>(std::numeric_limits<int>::max())) {
             die("field '" + k + "' element out of int range");
         }
-        out.push_back(static_cast<int>(rd));
+        out.push_back(static_cast<int>(d));
     }
     return out;
 }
@@ -348,7 +340,8 @@ static input_params parse_input_or_die(const std::string& input_text) {
     p.sim.move_cost = optional_int_field(s, "move_cost", 0);
     p.sim.enforce_one_move_per_timestep = optional_bool_field(s, "enforce_one_move_per_timestep", false);
 
-    if (p.sim.simulation_duration <= 0) die("simulation_duration must be positive");
+    if (p.sim.simulation_duration <= 0 || p.sim.simulation_duration > INT_MAX - 2)
+        die("simulation_duration must be in [1, INT_MAX-2]");
 
     // arrays: minimum/maximum stays (visits) and entries
     const std::vector<int> min_stays = optional_int_array_field(j, "minimum_visits");
@@ -357,18 +350,26 @@ static input_params parse_input_or_die(const std::string& input_text) {
     const std::vector<int> min_entries = optional_int_array_field(j, "minimum_entries");
     const std::vector<int> max_entries = optional_int_array_field(j, "maximum_entries");
 
+    for (const char* field : {"minimum_visits", "maximum_visits", "minimum_entries", "maximum_entries"}) {
+        if (has_key(j, field) && j[field].array_items().size() != static_cast<size_t>(p.cell_count))
+            die(std::string(field) + " must have length rows*cols");
+    }
+
     apply_min_max_from_arrays(p, min_stays, max_stays, min_entries, max_entries);
 
     // cell_constraints: overrides arrays per-cell
     if (has_key(j, "cell_constraints")) {
         const auto cc = get_obj_field_or_die(j, "cell_constraints");
         if (!cc.is_array()) die("cell_constraints must be an array");
+        std::set<int> constrained_cells;
         for (const auto& item : cc.array_items()) {
             check_fields(item, {"cell_number", "min_stays", "max_stays", "min_entries",
                                 "max_entries", "min_total_utility", "max_total_utility"},
                          "cell_constraints");
             const int w = require_int_field(item, "cell_number");
             if (w < 0 || w >= p.cell_count) die("cell_constraints cell_number out of range");
+            if (!constrained_cells.insert(w).second)
+                die("duplicate cell_constraints entry for cell " + std::to_string(w));
 
             cell_constraint& c = p.constraints[static_cast<std::size_t>(w)];
 
@@ -562,6 +563,13 @@ static ProblemStatement build_problem_statement(const input_params& p) {
         return (w >= 0 && w < p.cell_count && p.excluded[static_cast<std::size_t>(w)] == 0);
     };
 
+    auto rewarded_utility = [&](int weight) -> int {
+        const long long sum = static_cast<long long>(p.sim.move_cost) + weight;
+        if (sum < INT_MIN || sum > INT_MAX)
+            die("move_cost + cell_weight is outside the signed integer range");
+        return static_cast<int>(sum);
+    };
+
     auto add_event_or_die = [&](
         int source_cell,
         int destination_cell,
@@ -656,7 +664,7 @@ static ProblemStatement build_problem_statement(const input_params& p) {
 
             if (!has_pool) {
                 // Uncapped: always get the (possibly zero/negative) cell weight.
-                const int utility = p.sim.move_cost + wgt;
+                const int utility = rewarded_utility(wgt);
                 add_event_or_die(w0, w1, name, 1, utility, base_ru);
             } else if (pit->second.cap_count <= 0 || wgt == 0) {
                 // Capped (cap_count==0) means: never award this cell's weight.
@@ -670,7 +678,7 @@ static ProblemStatement build_problem_statement(const input_params& p) {
                 {
                     auto ru = base_ru;
                     ru[pit->second.rid] = std::vector<int>{ -1, 0 };
-                    const int utility = p.sim.move_cost + wgt;
+                    const int utility = rewarded_utility(wgt);
                     add_event_or_die(w0, w1, name + " (reward)", 1, utility, ru);
                 }
                 {
@@ -744,6 +752,8 @@ int main(int argc, char** argv) {
     const input_params p = parse_input_or_die(input_text);
 
     const ProblemStatement ps = build_problem_statement(p);
+    std::string error;
+    if (!ps.is_valid(error)) die("generated problem is invalid: " + error);
     std::cout << ps.to_json().dump() << "\n";
     return 0;
 }

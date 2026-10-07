@@ -11,6 +11,7 @@
 #include <utility>
 #include <unordered_set>
 #include "json11.hpp"
+#include "model_json.hpp"
 #include "event.hpp"
 
 class Resource {
@@ -36,6 +37,8 @@ public:
 	}
 
 	static bool from_json(const json11::Json &j, Resource &out, std::string &err) {
+		err.clear();
+		if (!model_json::Validator(err).check_resource(j)) return false;
 		if (!j["id"].is_number())	{
 			err = "Resource::from_json(..):  resource.id missing/invalid (must be number)";
 			return false;
@@ -95,6 +98,8 @@ public:
 	}
 
 	static bool from_json(const json11::Json &j, ResourceDictionary &out, std::string &err) {
+		err.clear();
+		if (!model_json::Validator(err).check_resources(j)) return false;
 		const auto res = j["resources"];
 		if (!res.is_array()) {
 			err = "ResourceDictionary::from_json(..):  resources must be an array";
@@ -192,6 +197,8 @@ public:
 	}
 
 	static bool from_json(const json11::Json &j, ResourceTimeline &out, std::string &err) {
+		err.clear();
+		if (!model_json::Validator(err).check_resource_timeline(j)) return false;
 		using json11::Json;
 		if (!j["simulation_duration"].is_number()) {
 			err = "ResourceTimeline::from_json(..):  simulation_duration missing/invalid";

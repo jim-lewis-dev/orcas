@@ -13,6 +13,7 @@
 #include <charconv>
 #include <cmath>
 #include "json11.hpp"
+#include "model_json.hpp"
 #include "resource.hpp"
 #include "event.hpp"
 
@@ -228,25 +229,7 @@ public:
 	}
 
 	static bool parse_event_set_ids(const std::string &key, std::vector<int> &ids) {
-		ids.clear();
-		if (key.size() < 3 || key.front() != '{' || key.back() != '}') return false;
-		const std::string inner = key.substr(1, key.size() - 2);
-		std::istringstream stream(inner);
-		std::string token;
-		while (std::getline(stream, token, ',')) {
-			const auto first = token.find_first_not_of(" \t\r\n");
-			const auto last = token.find_last_not_of(" \t\r\n");
-			if (first == std::string::npos) return false;
-			token = token.substr(first, last - first + 1);
-			char *end = nullptr;
-			const long value = std::strtol(token.c_str(), &end, 10);
-			if (end != token.c_str() + token.size() || value < INT_MIN || value > INT_MAX) return false;
-			ids.push_back(static_cast<int>(value));
-		}
-		if (ids.empty() || inner.back() == ',') return false;
-		std::sort(ids.begin(), ids.end());
-		ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-		return true;
+		return model_json::parse_event_set_ids(key, ids);
 	}
 
 	json11::Json to_json() const {
@@ -411,6 +394,8 @@ public:
 	// Strict parse with detailed error messages; no exceptions.
 	static bool from_json(const json11::Json &j, ProblemStatement &out, std::string &err) {
 		using json11::Json;
+		err.clear();
+		if (!model_json::Validator(err).check(j)) return false;
 
 		// Required: resource_dictionary
 		const auto j_res = j["resource_dictionary"];
@@ -607,39 +592,9 @@ public:
 		std::map<std::string,int> emin_set;
 		std::map<std::string,std::vector<int>> set_members;
 
-		auto is_ws = [](char c) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
 		auto parse_set_key = [&](const std::string &k, std::vector<int> &ids, std::string &canon) -> bool {
-			ids.clear();
 			canon.clear();
-			if (k.size() < 2 || k.front() != '{' || k.back() != '}') return false;
-			const std::string inner = k.substr(1, k.size() - 2);
-			size_t i = 0;
-			while (i < inner.size()) {
-				while (i < inner.size() && is_ws(inner[i])) ++i;
-				if (i >= inner.size()) break;
-				size_t j = i;
-				while (j < inner.size() && inner[j] != ',') ++j;
-				std::string tok = inner.substr(i, j - i);
-				size_t a = 0;
-				while (a < tok.size() && is_ws(tok[a])) ++a;
-				size_t b = tok.size();
-				while (b > a && is_ws(tok[b - 1])) --b;
-				tok = tok.substr(a, b - a);
-				if (tok.empty()) return false;
-				char *end = nullptr;
-				long v = std::strtol(tok.c_str(), &end, 10);
-				if (end != tok.c_str() + tok.size()) return false;
-				if (v < INT_MIN || v > INT_MAX) return false;
-				ids.push_back(static_cast<int>(v));
-				i = j;
-				if (i < inner.size()) {
-					if (inner[i] != ',') return false;
-					++i;
-				}
-			}
-			if (ids.empty()) return false;
-			std::sort(ids.begin(), ids.end());
-			ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+			if (!parse_event_set_ids(k, ids)) return false;
 			canon.push_back('{');
 			for (size_t t = 0; t < ids.size(); ++t) {
 				if (t) canon.push_back(',');
@@ -993,7 +948,7 @@ public:
 				for (size_t i = 0; i < kv.second.array_items().size(); ++i) {
 					const auto &value = kv.second[i];
 					const double number = value.number_value();
-					if (!value.is_number() || !std::isfinite(number) || std::floor(number) != number ||
+					if (!value.is_integer() || !std::isfinite(number) ||
 						number < 0 || number > INT_MAX) {
 						err = path + "[" + std::to_string(i) + "]: expected a nonnegative integer start time";
 						return false;
@@ -1345,15 +1300,14 @@ public:
 			ps.resource_dictionary.resources.push_back(fr);
 			ps.initial_resource_levels[fake_id] = 0;
 
-			// -1 at end of first event
-			std::vector<int> gate_first(ev_first.duration + 1, 0);
-			gate_first[ev_first.duration] = -1;
-			ev_first.resource_use[fake_id] = std::move(gate_first);
-
-			// +1 at start of second event
-			std::vector<int> gate_second(ev_second.duration + 1, 0);
-			gate_second[0] = 1;
-			ev_second.resource_use[fake_id] = std::move(gate_second);
+			// Accumulate because an adjacent pair may refer to the same event.
+			// For a zero-duration self-pair, end and start cancel at one boundary.
+			auto &gate_first = ev_first.resource_use[fake_id];
+			gate_first.resize(static_cast<size_t>(ev_first.duration) + 1, 0);
+			gate_first[ev_first.duration] -= 1;
+			auto &gate_second = ev_second.resource_use[fake_id];
+			gate_second.resize(static_cast<size_t>(ev_second.duration) + 1, 0);
+			gate_second[0] += 1;
 		}
 
 		return true;

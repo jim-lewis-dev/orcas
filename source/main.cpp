@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include <unordered_set>
+#include <set>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -27,6 +28,7 @@
 #include "json_pretty.hpp"
 #include "schedule_validation.hpp"
 #include "schedule_guidance.hpp"
+#include "schedule_uniqueness.hpp"
 
 using json11::Json;
 
@@ -221,6 +223,67 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
     return true;
 }
 
+// Uniqueness is an optional, independent analysis. The validated primary
+// result is saved before this runs; analysis errors cannot erase that result.
+static void report_uniqueness(const ProblemStatement &problem, const NeutralModel &model,
+                              const Solution &optimum, long long objective,
+                              const EventTimeline &original, const SolveOptions &options,
+                              int time_limit, ISolverBackend &backend) {
+    if (optimum.status != SolveStatus::Optimal) {
+        std::cout << "Uniqueness: not_checked (the primary optimum is not proved)\n";
+        return;
+    }
+    const auto started = Clock::now();
+    std::string error;
+    NeutralModel check;
+    if (!schedule_uniqueness::build_unique_check(model, optimum, objective, check, error)) {
+        std::cout << "Uniqueness: undetermined\n";
+        std::cerr << "Uniqueness analysis error: " << error << "\n";
+        return;
+    }
+    bool has_decisions = false;
+    for (const auto &row : model.maps.x_vars)
+        for (const auto &variable : row) has_decisions |= variable.idx >= 0;
+    if (!has_decisions) {
+        std::cout << "Uniqueness: unique (only the empty event schedule is possible)\n";
+        return;
+    }
+    SolveOptions analysis_options = options;
+    analysis_options.time_limit_seconds = time_limit - seconds_since(started);
+    if (analysis_options.time_limit_seconds <= 0) {
+        std::cout << "Uniqueness: undetermined (analysis budget exhausted)\n";
+        return;
+    }
+    Solution alternative;
+    const bool solved = backend.Solve(check, analysis_options, alternative, error);
+    auto outcome = schedule_uniqueness::classify_unique_check(check, solved, alternative, error);
+    EventTimeline events;
+    ResourceTimeline resources;
+    long long alternate_objective = 0;
+    if (outcome == schedule_uniqueness::Outcome::Multiple &&
+        (!validate_solution(problem, model, alternative, events, resources, alternate_objective, error) ||
+         alternate_objective != objective)) {
+        if (error.empty()) error = "alternative score differs from the proven optimum";
+        outcome = schedule_uniqueness::Outcome::Error;
+    }
+    const bool failed = outcome == schedule_uniqueness::Outcome::Error;
+    std::cout << "Uniqueness: " << (failed ? "undetermined" : schedule_uniqueness::outcome_name(outcome))
+              << "\nUniqueness seconds: " << seconds_since(started) << "\n";
+    if (!error.empty())
+        std::cerr << (failed ? "Uniqueness analysis error: " : "Uniqueness analysis: ") << error << "\n";
+    if (outcome != schedule_uniqueness::Outcome::Multiple) return;
+    std::set<std::pair<int, int>> before, after;
+    for (size_t t = 0; t < original.starts.size(); ++t)
+        for (int id : original.starts[t]) before.emplace(static_cast<int>(t), id);
+    for (size_t t = 0; t < events.starts.size(); ++t)
+        for (int id : events.starts[t]) after.emplace(static_cast<int>(t), id);
+    std::cout << "=== One equally valuable alternative (changed starts) ===\n";
+    for (const auto &[time, id] : before)
+        if (!after.count({time, id})) std::cout << "  remove t=" << time << ": start event " << id << "\n";
+    for (const auto &[time, id] : after)
+        if (!before.count({time, id})) std::cout << "  add    t=" << time << ": start event " << id << "\n";
+}
+
 // Install a complete result only after validation; never truncate the input first.
 static bool save_result(const std::filesystem::path &path, const std::string &original,
 						const std::string &replacement, std::string &err) {
@@ -274,6 +337,7 @@ static void print_usage(const char *prog) {
 		<< "  --time-limit S                           Time limit in seconds (0 = unlimited)\n"
 		<< "  --hint FILE                              Guide search from a saved schedule or event/time list\n"
 		<< "  --lock FILE                              Require listed starts; save these model constraints\n"
+		<< "  --uniqueness-time-limit S                 Optional uniqueness check with its own positive time budget\n"
 		<< "  --seed N                                 CP-SAT random seed (default: 1)\n"
 		<< "  --log-search                             Enable CP-SAT search progress logging\n"
 		<< "  --log-subsolver                          Enable CP-SAT subsolver statistics\n"
@@ -316,6 +380,7 @@ int main(int argc, char** argv) {
 	SolveOptions opts; // defaults to CP_SAT
 	std::filesystem::path input_path, hint_path, lock_path;
 	bool input_set = false;
+    int uniqueness_time_limit = 0;
 
 	// Minimal flag parser:
 	// first non-flag token is PROBLEM_DIR
@@ -422,6 +487,22 @@ int main(int argc, char** argv) {
 			}
 			continue;
 		}
+
+        if (a == "--uniqueness-time-limit" || a.rfind("--uniqueness-time-limit=", 0) == 0) {
+            const std::string flag = "--uniqueness-time-limit";
+            if (uniqueness_time_limit || (a == flag && i + 1 >= argc)) {
+                std::cerr << "Error: specify one positive time budget after " << flag << "\n";
+                return 2;
+            }
+            try {
+                uniqueness_time_limit = nonnegative_integer(a == flag ? argv[++i] : a.substr(flag.size() + 1));
+                if (uniqueness_time_limit == 0) throw std::invalid_argument("zero budget");
+            } catch (...) {
+                std::cerr << "Error: " << flag << " requires a positive integer number of seconds\n";
+                return 2;
+            }
+            continue;
+        }
 
 		if (a == "--seed" || a.rfind("--seed=", 0) == 0) {
 			if (a == "--seed" && i + 1 >= argc) {
@@ -700,5 +781,8 @@ int main(int argc, char** argv) {
 		for (int id : et.starts[t])
 			std::cout << "  t=" << t << ": start event " << id << "\n";
 	std::cout << "\nUpdated: " << problem_statement_path << " with validated solution\n";
+    if (uniqueness_time_limit) {
+        report_uniqueness(init, model, sol, schedule_objective, et, opts, uniqueness_time_limit, *backend);
+    }
 	return 0;
 }

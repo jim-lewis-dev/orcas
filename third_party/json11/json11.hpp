@@ -75,6 +75,7 @@ enum JsonParse {
 };
 
 class JsonValue;
+struct JsonParser;
 
 class Json final {
 public:
@@ -132,9 +133,13 @@ public:
     bool is_array()  const { return type() == ARRAY; }
     bool is_object() const { return type() == OBJECT; }
 
-    // Return the enclosed value if this is a number, 0 otherwise. Note that json11 does not
-    // distinguish between integer and non-integer numbers - number_value() and int_value()
-    // can both be applied to a NUMBER-typed object.
+    // Whether this number is mathematically integral. Parsed numbers use their exact
+    // decimal spelling, so rounding to an integral double does not make a fraction valid.
+    // Programmatic doubles use the value they actually represent. Non-numbers return false.
+    bool is_integer() const;
+
+    // Return the enclosed value if this is a number, 0 otherwise. int_value() truncates
+    // representable numbers and returns 0 for values outside int's range.
     double number_value() const;
     int int_value() const;
 
@@ -205,6 +210,8 @@ public:
     bool has_shape(const shape & types, std::string & err) const;
 
 private:
+    friend struct JsonParser;
+    Json(double value, bool integer);
     std::shared_ptr<JsonValue> m_ptr;
 };
 
@@ -219,6 +226,7 @@ protected:
     virtual bool less(const JsonValue * other) const = 0;
     virtual void dump(std::string &out) const = 0;
     virtual double number_value() const;
+    virtual bool is_integer() const;
     virtual int int_value() const;
     virtual bool bool_value() const;
     virtual const std::string &string_value() const;

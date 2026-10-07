@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <algorithm>
 #include "json11.hpp"
+#include "model_json.hpp"
 
 class Event {
 public:
@@ -101,6 +102,8 @@ public:
 	// - resource_use is an object keyed by integer resource ids (as strings)
 	// - each value is an array of integers with size == duration + 1
 	static bool from_json(const json11::Json &j, Event &out, std::string &err) {
+		err.clear();
+		if (!model_json::Validator(err).check_event(j)) return false;
 		using json11::Json;
 
 		// Basic fields
@@ -225,6 +228,8 @@ public:
 
 	// strict variant: validates and reports errors
 	static bool from_json(const json11::Json &j, EventDictionary &out, std::string &err) {
+		err.clear();
+		if (!model_json::Validator(err).check_events(j)) return false;
 		const auto arr = j["events"];
 		if (!arr.is_array()) {
 			err = "EventDictionary::from_json(..):  events must be an array";
@@ -330,6 +335,8 @@ public:
 
 	// Strict parse: validates types and sizes; does NOT check against EventDictionary.
 	static bool from_json(const json11::Json &j, EventTimeline &out, std::string &err) {
+		err.clear();
+		if (!model_json::Validator(err).check_event_timeline(j)) return false;
 		using json11::Json;
 		if (!j["simulation_duration"].is_number()) {
 			err = "EventTimeline::from_json(..):  simulation_duration missing/invalid";

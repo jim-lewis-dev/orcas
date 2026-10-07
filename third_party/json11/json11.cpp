@@ -21,6 +21,8 @@
 
 #include "json11.hpp"
 #include <cassert>
+#include <charconv>
+#include <cstdint>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -56,9 +58,11 @@ static void dump(NullStruct, string &out) {
 
 static void dump(double value, string &out) {
     if (std::isfinite(value)) {
-        char buf[32];
-        snprintf(buf, sizeof buf, "%.17g", value);
-        out += buf;
+        char buf[64];
+        const auto result = std::to_chars(buf, buf + sizeof buf, value,
+                                         std::chars_format::general,
+                                         std::numeric_limits<double>::max_digits10);
+        out.append(buf, result.ptr);
     } else {
         out += "null";
     }
@@ -96,11 +100,11 @@ static void dump(const string &value, string &out) {
             char buf[8];
             snprintf(buf, sizeof buf, "\\u%04x", ch);
             out += buf;
-        } else if (static_cast<uint8_t>(ch) == 0xe2 && static_cast<uint8_t>(value[i+1]) == 0x80
+        } else if (i + 2 < value.size() && static_cast<uint8_t>(ch) == 0xe2 && static_cast<uint8_t>(value[i+1]) == 0x80
                    && static_cast<uint8_t>(value[i+2]) == 0xa8) {
             out += "\\u2028";
             i += 2;
-        } else if (static_cast<uint8_t>(ch) == 0xe2 && static_cast<uint8_t>(value[i+1]) == 0x80
+        } else if (i + 2 < value.size() && static_cast<uint8_t>(ch) == 0xe2 && static_cast<uint8_t>(value[i+1]) == 0x80
                    && static_cast<uint8_t>(value[i+2]) == 0xa9) {
             out += "\\u2029";
             i += 2;
@@ -171,16 +175,25 @@ protected:
 };
 
 class JsonDouble final : public Value<Json::NUMBER, double> {
+    const bool m_integer;
     double number_value() const override { return m_value; }
-    int int_value() const override { return static_cast<int>(m_value); }
+    bool is_integer() const override { return m_integer; }
+    int int_value() const override {
+        if (!std::isfinite(m_value) || m_value < std::numeric_limits<int>::min() ||
+            m_value > std::numeric_limits<int>::max()) return 0;
+        return static_cast<int>(m_value);
+    }
     bool equals(const JsonValue * other) const override { return m_value == other->number_value(); }
     bool less(const JsonValue * other)   const override { return m_value <  other->number_value(); }
 public:
-    explicit JsonDouble(double value) : Value(value) {}
+    explicit JsonDouble(double value)
+        : Value(value), m_integer(std::isfinite(value) && std::trunc(value) == value) {}
+    JsonDouble(double value, bool integer) : Value(value), m_integer(integer) {}
 };
 
 class JsonInt final : public Value<Json::NUMBER, int> {
     double number_value() const override { return m_value; }
+    bool is_integer() const override { return true; }
     int int_value() const override { return m_value; }
     bool equals(const JsonValue * other) const override { return m_value == other->number_value(); }
     bool less(const JsonValue * other)   const override { return m_value <  other->number_value(); }
@@ -253,6 +266,7 @@ static const Json & static_null() {
 Json::Json() noexcept                  : m_ptr(statics().null) {}
 Json::Json(std::nullptr_t) noexcept    : m_ptr(statics().null) {}
 Json::Json(double value)               : m_ptr(make_shared<JsonDouble>(value)) {}
+Json::Json(double value, bool integer) : m_ptr(make_shared<JsonDouble>(value, integer)) {}
 Json::Json(int value)                  : m_ptr(make_shared<JsonInt>(value)) {}
 Json::Json(bool value)                 : m_ptr(value ? statics().t : statics().f) {}
 Json::Json(const string &value)        : m_ptr(make_shared<JsonString>(value)) {}
@@ -269,6 +283,7 @@ Json::Json(Json::object &&values)      : m_ptr(make_shared<JsonObject>(move(valu
 
 Json::Type Json::type()                           const { return m_ptr->type();         }
 double Json::number_value()                       const { return m_ptr->number_value(); }
+bool Json::is_integer()                          const { return m_ptr->is_integer();   }
 int Json::int_value()                             const { return m_ptr->int_value();    }
 bool Json::bool_value()                           const { return m_ptr->bool_value();   }
 const string & Json::string_value()               const { return m_ptr->string_value(); }
@@ -278,6 +293,7 @@ const Json & Json::operator[] (size_t i)          const { return (*m_ptr)[i];   
 const Json & Json::operator[] (const string &key) const { return (*m_ptr)[key];         }
 
 double                    JsonValue::number_value()              const { return 0; }
+bool                      JsonValue::is_integer()                const { return false; }
 int                       JsonValue::int_value()                 const { return 0; }
 bool                      JsonValue::bool_value()                const { return false; }
 const string &            JsonValue::string_value()              const { return statics().empty_string; }
@@ -339,7 +355,32 @@ static inline bool in_range(long x, long lower, long upper) {
     return (x >= lower && x <= upper);
 }
 
-namespace {
+// JSON text is UTF-8. Check the entire input, including comments in COMMENTS mode,
+// before decoding strings; overlong forms and encoded surrogates are not Unicode.
+static bool valid_utf8(const string &text, size_t &bad_pos) {
+    for (size_t pos = 0; pos < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[pos]);
+        if (lead <= 0x7f) { ++pos; continue; }
+        unsigned count = 0, point = 0, minimum = 0;
+        if (lead >= 0xc2 && lead <= 0xdf) { count = 2; point = lead & 0x1f; minimum = 0x80; }
+        else if (lead >= 0xe0 && lead <= 0xef) { count = 3; point = lead & 0x0f; minimum = 0x800; }
+        else if (lead >= 0xf0 && lead <= 0xf4) { count = 4; point = lead & 0x07; minimum = 0x10000; }
+        else { bad_pos = pos; return false; }
+        if (text.size() - pos < count) { bad_pos = pos; return false; }
+        for (unsigned k = 1; k < count; ++k) {
+            const auto next = static_cast<unsigned char>(text[pos + k]);
+            if (next < 0x80 || next > 0xbf) { bad_pos = pos + k; return false; }
+            point = (point << 6) | (next & 0x3f);
+        }
+        if (point < minimum || point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) {
+            bad_pos = pos;
+            return false;
+        }
+        pos += count;
+    }
+    return true;
+}
+
 /* JsonParser
  *
  * Object that tracks all state of an in-progress parse.
@@ -375,7 +416,7 @@ struct JsonParser final {
      * Advance until the current character is non-whitespace.
      */
     void consume_whitespace() {
-        while (str[i] == ' ' || str[i] == '\r' || str[i] == '\n' || str[i] == '\t')
+        while (i < str.size() && (str[i] == ' ' || str[i] == '\r' || str[i] == '\n' || str[i] == '\t'))
             i++;
     }
 
@@ -385,7 +426,7 @@ struct JsonParser final {
      */
     bool consume_comment() {
       bool comment_found = false;
-      if (str[i] == '/') {
+      if (i < str.size() && str[i] == '/') {
         i++;
         if (i == str.size())
           return fail("unexpected end of input after start of comment", false);
@@ -399,15 +440,12 @@ struct JsonParser final {
         }
         else if (str[i] == '*') { // multiline comment
           i++;
-          if (i > str.size()-2)
-            return fail("unexpected end of input inside multi-line comment", false);
           // advance until closing tokens
-          while (!(str[i] == '*' && str[i+1] == '/')) {
+          while (i + 1 < str.size() && !(str[i] == '*' && str[i+1] == '/')) {
             i++;
-            if (i > str.size()-2)
-              return fail(
-                "unexpected end of input inside multi-line comment", false);
           }
+          if (i + 1 >= str.size())
+            return fail("unexpected end of input inside multi-line comment", false);
           i += 2;
           comment_found = true;
         }
@@ -442,7 +480,7 @@ struct JsonParser final {
     char get_next_token() {
         consume_garbage();
         if (failed) return static_cast<char>(0);
-        if (i == str.size())
+        if (i >= str.size())
             return fail("unexpected end of input", static_cast<char>(0));
 
         return str[i++];
@@ -477,93 +515,59 @@ struct JsonParser final {
      *
      * Parse a string, starting at the current position.
      */
+    bool parse_code_unit(unsigned &point) {
+        if (str.size() - i < 4)
+            return fail("incomplete \\u escape", false);
+        point = 0;
+        for (unsigned k = 0; k < 4; ++k) {
+            const char digit = str[i++];
+            unsigned value;
+            if (digit >= '0' && digit <= '9') value = digit - '0';
+            else if (digit >= 'a' && digit <= 'f') value = digit - 'a' + 10;
+            else if (digit >= 'A' && digit <= 'F') value = digit - 'A' + 10;
+            else return fail("invalid hexadecimal digit in \\u escape", false);
+            point = (point << 4) | value;
+        }
+        return true;
+    }
+
     string parse_string() {
         string out;
-        long last_escaped_codepoint = -1;
-        while (true) {
-            if (i == str.size())
-                return fail("unexpected end of input in string", "");
-
-            char ch = str[i++];
-
-            if (ch == '"') {
-                encode_utf8(last_escaped_codepoint, out);
-                return out;
-            }
-
-            if (in_range(ch, 0, 0x1f))
+        while (i < str.size()) {
+            const char ch = str[i++];
+            if (ch == '"') return out;
+            if (static_cast<unsigned char>(ch) <= 0x1f)
                 return fail("unescaped " + esc(ch) + " in string", "");
-
-            // The usual case: non-escaped characters
-            if (ch != '\\') {
-                encode_utf8(last_escaped_codepoint, out);
-                last_escaped_codepoint = -1;
-                out += ch;
-                continue;
-            }
-
-            // Handle escapes
+            // Raw bytes are known to be valid UTF-8 from the input check.
+            if (ch != '\\') { out += ch; continue; }
             if (i == str.size())
-                return fail("unexpected end of input in string", "");
-
-            ch = str[i++];
-
-            if (ch == 'u') {
-                // Extract 4-byte escape sequence
-                string esc = str.substr(i, 4);
-                // Explicitly check length of the substring. The following loop
-                // relies on std::string returning the terminating NUL when
-                // accessing str[length]. Checking here reduces brittleness.
-                if (esc.length() < 4) {
-                    return fail("bad \\u escape: " + esc, "");
+                return fail("unexpected end of input in string escape", "");
+            const char escaped = str[i++];
+            if (escaped == 'u') {
+                unsigned point;
+                if (!parse_code_unit(point)) return "";
+                if (point >= 0xd800 && point <= 0xdbff) {
+                    if (str.size() - i < 2 || str[i] != '\\' || str[i + 1] != 'u')
+                        return fail("unpaired high surrogate in string", "");
+                    i += 2;
+                    unsigned low;
+                    if (!parse_code_unit(low)) return "";
+                    if (low < 0xdc00 || low > 0xdfff)
+                        return fail("unpaired high surrogate in string", "");
+                    point = 0x10000 + ((point - 0xd800) << 10) + low - 0xdc00;
+                } else if (point >= 0xdc00 && point <= 0xdfff) {
+                    return fail("unpaired low surrogate in string", "");
                 }
-                for (size_t j = 0; j < 4; j++) {
-                    if (!in_range(esc[j], 'a', 'f') && !in_range(esc[j], 'A', 'F')
-                            && !in_range(esc[j], '0', '9'))
-                        return fail("bad \\u escape: " + esc, "");
-                }
-
-                long codepoint = strtol(esc.data(), nullptr, 16);
-
-                // JSON specifies that characters outside the BMP shall be encoded as a pair
-                // of 4-hex-digit \u escapes encoding their surrogate pair components. Check
-                // whether we're in the middle of such a beast: the previous codepoint was an
-                // escaped lead (high) surrogate, and this is a trail (low) surrogate.
-                if (in_range(last_escaped_codepoint, 0xD800, 0xDBFF)
-                        && in_range(codepoint, 0xDC00, 0xDFFF)) {
-                    // Reassemble the two surrogate pairs into one astral-plane character, per
-                    // the UTF-16 algorithm.
-                    encode_utf8((((last_escaped_codepoint - 0xD800) << 10)
-                                 | (codepoint - 0xDC00)) + 0x10000, out);
-                    last_escaped_codepoint = -1;
-                } else {
-                    encode_utf8(last_escaped_codepoint, out);
-                    last_escaped_codepoint = codepoint;
-                }
-
-                i += 4;
-                continue;
-            }
-
-            encode_utf8(last_escaped_codepoint, out);
-            last_escaped_codepoint = -1;
-
-            if (ch == 'b') {
-                out += '\b';
-            } else if (ch == 'f') {
-                out += '\f';
-            } else if (ch == 'n') {
-                out += '\n';
-            } else if (ch == 'r') {
-                out += '\r';
-            } else if (ch == 't') {
-                out += '\t';
-            } else if (ch == '"' || ch == '\\' || ch == '/') {
-                out += ch;
-            } else {
-                return fail("invalid escape character " + esc(ch), "");
-            }
+                encode_utf8(point, out);
+            } else if (escaped == 'b') out += '\b';
+            else if (escaped == 'f') out += '\f';
+            else if (escaped == 'n') out += '\n';
+            else if (escaped == 'r') out += '\r';
+            else if (escaped == 't') out += '\t';
+            else if (escaped == '"' || escaped == '\\' || escaped == '/') out += escaped;
+            else return fail("invalid escape character " + esc(escaped), "");
         }
+        return fail("unexpected end of input in string", "");
     }
 
     /* parse_number()
@@ -571,54 +575,83 @@ struct JsonParser final {
      * Parse a double.
      */
     Json parse_number() {
-        size_t start_pos = i;
-
-        if (str[i] == '-')
-            i++;
-
-        // Integer part
-        if (str[i] == '0') {
-            i++;
-            if (in_range(str[i], '0', '9'))
-                return fail("leading 0s not permitted in numbers");
-        } else if (in_range(str[i], '1', '9')) {
-            i++;
-            while (in_range(str[i], '0', '9'))
-                i++;
-        } else {
-            return fail("invalid " + esc(str[i]) + " in number");
+        const size_t start_pos = i;
+        const bool negative = str[i] == '-';
+        if (negative) ++i;
+        const size_t integer_begin = i;
+        const auto digit = [this]() {
+            return i < str.size() && str[i] >= '0' && str[i] <= '9';
+        };
+        if (i < str.size() && str[i] == '0') {
+            ++i;
+            if (digit()) return fail("leading 0s not permitted in numbers");
+        } else if (i < str.size() && str[i] >= '1' && str[i] <= '9') {
+            do { ++i; } while (digit());
+        } else return fail("at least one digit required in number");
+        const size_t integer_end = i;
+        size_t fractional_digits = 0;
+        if (i < str.size() && str[i] == '.') {
+            ++i;
+            const size_t fractional_begin = i;
+            if (!digit()) return fail("at least one digit required in fractional part");
+            do { ++i; } while (digit());
+            fractional_digits = i - fractional_begin;
+        }
+        const size_t coefficient_end = i;
+        bool exponent_negative = false;
+        uint64_t exponent = 0;
+        if (i < str.size() && (str[i] == 'e' || str[i] == 'E')) {
+            ++i;
+            if (i < str.size() && (str[i] == '+' || str[i] == '-')) {
+                exponent_negative = str[i] == '-';
+                ++i;
+            }
+            if (!digit()) return fail("at least one digit required in exponent");
+            // Saturation avoids overflow, and is well beyond any allocatable digit count.
+            const uint64_t cap = std::numeric_limits<uint64_t>::max() / 10;
+            do {
+                const unsigned d = str[i++] - '0';
+                exponent = exponent > (cap - d) / 10 ? cap : exponent * 10 + d;
+            } while (digit());
         }
 
-        if (str[i] != '.' && str[i] != 'e' && str[i] != 'E'
-                && (i - start_pos) <= static_cast<size_t>(std::numeric_limits<int>::digits10)) {
-            return std::atoi(str.c_str() + start_pos);
+        size_t coefficient_digits = 0, first_nonzero = 0, trailing_zeros = 0;
+        bool all_zero = true;
+        for (size_t pos = integer_begin; pos < coefficient_end; ++pos) {
+            if (str[pos] == '.') continue;
+            if (str[pos] != '0') {
+                if (all_zero) first_nonzero = coefficient_digits;
+                all_zero = false;
+                trailing_zeros = 0;
+            } else ++trailing_zeros;
+            ++coefficient_digits;
         }
+        const bool integer = all_zero || (exponent_negative
+            ? trailing_zeros >= fractional_digits && exponent <= trailing_zeros - fractional_digits
+            : exponent >= fractional_digits || trailing_zeros >= fractional_digits - exponent);
 
-        // Decimal part
-        if (str[i] == '.') {
-            i++;
-            if (!in_range(str[i], '0', '9'))
-                return fail("at least one digit required in fractional part");
-
-            while (in_range(str[i], '0', '9'))
-                i++;
+        // Preserve the convenient int representation when it fits exactly.
+        if (coefficient_end == integer_end && i == coefficient_end) {
+            int value = 0;
+            const auto result = std::from_chars(str.data() + start_pos, str.data() + i, value);
+            if (result.ec == std::errc()) return Json(value);
         }
-
-        // Exponent part
-        if (str[i] == 'e' || str[i] == 'E') {
-            i++;
-
-            if (str[i] == '+' || str[i] == '-')
-                i++;
-
-            if (!in_range(str[i], '0', '9'))
-                return fail("at least one digit required in exponent");
-
-            while (in_range(str[i], '0', '9'))
-                i++;
+        if (all_zero) return Json(negative ? -0.0 : 0.0, true);
+        double value = 0;
+        const auto result = std::from_chars(str.data() + start_pos, str.data() + i, value,
+                                            std::chars_format::general);
+        if (result.ec == std::errc::result_out_of_range) {
+            // Valid tiny numbers may underflow to zero. Their exact decimal integrality
+            // still matters for schema checks. Overflow cannot be represented as JSON.
+            const long double scientific_exponent =
+                static_cast<long double>(integer_end - integer_begin) - first_nonzero - 1 +
+                (exponent_negative ? -static_cast<long double>(exponent) : static_cast<long double>(exponent));
+            if (scientific_exponent >= 0) return fail("number exceeds finite double range");
+            value = negative ? -0.0 : 0.0;
+        } else if (result.ec != std::errc() || result.ptr != str.data() + i || !std::isfinite(value)) {
+            return fail("invalid or nonfinite number");
         }
-
-        return std::strtod(str.c_str() + start_pos, nullptr);
+        return Json(value, integer);
     }
 
     /* expect(str, res)
@@ -670,6 +703,7 @@ struct JsonParser final {
         if (ch == '{') {
             map<string, Json> data;
             ch = get_next_token();
+            if (failed) return Json();
             if (ch == '}')
                 return data;
 
@@ -680,8 +714,11 @@ struct JsonParser final {
                 string key = parse_string();
                 if (failed)
                     return Json();
+                if (data.find(key) != data.end())
+                    return fail("duplicate object key: " + key);
 
                 ch = get_next_token();
+                if (failed) return Json();
                 if (ch != ':')
                     return fail("expected ':' in object, got " + esc(ch));
 
@@ -690,12 +727,14 @@ struct JsonParser final {
                     return Json();
 
                 ch = get_next_token();
+                if (failed) return Json();
                 if (ch == '}')
                     break;
                 if (ch != ',')
                     return fail("expected ',' in object, got " + esc(ch));
 
                 ch = get_next_token();
+                if (failed) return Json();
             }
             return data;
         }
@@ -703,6 +742,7 @@ struct JsonParser final {
         if (ch == '[') {
             vector<Json> data;
             ch = get_next_token();
+            if (failed) return Json();
             if (ch == ']')
                 return data;
 
@@ -713,12 +753,14 @@ struct JsonParser final {
                     return Json();
 
                 ch = get_next_token();
+                if (failed) return Json();
                 if (ch == ']')
                     break;
                 if (ch != ',')
                     return fail("expected ',' in list, got " + esc(ch));
 
                 ch = get_next_token();
+                if (failed) return Json();
                 (void)ch;
             }
             return data;
@@ -727,9 +769,14 @@ struct JsonParser final {
         return fail("expected value, got " + esc(ch));
     }
 };
-}//namespace {
 
 Json Json::parse(const string &in, string &err, JsonParse strategy) {
+    err.clear();
+    size_t bad_pos;
+    if (!valid_utf8(in, bad_pos)) {
+        err = "invalid UTF-8 at byte " + std::to_string(bad_pos);
+        return Json();
+    }
     JsonParser parser { in, 0, err, false, strategy };
     Json result = parser.parse_json(0);
 
@@ -748,13 +795,22 @@ vector<Json> Json::parse_multi(const string &in,
                                std::string::size_type &parser_stop_pos,
                                string &err,
                                JsonParse strategy) {
-    JsonParser parser { in, 0, err, false, strategy };
+    err.clear();
     parser_stop_pos = 0;
+    size_t bad_pos;
+    if (!valid_utf8(in, bad_pos)) {
+        err = "invalid UTF-8 at byte " + std::to_string(bad_pos);
+        return {};
+    }
+    JsonParser parser { in, 0, err, false, strategy };
     vector<Json> json_vec;
-    while (parser.i != in.size() && !parser.failed) {
-        json_vec.push_back(parser.parse_json(0));
+    parser.consume_garbage();
+    if (!parser.failed) parser_stop_pos = parser.i;
+    while (parser.i < in.size() && !parser.failed) {
+        Json value = parser.parse_json(0);
         if (parser.failed)
             break;
+        json_vec.push_back(std::move(value));
 
         // Check for another object
         parser.consume_garbage();

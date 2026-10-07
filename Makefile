@@ -66,6 +66,8 @@ TEST_VALIDATION := $(OBJDIR)/tests/test_validation
 TEST_SAVE := $(OBJDIR)/tests/test_save
 TEST_SOLVERS := $(OBJDIR)/tests/test_solvers
 TEST_GUIDANCE := $(OBJDIR)/tests/test_guidance
+TEST_JSON := $(OBJDIR)/tests/test_json
+TEST_UNIQUENESS := $(OBJDIR)/tests/test_uniqueness
 SOLVER_OBJS := $(filter $(OBJDIR)/source/solver_%.o,$(OBJS))
 
 .PHONY: all test clean rebuild
@@ -101,11 +103,21 @@ $(TEST_GUIDANCE): tests/test_guidance.cpp third_party/json11/json11.cpp $(wildca
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_guidance.cpp third_party/json11/json11.cpp -o $@
 
-test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_GUIDANCE)
+$(TEST_JSON): tests/test_json.cpp third_party/json11/json11.cpp third_party/json11/json11.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) tests/test_json.cpp third_party/json11/json11.cpp -o $@
+
+$(TEST_UNIQUENESS): tests/test_uniqueness.cpp $(SOLVER_OBJS) include/solver_api.hpp include/schedule_uniqueness.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) tests/test_uniqueness.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
+
+test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_GUIDANCE) $(TEST_JSON) $(TEST_UNIQUENESS)
 	$(TEST_VALIDATION)
 	$(TEST_SAVE)
 	$(TEST_SOLVERS)
 	$(TEST_GUIDANCE)
+	$(TEST_JSON)
+	$(TEST_UNIQUENESS)
 	python3 -m unittest discover -s tests -p 'test_*.py'
 
 # Compile .cpp -> .o

@@ -98,15 +98,14 @@ struct ModelBuilder {
 			if (ev.duration > 0) {
 				// Standard case: event occupies intervals [t, t+duration),
 				// last valid start is t = T - duration.
-				horizon = m.T - ev.duration + 1;
+				// An event longer than the horizon has no possible starts. It
+				// remains a valid optional event; requiring it makes the model
+				// infeasible through the ordinary occurrence constraints.
+				horizon = std::max(0, m.T - ev.duration + 1);
 			} else {
 				// duration == 0: instantaneous event at a boundary t,
 				// we allow t = 0..T (only duration zero events can start at t=T)
 				horizon = m.T + 1;
-			}
-			if (horizon < 0) {
-				err = "ModelBuilder::build_formulation_A(..):  event duration > simulation duration";
-				return m;
 			}
 			horizons[e] = horizon;
 			x_total += horizon;
