@@ -38,6 +38,10 @@ static double seconds_since(Clock::time_point start) {
 	return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
+static double rounded_seconds(double value) {
+	return std::round(value * 1000000.0) / 1000000.0;
+}
+
 static int nonnegative_integer(const std::string &text) {
 	int value = 0;
 	const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
@@ -225,34 +229,40 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
 
 // Uniqueness is an optional, independent analysis. The validated primary
 // result is saved before this runs; analysis errors cannot erase that result.
-static void report_uniqueness(const ProblemStatement &problem, const NeutralModel &model,
+static Json::object report_uniqueness(const ProblemStatement &problem, const NeutralModel &model,
                               const Solution &optimum, long long objective,
                               const EventTimeline &original, const SolveOptions &options,
                               int time_limit, ISolverBackend &backend) {
-    if (optimum.status != SolveStatus::Optimal) {
-        std::cout << "Uniqueness: not_checked (the primary optimum is not proved)\n";
-        return;
-    }
     const auto started = Clock::now();
+    auto report = [&](const char *status, const char *explanation = "",
+                      const EventTimeline *alternative = nullptr) {
+        const double elapsed = std::string(status) == "not_checked" ? 0.0 : seconds_since(started);
+        std::cout << "Uniqueness: " << status;
+        if (*explanation) std::cout << " (" << explanation << ")";
+        std::cout << "\nUniqueness seconds: " << elapsed << "\n";
+        Json::object result{{"status", status}, {"elapsed_seconds", rounded_seconds(elapsed)}};
+        if (alternative) result["alternative_event_timeline"] = alternative->to_json();
+        return result;
+    };
+    if (optimum.status != SolveStatus::Optimal) {
+        return report("not_checked", "the primary optimum is not proved");
+    }
     std::string error;
     NeutralModel check;
     if (!schedule_uniqueness::build_unique_check(model, optimum, objective, check, error)) {
-        std::cout << "Uniqueness: undetermined\n";
         std::cerr << "Uniqueness analysis error: " << error << "\n";
-        return;
+        return report("error");
     }
     bool has_decisions = false;
     for (const auto &row : model.maps.x_vars)
         for (const auto &variable : row) has_decisions |= variable.idx >= 0;
     if (!has_decisions) {
-        std::cout << "Uniqueness: unique (only the empty event schedule is possible)\n";
-        return;
+        return report("unique", "only the empty event schedule is possible");
     }
     SolveOptions analysis_options = options;
     analysis_options.time_limit_seconds = time_limit - seconds_since(started);
     if (analysis_options.time_limit_seconds <= 0) {
-        std::cout << "Uniqueness: undetermined (analysis budget exhausted)\n";
-        return;
+        return report("undetermined", "analysis budget exhausted");
     }
     Solution alternative;
     const bool solved = backend.Solve(check, analysis_options, alternative, error);
@@ -267,11 +277,11 @@ static void report_uniqueness(const ProblemStatement &problem, const NeutralMode
         outcome = schedule_uniqueness::Outcome::Error;
     }
     const bool failed = outcome == schedule_uniqueness::Outcome::Error;
-    std::cout << "Uniqueness: " << (failed ? "undetermined" : schedule_uniqueness::outcome_name(outcome))
-              << "\nUniqueness seconds: " << seconds_since(started) << "\n";
     if (!error.empty())
         std::cerr << (failed ? "Uniqueness analysis error: " : "Uniqueness analysis: ") << error << "\n";
-    if (outcome != schedule_uniqueness::Outcome::Multiple) return;
+    auto result = report(schedule_uniqueness::outcome_name(outcome), "",
+                         outcome == schedule_uniqueness::Outcome::Multiple ? &events : nullptr);
+    if (outcome != schedule_uniqueness::Outcome::Multiple) return result;
     std::set<std::pair<int, int>> before, after;
     for (size_t t = 0; t < original.starts.size(); ++t)
         for (int id : original.starts[t]) before.emplace(static_cast<int>(t), id);
@@ -282,6 +292,7 @@ static void report_uniqueness(const ProblemStatement &problem, const NeutralMode
         if (!after.count({time, id})) std::cout << "  remove t=" << time << ": start event " << id << "\n";
     for (const auto &[time, id] : after)
         if (!before.count({time, id})) std::cout << "  add    t=" << time << ": start event " << id << "\n";
+    return result;
 }
 
 // Install a complete result only after validation; never truncate the input first.
@@ -745,7 +756,6 @@ int main(int argc, char** argv) {
 	// CP-SAT also has an absolute-gap stop. HiGHS' native API exposes one too.
 	if (opts.backend == SolverBackend::CP_SAT || opts.backend == SolverBackend::HIGHS)
 		settings["absolute_gap"] = 0.0;
-	auto rounded_seconds = [](double value) { return std::round(value * 1000000.0) / 1000000.0; };
 	Json::object root_obj = root.object_items();
     if (!lock_path.empty() && !init.event_start_locks.empty()) {
         root_obj["event_start_locks"] = init.to_json()["event_start_locks"];
@@ -764,7 +774,8 @@ int main(int argc, char** argv) {
 		{"event_timeline", et.to_json()},
 		{"resource_timeline", rt.to_json()}
 	};
-	if (!save_result(problem_statement_path, original, pretty_dump(Json(root_obj), 0, 2) + "\n", err)) {
+	const std::string primary_result = pretty_dump(Json(root_obj), 0, 2) + "\n";
+	if (!save_result(problem_statement_path, original, primary_result, err)) {
 		std::cerr << "Status: error\n" << err << "\n";
 		return 1;
 	}
@@ -782,7 +793,28 @@ int main(int argc, char** argv) {
 			std::cout << "  t=" << t << ": start event " << id << "\n";
 	std::cout << "\nUpdated: " << problem_statement_path << " with validated solution\n";
     if (uniqueness_time_limit) {
-        report_uniqueness(init, model, sol, schedule_objective, et, opts, uniqueness_time_limit, *backend);
+        const auto analysis_started = Clock::now();
+        Json::object analysis;
+        try {
+            analysis = report_uniqueness(init, model, sol, schedule_objective, et, opts,
+                                         uniqueness_time_limit, *backend);
+        } catch (const std::exception &exception) {
+            const double elapsed = seconds_since(analysis_started);
+            analysis = {{"status", "error"}, {"elapsed_seconds", rounded_seconds(elapsed)}};
+            std::cout << "Uniqueness: error\nUniqueness seconds: " << elapsed << "\n";
+            std::cerr << "Uniqueness analysis error: " << exception.what() << "\n";
+        }
+        auto saved_solution = root_obj.at("solution").object_items();
+        saved_solution["uniqueness"] = std::move(analysis);
+        root_obj["solution"] = std::move(saved_solution);
+        err.clear();
+        if (!save_result(problem_statement_path, primary_result,
+                         pretty_dump(Json(root_obj), 0, 2) + "\n", err)) {
+            std::cerr << "Error: uniqueness report was not saved: " << err << "\n"
+                      << "The primary result was saved before uniqueness analysis.\n";
+            return 1;
+        }
+        std::cout << "Updated: " << problem_statement_path << " with uniqueness report\n";
     }
 	return 0;
 }

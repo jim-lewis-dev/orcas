@@ -35,7 +35,7 @@ int main() {
 			require(complete.complete && complete.horizon == 4 && complete.starts.size() == 2,
 					"saved schedule wrapper was not recognized");
 		}
-		for (const std::string &text : {
+		for (const std::string text : {
 			R"([{"event_id":7,"time":1.5}])", R"([{"event_id":true,"time":1}])",
 			R"([{"event_id":2147483648,"time":1}])", R"([{"event_id":7,"time":-1}])",
 			R"([{"event_id":7}])", R"([{"event_id":7,"time":1,"value":0}])",

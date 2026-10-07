@@ -69,6 +69,7 @@ saved `solution` has these fields:
 | `backend`, `solver_version` | Identify the solver that produced the result. |
 | `settings` | Record applied threads, seed, time limit, and gap stops. `null` threads/seed mean backend defaults; `null` time limit means unlimited. |
 | `timing_seconds` | Separate model build, backend solve, and independent check costs. |
+| `uniqueness` | Optional analysis of whether another event schedule has the same optimal utility; see below. |
 
 Relative gap stops are set to zero; CP-SAT and HiGHS also explicitly set their
 absolute gap stops to zero. Build time covers the neutral model; solve time
@@ -151,17 +152,45 @@ the original event/start decisions. Existing locks remain in force.
   attains the optimum under these requirements.
 - `multiple`: another validated schedule attains the same optimum. The terminal
   lists its added and removed starts.
-- `undetermined`: the check timed out or the backend could not establish an answer.
-  Any backend error is reported separately; the saved primary solution is retained.
-- `not_checked`: the primary run did not prove optimality.
+- `undetermined`: the check ended without finding an alternative or proving
+  there is none, for example because its time budget ran out.
+- `not_checked`: uniqueness was requested, but the primary run did not prove
+  optimality, so the check was skipped.
+- `error`: the analysis failed, its model was rejected, or its returned schedule
+  failed validation. This is distinct from an unfinished search. Details are
+  printed to stderr; the validated primary solution is retained.
 
 Auxiliary variable changes do not make a schedule different. A one-tick shift of
 an event does. This finds one alternative, without enumerating all schedules or
 optimizing how similar the alternative is. The bundled GLPK adapter may report
 an error rather than proven infeasibility; that cannot establish uniqueness.
 
-Uniqueness and its alternative are currently terminal reports. Saved result
-fields remain unchanged pending a decision on persistent analysis output.
+When requested, the completed report is saved as `solution.uniqueness`:
+
+| Field | Meaning |
+|---|---|
+| `status` | One of the five analysis outcomes above. `solution.status` still describes the primary solve: `optimal` or `feasible`. |
+| `elapsed_seconds` | Actual time spent building, solving, and validating the uniqueness check, rounded to microseconds; zero for `not_checked`. |
+| `alternative_event_timeline` | Present only for `multiple`: one different, independently validated schedule with exactly the same optimal utility, in the same format as `solution.event_timeline`. |
+
+For example, if an event can start at tick 2 or tick 3 for the same optimal
+utility, the primary timeline records one choice and the alternative records
+the other. It is evidence of non-uniqueness, not a replacement for the selected
+schedule. Its objective and resource timeline are not duplicated: the objective
+is unchanged and resource levels can be replayed from its starts.
+
+The uniqueness budget is a command-line control and is not stored. The existing
+`solution.settings.time_limit_seconds` applies only to the primary solve; it
+records that solve's stopping limit, separately from its actual runtime.
+
+The primary result is saved before analysis. Adding the report rechecks the file
+contents before a second atomic replacement and aborts on detected edits. A backend
+analysis failure records `uniqueness.status: "error"` without invalidating the
+primary result or changing its success exit code. A failure to save the report
+returns nonzero. If interrupted before the second save, the primary result
+remains without a report. Without the flag, `uniqueness` is omitted, including
+when replacing a result from an earlier run that requested it. An absent report
+therefore makes no uniqueness claim.
 
 ## Input validation
 

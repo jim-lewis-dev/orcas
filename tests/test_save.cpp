@@ -14,6 +14,15 @@ namespace {
 bool corrupt_assignment = false;
 std::optional<std::filesystem::path> edit_during_solve;
 std::string edited_input;
+SolveStatus primary_status = SolveStatus::Feasible;
+SolveStatus check_status = SolveStatus::Unknown;
+bool check_ok = true;
+bool throw_during_check = false;
+bool corrupt_alternative = false;
+bool edit_only_during_check = false;
+int fault_backend_calls = 0;
+std::optional<std::filesystem::path> inspect_saved_primary;
+std::string primary_saved_before_check;
 
 void require(bool condition, const std::string &message) {
 	if (!condition) throw std::runtime_error(message);
@@ -33,15 +42,22 @@ std::string get(const std::filesystem::path &path) {
 
 class FaultBackend : public ISolverBackend {
 public:
-	bool Solve(const NeutralModel &model, const SolveOptions &, Solution &sol, std::string &) override {
+	bool Solve(const NeutralModel &model, const SolveOptions &, Solution &sol, std::string &err) override {
+		const bool secondary = ++fault_backend_calls > 1;
+		if (secondary && inspect_saved_primary) primary_saved_before_check = get(*inspect_saved_primary);
+		if (secondary && throw_during_check) throw std::runtime_error("injected uniqueness exception");
 		// The small fixture permits an empty schedule and has zero initial resource levels.
-		sol.status = SolveStatus::Feasible;
+		sol = Solution{};
+		sol.status = secondary ? check_status : primary_status;
 		sol.var_values.assign(model.var_bounds.size(), 0);
 		sol.objective_value = 0;
 		sol.solver_version = "save-test backend";
-		if (corrupt_assignment) sol.var_values.at(model.maps.x_vars.at(0).at(0).idx) = 2;
-		if (edit_during_solve) put(*edit_during_solve, edited_input);
-		return true;
+		if (secondary && sol.has_solution())
+			sol.var_values.at(model.maps.x_vars.at(0).at(0).idx) = corrupt_alternative ? 2 : 1;
+		if (!secondary && corrupt_assignment) sol.var_values.at(model.maps.x_vars.at(0).at(0).idx) = 2;
+		if (edit_during_solve && (!edit_only_during_check || secondary)) put(*edit_during_solve, edited_input);
+		if (secondary && !check_ok) err = "injected uniqueness backend failure";
+		return !secondary || check_ok;
 	}
 };
 
@@ -51,6 +67,8 @@ struct Run {
 };
 
 Run run_cli(const std::filesystem::path &input, bool uniqueness = false) {
+	fault_backend_calls = 0;
+	primary_saved_before_check.clear();
 	std::vector<std::string> arguments{"orcas", input.string(), "--threads", "1"};
 	if (uniqueness) { arguments.push_back("--uniqueness-time-limit"); arguments.push_back("1"); }
 	std::vector<char *> argv;
@@ -77,6 +95,91 @@ const std::string fixture = R"({
   "initial_resource_levels": {"1": 0},
   "solution": {"note": "keep these original bytes if the new result fails"}
 })";
+
+Json saved_json(const std::filesystem::path &path) {
+	std::string err;
+	auto value = Json::parse(get(path), err);
+	require(err.empty(), "saved result is not valid JSON: " + err);
+	return value;
+}
+
+void uniqueness_save_checks(const std::filesystem::path &input) {
+	// Zero utility makes the injected empty primary a real optimum, with a
+	// distinct one-start schedule also optimal. Inject secondary outcomes to
+	// exercise persistence independently of real solver search behavior.
+	std::string parse_error;
+	auto object = Json::parse(fixture, parse_error).object_items();
+	require(parse_error.empty(), "uniqueness test fixture is invalid JSON");
+	auto event = object.at("event_dictionary")["events"][0].object_items();
+	event["utility"] = 0;
+	object["event_dictionary"] = Json::object{{"events",Json::array{event}}};
+	const std::string zero_utility_fixture = Json(object).dump();
+	primary_status = SolveStatus::Optimal;
+	inspect_saved_primary = input;
+	auto run_check = [&](SolveStatus status, bool ok, const std::string &expected) {
+		check_status = status;
+		check_ok = ok;
+		put(input, zero_utility_fixture);
+		const auto run = run_cli(input, true);
+		require(run.code == 0, "uniqueness analysis lost the valid primary: " + run.error);
+		require(fault_backend_calls == 2, "uniqueness check did not perform one secondary solve");
+		const auto saved = saved_json(input);
+		const auto &solution = saved["solution"];
+		const auto &report = solution["uniqueness"];
+		require(solution["status"].string_value() == "optimal" && solution["objective"].number_value() == 0,
+				"uniqueness outcome changed the primary status or objective");
+		require(solution["event_timeline"]["starts"] == Json::array{Json::array{},Json::array{}},
+				"uniqueness outcome replaced the primary schedule");
+		require(report["status"].string_value() == expected,
+				"wrong saved uniqueness status: expected " + expected + ", got " + report.dump());
+		require(report["elapsed_seconds"].is_number() && report["elapsed_seconds"].number_value() >= 0,
+				"saved uniqueness report lacks elapsed time");
+		require(run.output.find("Uniqueness: " + expected) != std::string::npos,
+				"console uniqueness status differs from the saved report");
+		std::string err;
+		const auto prior = Json::parse(primary_saved_before_check, err);
+		require(err.empty() && prior["solution"]["status"].string_value() == "optimal" &&
+				prior["solution"]["event_timeline"] == solution["event_timeline"],
+				"primary result was not safely saved before optional analysis");
+		if (expected == "multiple") {
+			require(report["alternative_event_timeline"]["starts"] ==
+					Json::array{Json::array{1},Json::array{}}, "validated alternative schedule was not persisted");
+		} else {
+			require(!report.object_items().count("alternative_event_timeline"),
+					"non-multiple uniqueness report included an alternative schedule");
+		}
+	};
+	run_check(SolveStatus::Unknown, true, "undetermined");
+	run_check(SolveStatus::Error, false, "error");
+	run_check(SolveStatus::InvalidModel, true, "error");
+	run_check(SolveStatus::Infeasible, true, "unique");
+	run_check(SolveStatus::Feasible, true, "multiple");
+	corrupt_alternative = true;
+	run_check(SolveStatus::Feasible, true, "error");
+	corrupt_alternative = false;
+	throw_during_check = true;
+	run_check(SolveStatus::Unknown, true, "error");
+	throw_during_check = false;
+
+	// A writer arriving after the primary save still owns its exact bytes.
+	put(input, zero_utility_fixture);
+	check_status = SolveStatus::Unknown;
+	check_ok = true;
+	edit_during_solve = input;
+	edit_only_during_check = true;
+	edited_input = zero_utility_fixture + "\n\n";
+	const auto edited = run_cli(input, true);
+	require(edited.code != 0, "concurrent edit during uniqueness returned success");
+	require(fault_backend_calls == 2 && !primary_saved_before_check.empty(),
+			"concurrent edit test did not reach the optional check after primary save");
+	require(get(input) == edited_input, "uniqueness report overwrote a concurrent edit");
+	require(edited.error.find("input changed") != std::string::npos,
+			"uniqueness save conflict was not explicitly reported");
+	edit_during_solve.reset();
+	edit_only_during_check = false;
+	inspect_saved_primary.reset();
+	primary_status = SolveStatus::Feasible;
+}
 
 // Control the two solve stages independently. This verifies the provenance of
 // a proof/bound and recovery behavior without relying on solver timing luck.
@@ -249,6 +352,7 @@ int main() {
 		require(parse_error.empty(), "accepted result produced malformed JSON");
 		require(saved["solution"]["status"].string_value() == "feasible", "result status was not saved");
 		require(saved["solution"]["event_timeline"].is_object(), "validated schedule was not saved");
+		require(!saved["solution"].object_items().count("uniqueness"), "unrequested uniqueness report was saved");
 		struct stat permissions{};
 		require(::stat(input.c_str(), &permissions) == 0 && (permissions.st_mode & 0777) == 0640,
 				"saving changed the input permissions");
@@ -259,6 +363,13 @@ int main() {
         require(unproved.code == 0 && unproved.output.find("Uniqueness: not_checked") != std::string::npos,
                 "an unproved primary solution received a uniqueness claim");
         require(get(input) != fixture, "skipped uniqueness prevented saving the validated primary result");
+		const auto skipped = saved_json(input)["solution"]["uniqueness"];
+		require(skipped["status"].string_value() == "not_checked" && skipped["elapsed_seconds"].is_number() &&
+				skipped["elapsed_seconds"].number_value() == 0 &&
+				!skipped.object_items().count("alternative_event_timeline") && fault_backend_calls == 1,
+				"requested but unproved uniqueness was not saved as not_checked with zero elapsed time");
+		uniqueness_save_checks(input);
+		no_temporary_files(folder);
 
 		const auto link = folder / "problem-link.json";
 		std::filesystem::create_symlink(input, link);
