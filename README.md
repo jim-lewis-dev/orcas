@@ -192,6 +192,43 @@ remains without a report. Without the flag, `uniqueness` is omitted, including
 when replacing a result from an earlier run that requested it. An absent report
 therefore makes no uniqueness claim.
 
+## WAVE: discover worthwhile changes
+
+WAVE compares a freshly solved original model with experiments you specify. It
+accepts an ORCAS model in Echo or JSON and a separate JSON study describing the
+alternatives to test. Both input files remain unchanged.
+
+```bash
+python3 wave.py problems/wave/model.echo problems/wave/study.json --preview
+python3 wave.py problems/wave/model.echo problems/wave/study.json \
+  --threads 1 -o build/wave.json
+```
+
+Here `model.echo` defines the resources, events, and requirements; `study.json`
+defines the experiments; `build/wave.json` receives their results. `--preview`
+validates the inputs and lists the exact planned changes without solving.
+Normal runs show the case count and progress as each case starts and finishes.
+
+The study has an `experiment` list. An entry such as
+`{"resource_id": 1, "initial_levels": [1, 2, 4]}` tests three separate starting
+levels. An event/resource entry with `resource_use_profiles` tests complete
+replacement profiles. Explicit `combine` pairs test every pairing of two named
+experiments. `event_alternatives` keeps an event's duration and complete
+resource-use map together as one proposed design.
+
+The supplied model starts with two resources at 3 units each and earns **10**.
+Increasing either resource alone adds nothing; increasing both to 4 unlocks
+**25**. Reducing both to 2 retains **10**. WAVE reports utility bounds, nearest
+tested improvements, target attainment, and value-preserving reductions.
+Unfinished solves retain their uncertainty; unstarted cases are `not_run`.
+
+Defaults are five seconds per case, 60 seconds for the study, and a 200-case
+limit. Use `--time-limit`, `--budget`, and `--max-cases` to change them.
+`--save-scenarios NEW_DIRECTORY` keeps models and results for ORCAS or Sonar.
+[The WAVE guide](docs/wave_design.md) walks through independent experiments,
+combinations, complete event alternatives, every field, and the comparison
+limits. Its four runnable studies cover all supported changes.
+
 ## Input validation
 
 Core JSON and Echo JSON import share the same model schema. Unknown fields,
@@ -418,16 +455,15 @@ make test
 ```
 
 Tests cover independent schedule validation, save refusal and concurrent edits,
-the five solver adapters, Echo conversion and errors, headless Sonar rendering,
+the five solver adapters, Echo conversion and errors, WAVE experiments and bounds, headless Sonar rendering,
 update/export workflows, and nine focused generator cases (counts, rewards,
 entries, endpoints, invalid inputs, and overflow). Sonar tests require Matplotlib.
 [The six interval fixtures](tests/AI/README.md) document four optimal results and
 two expected input rejections. They are useful fixtures, not an automated full
 pipeline suite.
 
-Next priorities: [WAVE scenario analysis](docs/wave_design.md) and native concurrent
-copies of an event. The WAVE document is a proposal for discussion, not an
-implemented command.
+Next priorities: adaptive WAVE experiments and separate stress/recovery analysis
+for existing plans. Concurrent copies of an event remain a possible core extension.
 Simultaneous resource effects still use net changes at each boundary; the model
 and validator both merge touching forbidden windows. Exact final levels may be
 combined with compatible broader final minimum/maximum bounds.

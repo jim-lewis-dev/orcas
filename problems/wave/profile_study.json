@@ -1,0 +1,23 @@
+{
+  "experiment": [
+    {
+      "name": "Premium R profile",
+      "event_id": 2,
+      "resource_id": 1,
+      "resource_use_profiles": [
+        [-2, 0, 0],
+        [-3, 0, 0]
+      ]
+    },
+    {
+      "name": "Premium S profile",
+      "event_id": 2,
+      "resource_id": 2,
+      "resource_use_profiles": [
+        [-2, 0, 0],
+        [-3, 0, 0]
+      ]
+    }
+  ],
+  "target": 25
+}

@@ -1,0 +1,112 @@
+{
+  "experiment": [
+    {
+      "name": "R minimum",
+      "resource_id": 1,
+      "minimum_levels": [1, 2]
+    },
+    {
+      "name": "R maximum",
+      "resource_id": 1,
+      "maximum_levels": [3]
+    },
+    {
+      "name": "R final reserve",
+      "resource_id": 1,
+      "final_minimum_levels": [1, 2]
+    },
+    {
+      "name": "R final ceiling",
+      "resource_id": 1,
+      "final_maximum_levels": [0]
+    },
+    {
+      "name": "R exact remainder",
+      "resource_id": 1,
+      "final_levels": [1]
+    },
+    {
+      "name": "One tick",
+      "simulation_durations": [1]
+    },
+    {
+      "name": "Required premium",
+      "event_id": 2,
+      "minimum_occurrences": [1]
+    },
+    {
+      "name": "Basic limit",
+      "event_id": 1,
+      "maximum_occurrences": [0, null]
+    },
+    {
+      "name": "Premium R use",
+      "event_id": 2,
+      "resource_id": 1,
+      "offset": 0,
+      "resource_deltas": [-2]
+    },
+    {
+      "name": "Premium S profile",
+      "event_id": 2,
+      "resource_id": 2,
+      "resource_use_profiles": [
+        [-2, 0, 0]
+      ]
+    },
+    {
+      "name": "Production window",
+      "event_id": 1,
+      "forbidden_intervals": [
+        [
+          [0, 3]
+        ],
+        [
+          [0, 4]
+        ]
+      ]
+    },
+    {
+      "name": "Basic commitment",
+      "event_id": 1,
+      "locked_starts": [
+        [0]
+      ]
+    },
+    {
+      "name": "Basic prerequisite",
+      "event_id": 1,
+      "dependencies": [
+        [
+          {
+            "antecedent": 2
+          }
+        ]
+      ]
+    },
+    {
+      "name": "Faster premium",
+      "event_id": 2,
+      "event_alternatives": [
+        {
+          "duration": 1,
+          "resource_use": {
+            "1": [-4, 0],
+            "2": [-4, 0]
+          }
+        }
+      ]
+    }
+  ],
+  "combine": [
+    [
+      "Basic limit",
+      "Basic commitment"
+    ],
+    [
+      "Premium R use",
+      "Premium S profile"
+    ]
+  ],
+  "target": 10
+}

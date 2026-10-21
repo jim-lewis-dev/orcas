@@ -1,0 +1,21 @@
+{
+  "experiment": [
+    {
+      "name": "R stock",
+      "resource_id": 1,
+      "initial_levels": [1, 2, 4]
+    },
+    {
+      "name": "S stock",
+      "resource_id": 2,
+      "initial_levels": [1, 2, 4]
+    }
+  ],
+  "combine": [
+    [
+      "R stock",
+      "S stock"
+    ]
+  ],
+  "target": 25
+}

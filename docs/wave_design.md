@@ -1,146 +1,429 @@
-# WAVE: decision analysis around ORCAS
+# WAVE: discover worthwhile changes
 
-This is a proposal for discussion. WAVE is not implemented by this patch.
+WAVE asks how changing an ORCAS model affects the utility we can achieve. It
+solves the original model, then solves copies containing the changes you
+request. Every case starts from the original model. Changes never accumulate
+from one experiment to the next.
 
-ORCAS chooses a schedule for stated requirements. WAVE would explore changes to
-those requirements and explain which changes are worth making. The first useful
-deliverable is a comparison table and selected schedule comparisons; the analysis
-should remain usable without a graphical interface.
+## The files and the command
 
-## Questions it should answer
+```bash
+make -j2
+python3 wave.py problems/wave/model.echo problems/wave/study.json --preview
+python3 wave.py problems/wave/model.echo problems/wave/study.json \
+  --threads 1 -o build/wave.json
+```
 
-| Analysis | Decision it supports |
+| File | Purpose |
 |---|---|
-| Marginal gains and losses | What does changing one resource initial/min/max level, event delta, or horizon tick buy or cost? |
-| Thresholds | How far must a parameter change before achievable utility increases? |
-| Interactions | Which pair of changes unlocks value neither delivers alone? |
-| Target seeking | What combinations of changes can reach a specified score? |
-| Resource/time reductions | How far can initial levels, maximum bounds, or horizon be reduced while retaining a chosen utility floor? |
-| Tradeoffs | Which changes remain worthwhile across resource levels, horizon, declared costs, and utility? |
-| Stress and recovery | Does this plan remain valid with lower initial levels, tighter bounds, or delayed starts, and what can replanning recover? |
+| `model.echo` or `model.json` | The original resources, events, and requirements. The supplied files describe the same model. |
+| `study.json` | The alternatives WAVE should investigate. This is a separate schema from an ORCAS model. |
+| `build/wave.json` | The optional output report: results, utility comparisons, and findings. |
 
-Start with a baseline and plus/minus-one sweeps. Extend promising dimensions
-around score jumps, then test selected pairs. A discrete scheduling problem can
-have long flat regions and abrupt jumps: zero local gain does not establish that
-a resource change is useless. A resource reaching its bound also does not by
-itself establish that relaxing that bound would improve utility. Gains and losses
-are not necessarily symmetric: adding one unit may do nothing while removing one
-loses an entire useful event.
+The model and study are read-only. A model may be ordinary ORCAS JSON or Echo;
+the study is JSON. Any solution saved inside the model is ignored: WAVE solves
+the baseline afresh. The ordinary ORCAS model format is unchanged.
 
-Example: resources R and S each start at 1, have minimum 0 and maximum 5. One
-optional event consumes 2 units of each at its start and earns utility 10; it can
-occur at most once and fits inside the horizon. Baseline utility is 0. Raising
-R's initial level alone to 2 still earns 0; raising S alone also earns 0. Raising
-both permits utility 10.
-This is complementarity: the joint gain exceeds the sum of the individual gains.
-With S already at 2, R's initial level has a threshold at 2. The conclusion comes
-from feasible schedules and objective bounds, not merely from seeing a low level
-in a resource plot.
+`--preview` validates the original model and study structure, then lists the
+exact planned changes and case count without launching the solver. The changed
+models receive native model validation when their cases run. It does not write a report or scenario
+files; combining it with `-o` or `--save-scenarios` is an error. Normal runs show
+the plan count, progress for each case, and a final comparison table. `-o`
+additionally saves the JSON report.
 
-Target seeking should return alternative ways to achieve the target. It needs
-declared costs before calling one change cheaper than another. For example, two
-tested scenarios might reach the same target with either two additional units of
-R's initial level or three additional horizon ticks. Neither dominates on those
-two measures, and their units have no inherent exchange rate. Without costs,
-show the non-dominated choices: no other tested choice does at least as well on
-every declared measure and strictly better on one. A frontier is provisional
-where objective bounds still overlap. Findings within explored scenarios are not
-proofs that no better combination exists anywhere in the allowed search space.
+Use `--save-scenarios NEW_DIRECTORY` to retain the individual models and
+results for inspection with ORCAS or Sonar. The directory must be new or empty.
+It contains `baseline.json` and numbered case files. Cases with a validated
+schedule include a saved solution; infeasible or invalid cases have no schedule
+to display. Cases that never start are not exported.
 
-Also search in reverse: which reduced initial levels, tighter maximum bounds, or
-shorter horizons still attain the current proven optimum or a chosen utility
-floor? This identifies requirements that can be reduced without sacrificing the
-stated outcome. If the baseline is only feasible, call its score a retained floor,
-not an optimum. Joint reductions may compete, so show a frontier rather than
-assuming independently safe reductions remain safe together. Report parameter
-reductions directly; monetary savings require declared costs.
+## The original model
 
-## Use ORCAS's actual model dimensions
+All examples in this guide use [model.echo](../problems/wave/model.echo), also
+provided as [model.json](../problems/wave/model.json).
 
-A dimension needs a name, units, allowed values, and an explicit model change.
-Initial levels, bounds, and event deltas are independent inputs. WAVE should not
-silently change one when asked to change another. A declared combined experiment
-may change several, but must explain the combination.
+There are two resources, R (ID 1) and S (ID 2). Each initially has 3 units and
+must remain between 0 and 5. The horizon is 4 time steps.
 
-| Dimension | Meaning, with all other inputs fixed |
+| Event | ID | Duration | R profile | S profile | Utility | Maximum occurrences |
+|---|---:|---:|---|---|---:|---:|
+| Basic product | 1 | 1 | `[-2, 0]` | `[-2, 0]` | 10 | 1 |
+| Premium product | 2 | 2 | `[-4, 0, 0]` | `[-4, 0, 0]` | 25 | 1 |
+
+A profile contains **changes in resource level** at offsets from each event
+start. Negative numbers consume the resource; positive numbers add it.
+
+| Profile for a duration-two event | At start | One step after start | At completion |
+|---|---:|---:|---:|
+| `[-4, 0, 0]` | Consume 4 | No change | No change |
+| `[-2, 0, 1]` | Consume 2 | No change | Return 1 |
+
+A profile has `duration + 1` entries, including the start and completion
+boundaries. The chosen profile applies to every occurrence of that event in
+that case. It is not a list of experiments. ORCAS continues to combine the
+resource effects that occur at the same boundary using its usual rules.
+
+The original model earns **10**: it can run the basic event once. Its initial
+resources cannot support the premium event.
+
+## 1. Independent experiments
+
+A study has an `experiment` array. Each entry identifies a target and supplies
+exactly one field containing alternatives. For example:
+
+```json
+{
+  "experiment": [
+    {"resource_id": 1, "initial_levels": [1, 2, 4]}
+  ]
+}
+```
+
+This requests four cases: the original, then starting R at 1, 2, and 4.
+Each value is an absolute replacement. Starting S remains 3, resource bounds
+remain 0–5, and event definitions remain as written in the original model.
+The resulting optimal utilities are 10, 0, 10, and 10 respectively.
+
+For event/resource experiments, supply complete replacement profiles.
+[profile_study.json](../problems/wave/profile_study.json) contains:
+
+```json
+{
+  "experiment": [
+    {
+      "name": "Premium R profile",
+      "event_id": 2,
+      "resource_id": 1,
+      "resource_use_profiles": [[-2, 0, 0], [-3, 0, 0]]
+    },
+    {
+      "name": "Premium S profile",
+      "event_id": 2,
+      "resource_id": 2,
+      "resource_use_profiles": [[-2, 0, 0], [-3, 0, 0]]
+    }
+  ],
+  "target": 25
+}
+```
+
+There are five cases: one baseline and four individual alternatives. Changing
+R's profile keeps S's original consumption of 4. Changing S's profile keeps
+R's original consumption of 4. Every case therefore still earns 10.
+
+The outer array under `resource_use_profiles` is the list of alternatives.
+**Each inner array is one alternative**, containing all the time-relative
+resource changes for that resource. The two experiments are independent by
+default. There is no pairing by matching array positions.
+
+## 2. Explicit combinations
+
+Add `combine` when any pairing of two experiments' alternatives is meaningful.
+Each pair refers to two explicitly supplied experiment names. For the profile
+study above, adding this field alongside `experiment` and `target` requests
+all four joint changes:
+
+```json
+"combine": [["Premium R profile", "Premium S profile"]]
+```
+
+| Premium R consumption | Premium S consumption | Optimal utility |
+|---:|---:|---:|
+| 2 | 2 | 25 |
+| 2 | 3 | 25 |
+| 3 | 2 | 25 |
+| 3 | 3 | 25 |
+
+The study now has **nine cases**: one baseline, four individual alternatives,
+and four combinations. The individual cases remain because they let WAVE
+measure what the combination achieves beyond the individual changes.
+
+The runnable [study.json](../problems/wave/study.json) uses the same principle
+for starting levels:
+
+```json
+{
+  "experiment": [
+    {"name": "R stock", "resource_id": 1, "initial_levels": [1, 2, 4]},
+    {"name": "S stock", "resource_id": 2, "initial_levels": [1, 2, 4]}
+  ],
+  "combine": [["R stock", "S stock"]],
+  "target": 25
+}
+```
+
+This requests **16 cases**: one baseline, six individual alternatives, and
+nine combinations.
+
+| Change | Optimal utility | Meaning |
+|---|---:|---|
+| Baseline: R=3, S=3 | 10 | One basic event fits. |
+| R=2, S=3; or R=3, S=2 | 10 | Either tested initial-level reduction retains the score. |
+| R=2, S=2 | 10 | These reductions also work together. |
+| Either initial level reduced to 1 | 0 | Neither event can run. |
+| Only R=4 or only S=4 | 10 | More of one resource alone adds no value. |
+| R=4, S=4 | 25 | Increasing both makes the premium event possible. |
+
+A zero gain from an individual change does not imply that the change is
+worthless in combination. Conversely, reductions that work individually may
+fail together. WAVE tests only the combinations explicitly requested.
+
+## 3. Complete event alternatives
+
+Sometimes two resource profiles belong to the same event design. For example,
+one design consumes R=2/S=3 and another consumes R=3/S=2. We want those two
+designs tested as supplied. A combination study would additionally invent
+R=2/S=2 and R=3/S=3.
+
+Use `event_alternatives` to keep each duration and complete resource-use map
+together. [event_study.json](../problems/wave/event_study.json) contains:
+
+```json
+{
+  "experiment": [
+    {
+      "event_id": 2,
+      "event_alternatives": [
+        {
+          "duration": 2,
+          "resource_use": {"1": [-2, 0, 0], "2": [-3, 0, 0]}
+        },
+        {
+          "duration": 2,
+          "resource_use": {"1": [-3, 0, 0], "2": [-2, 0, 0]}
+        }
+      ]
+    }
+  ],
+  "target": 25
+}
+```
+
+This requests **three cases**: the baseline earns 10, and either complete
+alternative earns 25. WAVE does not mix profiles between alternatives.
+
+Every alternative must supply `duration` and the **complete** `resource_use`
+map. A resource omitted from that map has no effect from the event in that
+alternative; its original profile is removed. An empty map removes all resource
+effects. Each provided profile must fit the alternative's duration. WAVE does
+not stretch, truncate, or interpolate profiles. The event's ID, utility, and
+other settings come from the original model.
+
+An event-alternative experiment can have a `name` and appear in `combine`, just
+like a starting-level experiment. Each selected event alternative remains one
+package while it is combined with each alternative from the other experiment.
+
+## Field reference
+
+| Study field | Meaning |
 |---|---|
-| Resource initial level | Change the starting level; this does not change its minimum or maximum. A higher initial level can help a lower-bound constraint but conflict with an upper bound or exact final level. |
-| Resource minimum | Change the lowest permitted level at every boundary. Lowering it relaxes the envelope; raising it tightens it. It does not add initial units. |
-| Resource maximum | Change the highest permitted level at every boundary. Raising it relaxes the envelope; it does not fill the resource. |
-| Event resource delta/profile | Change signed integer additions or removals at specified offsets. Deltas change levels; they are not samples of the level itself. A change may help one bound while hurting another or a terminal requirement. |
-| Event duration | Change when an event finishes and how long it prevents overlap with itself. Supply each affected resource profile explicitly at the new length `duration + 1`, including its completion delta. |
-| Simulation horizon | Change how many ticks may be scheduled, preserving the tick unit and event durations. This is distinct from changing time resolution or allowing more solver time. |
+| `experiment` | Required array of experiments. An empty array requests the baseline only. |
+| `combine` | Optional list of pairs of explicitly named experiments. Each pair tests every pairing of their nonbaseline alternatives, in addition to the individual cases. |
+| `target` | Optional integer utility to ask whether each case can achieve. |
+| `utility_floor` | Optional integer utility to preserve. Defaults to the baseline's validated score, when available. |
 
-Duration experiments require a stated profile policy: for example, move a
-completion delta to the new completion boundary while keeping specified interior
-deltas, or supply an entirely new profile. Never silently interpolate, truncate,
-append zeros, or assume that total resource effect stays constant. Changing
-duration can also change whether windows, dependencies, and locked starts fit.
+`target` and `utility_floor` classify results; they do not add constraints to
+the model. They can differ: aim for 25 while checking which reductions retain
+10, for example.
 
-Horizon experiments need a calendar policy. A reasonable first default keeps
-calendar times absolute and intersects forbidden intervals with the new horizon;
-it does not scale or invent repeated windows. Locks and final requirements stay
-in force. A commitment that no longer fits is reported under ORCAS's existing
-invalid/infeasible rules. Changing the horizon does not shift event windows;
-extending a calendar pattern needs an explicit transformation.
+Each experiment has optional `name`, the selectors below, and **exactly one**
+alternatives field. A name is a nonempty, unique label used in reports and in
+`combine`. Unnamed experiments receive readable labels automatically, but
+`combine` must refer to names you supplied. IDs refer to the original model.
+There are no `kind` or generic `values` fields.
 
-Final exact/min/max levels, forbidden windows, occurrence limits, dependencies,
-batches, and start locks are additional constraint dimensions. They can be useful
-experiments, but relaxing a required final reserve or prerequisite is a change to
-the requirements, not a gain from additional resource units. An event ID still
-cannot overlap itself; raising a resource maximum does not relax that rule.
+| Alternatives field | Selectors | One alternative replaces |
+|---|---|---|
+| `initial_levels` | `resource_id` | One initial resource level. |
+| `minimum_levels` | `resource_id` | One minimum resource level, enforced throughout the schedule. |
+| `maximum_levels` | `resource_id` | One maximum resource level, enforced throughout the schedule. |
+| `final_minimum_levels` | `resource_id` | One minimum final resource level. |
+| `final_maximum_levels` | `resource_id` | One maximum final resource level. |
+| `final_levels` | `resource_id` | One exact final resource level. |
+| `simulation_durations` | None | The overall horizon, preserving the time unit. |
+| `minimum_occurrences` | `event_id` or `event_ids` | One minimum event count, or a minimum total across an event set. |
+| `maximum_occurrences` | `event_id` or `event_ids` | One maximum event count, or a maximum total across an event set. |
+| `resource_use_profiles` | `event_id`, `resource_id` | That resource's complete event profile. |
+| `event_alternatives` | `event_id` | An object with the event's duration and complete resource-use map. |
+| `forbidden_intervals` | `event_id` | The event's complete list of forbidden absolute intervals. |
+| `dependencies` | `event_id` | The dependent event's complete list of prerequisite rules. |
+| `locked_starts` | `event_id` | The event's complete list of required absolute start times. |
+| `resource_deltas` | `event_id`, `resource_id`, `offset` | One signed delta at an event-relative offset in an existing profile. Advanced alternative to replacing the entire profile. |
 
-Utility and utility caps are optional scoring dimensions. Their changes answer
-which schedules a different value system favors. Use a common reference scoring
-policy, including its caps, before comparing their schedules with resource
-experiments; a larger scoring scale is not evidence of additional achieved value.
+All alternatives are explicit arrays. WAVE does not silently generate one-less
+and one-more values. An empty alternatives array requests no changes for that
+experiment. An alternative equal to the original setting adds no case because
+the baseline already covers it; duplicate alternatives within an experiment
+are rejected. An empty list *inside* the alternatives array is itself a
+replacement value where the field accepts lists.
 
-## Keep comparisons truthful
+For example, these are individual entries that can appear in `experiment`:
 
-For maximization, a validated feasible score is a lower bound on the optimum;
-the solver's best bound is an upper bound. If baseline bounds are `[L0,U0]` and
-scenario bounds are `[L1,U1]`, the change in optimal score is within
-`[L1-U0, U1-L0]`. Exact optima make this interval a single value. Missing bounds
-remain unknown. Infeasible, invalid, and unfinished scenarios are distinct.
+```json
+[
+  {"event_id": 1, "minimum_occurrences": [0, 1, 2]},
+  {"event_id": 1, "maximum_occurrences": [0, 1, 2]},
+  {"event_id": 1, "locked_starts": [[0], [2], []]},
+  {"event_id": 1, "forbidden_intervals": [[[0, 3]], [[0, 4]], []]},
+  {"event_id": 1, "dependencies": [[{"antecedent": 2}], []]},
+  {"event_id": 2, "resource_id": 1, "offset": 0, "resource_deltas": [-3, -2]}
+]
+```
 
-A validated score at or above a target proves the target attainable in that
-scenario. An upper bound below it proves unattainability there. A timeout proves
-neither. Binary search requires a monotone transformation: increasing a resource
-maximum or decreasing its minimum with all other inputs fixed relaxes constraints;
-changing initial levels or duration is not automatically a relaxation.
+- `minimum_occurrences: [0, 1, 2]` separately tests a minimum of zero, one,
+  or two starts. `maximum_occurrences` separately tests each upper limit;
+  a maximum of zero forbids the event.
+- `locked_starts: [[0], [2], []]` separately requires a start at 0, requires
+  a start at 2, or clears this event's locks. Locks permit additional starts.
+- Each candidate under `forbidden_intervals` is a complete list of intervals.
+  Each candidate under `dependencies` is a complete list of prerequisite rules.
+  `[]` clears the selected event's list.
+- `resource_deltas: [-3, -2]` separately replaces the specified offset with
+  -3 or -2. Other offsets and resources retain their original effects. Use
+  `resource_use_profiles` to add a previously absent resource profile.
 
-Interactions also need uncertainty bounds. With optima `f00`, `f10`, `f01`, and
-`f11` for baseline, either individual change, and both, the extra joint value is
-`f11 - f10 - f01 + f00`. If their optimum intervals are `[Lij,Uij]`, its interval
-is `[L11-U10-U01+L00, U11-L10-L01+U00]`. Call an interaction positive only when
-that interval excludes zero on the positive side; different solve gaps can
-otherwise manufacture apparent complementarity.
+Use a `null` alternative to remove a final requirement, a maximum-occurrence
+limit, or a selected resource-use profile. For example,
+`{"resource_id": 1, "final_minimum_levels": [1, null]}` tests a final minimum
+of 1 and removal of that minimum. `null` is not a general way to clear every
+field; use the explicit empty list for list-valued requirements.
 
-Give WAVE a total compute budget as well as per-solve limits. Spend more on cases
-whose bounds could change the decision; stop investigating cases already ruled
-out by those bounds. Reuse compatible validated schedules as hints. More solve
-time changes confidence or the best schedule found, not the underlying optimum.
-Alongside utility, show which event counts/times changed and which resource bounds
-became limiting or gained headroom. Those observations explain a result without
-claiming that a tight bound alone proves the cause.
+An event set uses `"event_ids": [1, 2]` in place of `event_id`; its occurrence
+limit counts the combined starts across the distinct event IDs. A resource
+maximum limits its level; increasing it neither adds initial resource nor
+permits an event ID to overlap itself.
 
-## Stress analysis is two separate questions
+Dependency rules use the ORCAS shape
+`{"antecedent": 2, "delay": 0, "one_time_gate": true}`. Only `antecedent` is
+required. Omitted `delay` means wait for completion; an explicit delay is
+measured from the antecedent's start. `one_time_gate` defaults to false.
 
-First replay the existing plan against the changed conditions. Then optionally
-replan under the same change and compare recovered value and altered commitments.
-Those results distinguish a fragile plan from a situation that is recoverable.
-Start with declared changes to initial levels, bounds, windows, or complete event
-profiles. Probabilities and expected-value claims require explicit probability
-inputs. A different optimum after freely replanning does not show that the
-original schedule itself withstands the change.
+Final requirements apply after effects at the final boundary. Horizon changes
+keep calendar times absolute and intersect forbidden intervals with the new
+horizon. They do not rescale time or invent repeated windows. Existing locks
+and final requirements remain in force; a lock that no longer fits is invalid.
+Shortening an event's duration likewise does not move its locks. ORCAS's
+existing forbidden-interval endpoint rules apply, including retained point
+intervals; WAVE does not assume that horizon changes are monotone.
 
-## Suggested order
+`combine` supports pairs, not triples. A pair that overwrites the same model
+field is rejected; this includes combining a whole event alternative with an
+individual profile change to that same event. WAVE does not silently adjust
+other bounds to make a requested change valid.
 
-1. Selected initial/min/max, profile, and horizon dimensions; marginal table,
-   honest bounds, and selected Sonar comparisons.
-2. Threshold/target search and pairwise interactions using the same experiments.
-3. Stress/recovery analysis and operational replanning once in-progress events and
-   the executed past have explicit semantics.
+## Run every example
 
-Compression remains a later project: translate a coarse schedule back to the
-original model, validate it, and use it as guidance for the detailed solve.
+Each study uses the same original model:
+
+| Study | Purpose | Planned cases |
+|---|---|---:|
+| [study.json](../problems/wave/study.json) | Initial levels, combinations, and value-preserving reductions. | 16 |
+| [profile_study.json](../problems/wave/profile_study.json) | Independent event/resource profiles. | 5 |
+| [event_study.json](../problems/wave/event_study.json) | Two complete event alternatives. | 3 |
+| [constraint_study.json](../problems/wave/constraint_study.json) | Bounds, final requirements, horizon, counts, profiles, single deltas, windows, locks, prerequisites, and a shorter event. | 22 |
+
+```bash
+python3 wave.py problems/wave/model.echo problems/wave/profile_study.json --preview
+python3 wave.py problems/wave/model.echo problems/wave/profile_study.json
+python3 wave.py problems/wave/model.json problems/wave/event_study.json
+python3 wave.py problems/wave/model.json problems/wave/constraint_study.json
+```
+
+The constraint study distinguishes a resource change from a requirement change.
+A final R minimum of 1 still permits the basic event; a minimum of 2 prevents
+it. Forbidding the basic event throughout the horizon lowers the optimum to
+zero. Requiring the premium event makes the original resource levels
+infeasible. Requiring a basic start while setting its maximum count to zero
+also makes that combined case infeasible. These are meaningful case outcomes.
+
+## Interpret the report
+
+An optimal case has an exact score. A merely feasible schedule establishes a
+lower bound on the optimum, and a solver best bound supplies an upper bound.
+For baseline bounds `[L0,U0]` and case bounds `[L1,U1]`, the change in optimal
+utility lies within `[L1-U0, U1-L0]`. Missing information stays unknown.
+Subtracting two unfinished schedules' scores does not prove a change's value.
+
+A validated score at or above `target` proves that target reachable for that
+case. An upper bound below it proves it unreachable there. An unfinished search
+alone proves neither. A reported improvement threshold is the nearest
+**tested value** in either direction proved to improve utility; unresolved
+nearer samples remain identified. It does not prove that untested values or
+combinations cannot do better. Initial levels, duration, and event profiles
+need not have monotone effects when upper bounds and final requirements apply.
+
+For a pair, the interaction is `f11 - f10 - f01 + f00`: the joint improvement
+beyond the individual improvements. WAVE uses all four cases' bounds before
+claiming positive or negative interaction. In the starting-level example the
+exact interaction at 4/4 is `25 - 10 - 10 + 10 = 15`.
+Positive interaction does not necessarily mean an overall utility gain:
+reducing both levels to 1 loses 10 in total, while either individual reduction
+also loses 10. Their interaction is positive because the two losses do not add
+together. The terminal shows interaction and total utility change separately.
+
+The reduction summary covers lower initial resource levels, lower resource
+maximums, and shorter horizons. Every other experiment still receives a
+utility-preservation assessment. These results do not imply monetary savings.
+A retained baseline score is a proven retained optimum only when the baseline
+was itself proved optimal.
+
+The JSON report gives each case a `target_status` and `preservation_status`:
+`attained`, `excluded`, or `undetermined` where applicable, with separate invalid
+and failed-case outcomes. Its `utility_interval` and `delta_interval` contain
+`lower` and `upper` bounds. Interaction results also carry intervals; reduction
+summaries identify tested candidates and non-dominated choices. The `study`
+field uses the same public `experiment`/`combine` format as the input.
+
+| Case status | Meaning |
+|---|---|
+| `optimal` | A validated schedule and proven optimal utility. |
+| `feasible` | A validated schedule; optimality remains unproved. |
+| `infeasible` | The solver proved that no valid schedule exists. |
+| `unknown` | The solve was inconclusive, including a case stopped during solving. |
+| `invalid_model` | The proposed change produced an invalid ORCAS model. |
+| `error` | Validation/solver execution or result processing failed. |
+| `unbounded` | The backend reported an unbounded objective. |
+| `not_run` | The case could not reach the solve within the overall budget. |
+
+An invalid transformed model is recorded and other cases can continue. A
+malformed study or invalid baseline is rejected before experiments begin.
+An unfinished or failed solve never becomes a claim of proven infeasibility.
+
+## Control the work
+
+Defaults are a five-second per-case solver limit, a 60-second overall study
+budget, and at most 200 planned cases. Override them with `--time-limit`,
+`--budget`, and `--max-cases`. Planning rejects oversized studies before
+materializing the case models. Cases run sequentially: baseline, individual
+alternatives in study order, then combinations in study order. A short overall
+budget may leave later cases unstarted.
+
+The overall budget begins after study loading and baseline model validation;
+it includes each case's validation and solve. It can stop a case before its
+nominal solver limit expires. Input validation has its own 60-second timeout.
+
+`--backend` accepts `cp_sat`, `cbc`, `highs`, `glpk`, or `scip`. `--threads`
+follows the selected adapter's support; CBC and GLPK reject a nonzero thread
+setting. `--seed` is CP-SAT-only. The same case definitions and checks apply
+across backends, but a backend can fail to establish an outcome another proves.
+For example, the pinned GLPK adapter reports an error on two infeasible cases
+in the constraint study; WAVE preserves that error instead of declaring them
+infeasible.
+
+Compatible starts from the newly validated baseline are reused as soft
+guidance. Explicit locks continue to constrain each case unless an experiment
+changes them. WAVE validates models and checks resulting schedules through the
+same ORCAS paths as ordinary solves.
+
+## Scope of this implementation
+
+WAVE evaluates the alternatives you supply. It does not generate ranges,
+adaptively search between supplied values, allocate extra solve time to
+promising cases, or search triples and larger combinations. It does not infer
+monetary costs or optimize a complete Pareto frontier. Utility definitions and
+caps remain those of the original model so the scores stay comparable.
+
+WAVE replans each changed model. Replaying an unchanged old schedule under
+changed conditions is a separate stress-test question. Executed history,
+in-progress events, probabilistic risk, and coarse-to-fine time compression
+remain separate work.

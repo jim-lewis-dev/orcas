@@ -1,0 +1,23 @@
+// R and S are complementary materials: both are needed for either product.
+// Baseline stocks are 3 each. Basic production consumes 2 of each for utility 10;
+// premium production consumes 4 of each for utility 25. Each can run at most once.
+// Baseline optimum 10; stocks 2/2 retain 10; stocks 4/4 unlock 25.
+// Raising only R or only S from 3 to 4 does not improve the baseline.
+
+simulation duration 4
+
+add resource "R material" id 1 min 0 max 5 units "units" initial level 3
+add resource "S material" id 2 min 0 max 5 units "units" initial level 3
+
+add event "Basic product" id 1 duration 1 utility 10
+using resources
+  "R material" -2 at start
+  "S material" -2 at start
+
+add event "Premium product" id 2 duration 2 utility 25
+using resources
+  "R material" -4 at start
+  "S material" -4 at start
+
+occurrences "Basic product" at most 1
+occurrences "Premium product" at most 1
