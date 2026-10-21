@@ -168,7 +168,13 @@ def _reductions(cases, dimensions, effective, metadata):
     result = {"scope": "tested_pure_reductions", **metadata,
               "candidates": [], "nondominated_case_ids": [], "dominated_case_ids": [],
               "unresolved_case_ids": [], "excluded_case_ids": [], "joint_case_ids": []}
-    floor = metadata["preservation_floor"]
+    # Names label experiments, not physical axes: several experiments can test
+    # the same model field. Keep the supplied labels in the report, but compare
+    # amounts by the actual property/resource (or the one simulation horizon).
+    targets = {name: ((dimension["kind"],) if dimension["kind"] == "horizon" else
+                      (dimension["kind"], dimension["resource_id"]))
+               for name, dimension in dimensions.items() if dimension["kind"] in REDUCTION_KINDS}
+    amounts_by_case = {}
     for case in cases:
         changes = effective[case["id"]]
         if not changes or not all(dimensions[name]["kind"] in REDUCTION_KINDS
@@ -178,8 +184,10 @@ def _reductions(cases, dimensions, effective, metadata):
             continue
         status = case["preservation_status"]
         if status == "attained":
+            amounts = {name: dimensions[name]["baseline_value"] - value for name, value in changes.items()}
+            amounts_by_case[case["id"]] = {targets[name]: amount for name, amount in amounts.items()}
             result["candidates"].append({"case_id": case["id"], "values": copy.deepcopy(changes),
-                "amounts": {name: dimensions[name]["baseline_value"] - value for name, value in changes.items()},
+                "amounts": amounts,
                 "utility_interval": copy.deepcopy(case["utility_interval"])})
             if len(changes) >= 2:
                 result["joint_case_ids"].append(case["id"])
@@ -194,12 +202,13 @@ def _reductions(cases, dimensions, effective, metadata):
         for other in candidates:
             if other is candidate:
                 continue
-            names = set(candidate["values"]) | set(other["values"])
-            values = [(other["values"].get(name, dimensions[name]["baseline_value"]),
-                       candidate["values"].get(name, dimensions[name]["baseline_value"])) for name in names]
+            own_amounts = amounts_by_case[candidate["case_id"]]
+            other_amounts = amounts_by_case[other["case_id"]]
+            axes = own_amounts.keys() | other_amounts.keys()
+            amounts = [(other_amounts.get(axis, 0), own_amounts.get(axis, 0)) for axis in axes]
             lower, upper = other["utility_interval"]["lower"], candidate["utility_interval"]["upper"]
-            if (upper is not None and lower >= upper and all(a <= b for a, b in values)
-                    and (lower > upper or any(a < b for a, b in values))):
+            if (upper is not None and lower >= upper and all(a >= b for a, b in amounts)
+                    and (lower > upper or any(a > b for a, b in amounts))):
                 dominated = True
                 break
         result["dominated_case_ids" if dominated else "nondominated_case_ids"].append(candidate["case_id"])

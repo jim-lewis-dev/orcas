@@ -9,7 +9,7 @@ RUN
   make
   bin/echo problems/washer_problem/problem_statement.echo -o build/washer.json
   bin/orcas build/washer.json --backend cp_sat --log-search
-  python3 sonar.py build/washer.json
+  .venv/bin/python sonar.py build/washer.json
 
   bin/echo --check problems/washer_problem/problem_statement.echo
   bin/echo --from-json build/washer.json -o build/washer.echo
@@ -146,7 +146,11 @@ at every boundary, the cumulative dependent count cannot exceed the eligible
 antecedent count. With once, one eligible antecedent unlocks all subsequent
 dependent starts. Separate rules all apply (AND). Antecedent occurrences are
 not a consumable pool shared across different dependent event types; model
-such a pool with a resource. Precedence alone does not force either event.
+such a pool with a resource. With A -> B and A -> C, one eligible A may
+support either B, C, or both. Precedence alone does not force either event.
+For a single choice across the whole schedule, use occurrences {"B", "C"}
+at most 1; for one combined B/C start per completion of A, use a token
+resource produced by A and consumed by either dependent.
 
 SYNCHRONIZE EVENTS
 
@@ -188,9 +192,15 @@ SCHEDULING SEMANTICS THAT MATTER
 
 WHAT ECHO DOES NOT ADD
 
-No variables, arithmetic expressions, loops, imports, alternative/nested
-prerequisites, variable durations, interrupted events, or nonlinear effects.
-Those would need explicit modeling/compiler support. An existing solution
+An event definition has one fixed duration and resource profile for every
+occurrence within a solve. WAVE can compare different event definitions in
+separate solves. To allow several fixed modes within one schedule, define
+separate events and constrain their shared resources.
+
+Echo has no variables, arithmetic expressions, loops, imports, nested logical
+prerequisite expressions, durations selected freely within a solve,
+interrupted events, or nonlinear effects. Those would need explicit
+modeling/compiler support. An existing solution
 is used as a hint only when explicitly passed with --hint. A saved schedule
 does not prove optimality for an edited model. Locking listed starts does not
 freeze all past decisions or reconstruct an in-progress event. See

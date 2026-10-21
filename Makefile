@@ -1,5 +1,6 @@
 # === Compiler & Flags ===
 CXX      := g++
+PYTHON   ?= python3
 CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -pedantic -MMD -MP
 
 # Project include dirs
@@ -25,8 +26,9 @@ CXXFLAGS += -DOR_PROTO_DLL=
 # Where OR-Tools put its built libraries (.so, .a, etc.)
 ORTOOLS_LIBDIR := $(ORTOOLS_BUILD)/lib
 
-# Tell the linker where to look, and embed that path in the binary's rpath
-LDFLAGS  := -L$(ORTOOLS_LIBDIR) -Wl,-rpath,$(ORTOOLS_LIBDIR)
+# Locate shared libraries from bin/ executables and build/tests/ executables,
+# independently of the caller's working directory.
+LDFLAGS  := -L$(ORTOOLS_LIBDIR) -Wl,-rpath,'$$ORIGIN/../$(ORTOOLS_LIBDIR):$$ORIGIN/../../$(ORTOOLS_LIBDIR)'
 
 # Link against libortools (shared), plus the usual deps
 # CBC backend pulls Abseil symbols directly
@@ -76,7 +78,7 @@ SOLVER_OBJS := $(filter $(OBJDIR)/source/solver_%.o,$(OBJS))
 all: $(TARGET) $(WAYFINDER_TARGET) $(ECHO_TARGET)
 
 # Link final binary
-$(TARGET): $(OBJS) | $(BINDIR)
+$(TARGET): $(OBJS) Makefile | $(BINDIR)
 	$(CXX) $(OBJS) $(LDFLAGS) $(LIBS) -o $@
 
 # Link generator binary (no OR-Tools link needed)
@@ -95,7 +97,7 @@ $(TEST_SAVE): tests/test_save.cpp source/main.cpp third_party/json11/json11.cpp 
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_save.cpp third_party/json11/json11.cpp -o $@
 
-$(TEST_SOLVERS): tests/test_solvers.cpp $(SOLVER_OBJS) include/solver_api.hpp
+$(TEST_SOLVERS): tests/test_solvers.cpp $(SOLVER_OBJS) include/solver_api.hpp Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_solvers.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
 
@@ -107,7 +109,7 @@ $(TEST_JSON): tests/test_json.cpp third_party/json11/json11.cpp third_party/json
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_json.cpp third_party/json11/json11.cpp -o $@
 
-$(TEST_UNIQUENESS): tests/test_uniqueness.cpp $(SOLVER_OBJS) include/solver_api.hpp include/schedule_uniqueness.hpp
+$(TEST_UNIQUENESS): tests/test_uniqueness.cpp $(SOLVER_OBJS) include/solver_api.hpp include/schedule_uniqueness.hpp Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_uniqueness.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
 
@@ -118,7 +120,7 @@ test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_GUIDANCE) $(TES
 	$(TEST_GUIDANCE)
 	$(TEST_JSON)
 	$(TEST_UNIQUENESS)
-	python3 -m unittest discover -s tests -p 'test_*.py'
+	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
 
 # Compile .cpp -> .o
 $(OBJDIR)/%.o: %.cpp | $(OBJDIR)

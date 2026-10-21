@@ -1,0 +1,2 @@
+# Sonar and its rendering tests. ORCAS/Echo/WAVE do not need the OR-Tools Python wheel.
+matplotlib==3.10.8

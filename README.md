@@ -4,31 +4,64 @@ ORCAS maximizes event utility subject to resource constraints over a finite,
 integer time horizon. Echo lets you write those problems as readable text and
 converts them to the same JSON model. ORCAS translates a JSON problem statement into a
 solver-neutral integer model, solves it through OR-Tools, and saves event and
-resource timelines. Mission scheduling and grid planning use the same core.
+resource timelines. The same event/resource rules support production, data
+processing, mission scheduling, logical prerequisites, and grid planning.
 
-## Build and run
+| Tool | Input | Result |
+|---|---|---|
+| Echo (`bin/echo`) | Readable `.echo` model | Validated ORCAS model JSON; also converts JSON back to Echo |
+| ORCAS (`bin/orcas`) | Model JSON, optional hints and locks | A checked schedule saved into that JSON |
+| Sonar (`sonar.py`) | JSON containing a saved schedule | Event, resource and utility plots |
+| WAVE (`wave.py`) | Echo/JSON model and JSON study | Comparisons of explicitly supplied alternatives |
+| Wayfinder (`bin/wayfinder`) | Grid parameters | An ORCAS model for movement and rewards |
 
-Requirements: Linux, a C++20 compiler, Make, bundled `third_party/json11`, and a
-built C++ OR-Tools tree at `third_party/or-tools`. The Makefile expects generated
-headers and shared libraries under its `build/` directory, including Abseil and
-Protobuf dependencies. OR-Tools 9.14.6213 was verified with GCC 13.3. Dependency
-installation is not automated.
+## Install and run
+
+On Ubuntu 22.04 or 24.04, open a terminal in the full ORCAS source directory:
+
+```bash
+python3 install.py
+```
+
+The installer installs missing system prerequisites, creates a project-local
+Python environment, builds OR-Tools and ORCAS, runs the tests, and solves a
+copied washer example. A compatible existing OR-Tools build is reused. The
+first source build downloads dependencies and takes longer than later runs;
+missing system packages may require your administrator password.
+
+A successful installation leaves the example result at
+`build/demo/washer.json`, with optimal utility **200**. View it with:
+
+```bash
+.venv/bin/python sonar.py build/demo/washer.json
+```
+
+The installer targets these Ubuntu versions. The existing native build has
+passed the solver and application tests; a complete download-and-build run on
+a fresh host remains to be verified. [Installation details](docs/install.md) explain dependency versions,
+options, and troubleshooting. Use `python3 install.py --jobs 4` to choose build
+parallelism, or `--no-system-packages` when system prerequisites are already
+installed. No shell configuration or global Python packages are changed.
+
+For ordinary rebuilds and a different input:
 
 ```bash
 make -j2
 mkdir -p build/demo
-cp problems/washer_problem/problem_statement.json build/demo/washer.json
+bin/echo problems/washer_problem/problem_statement.echo -o build/demo/washer.json
 bin/orcas build/demo/washer.json --backend cp_sat --threads 1 --time-limit 15
 ```
 
-Run from the repository root: the Makefile embeds a relative library path.
-**ORCAS writes the solution back into its input JSON.** Work on copies to keep
-example inputs unchanged. It also accepts a directory containing
-`problem_statement.json`. See `bin/orcas --help` for options.
+**ORCAS writes the solution back into its input JSON.** Compile Echo or copy
+JSON into `build/` to keep source examples unchanged. ORCAS also accepts a
+directory containing `problem_statement.json`. See `bin/orcas --help` for
+options. Binaries find their native libraries relative to their own location;
+keep the source/build directory together when moving it.
 
-Backends are `cp_sat` (default), `cbc`, `highs`, `glpk`, and `scip`. All five
-compiled and solved the washer example at optimal utility **200** with the
-supplied dependency build. Availability depends on the OR-Tools build.
+Backends are `cp_sat` (default), `cbc`, `highs`, `glpk`, and `scip`. The installer
+configures all five. Availability depends on the OR-Tools build; the tests check
+each adapter. Echo and Wayfinder can also be built without OR-Tools using
+`make bin/echo bin/wayfinder`.
 
 Use `--threads 1 --seed 1` for controlled CP-SAT experiments. A fixed seed alone
 does not guarantee identical schedules: parallel scheduling, wall-clock limits,
@@ -55,9 +88,14 @@ Only validated feasible or optimal schedules are saved. ORCAS checks every
 integer model row, independently checks the schedule's rules and utility, and
 replays its resources. Failure exits nonzero and retains the input file,
 including any previous solution. A successful save replaces the file atomically
-after checking that its contents have not changed during the solve. If input
-requirements are edited later, rerun ORCAS; an older embedded solution does not
-become valid for those edits automatically.
+after checking that its contents have not changed during the solve.
+
+A saved result belongs to the requirements that were solved. If you later
+reduce an initial resource level or change an event's effects, the saved starts
+and resource timeline remain unchanged until you solve again. Sonar displays
+those stored results; it does not currently check all requirements again.
+Even a schedule that remains feasible after an edit may no longer be optimal.
+Rerun ORCAS after editing a model; a successful run replaces the old result.
 
 Alongside the existing `objective`, `event_timeline`, and `resource_timeline`,
 saved `solution` has these fields:
@@ -128,9 +166,7 @@ attempt is never reported as proof of a global optimum.
 
 CP-SAT and SCIP additionally receive native hints during the full solve and
 may repair infeasible suggestions. CBC, GLPK, and HiGHS use the portable
-completion and objective-bound approach. The supplied OR-Tools build crashes
-when passing a native hint through its HiGHS proto interface, so ORCAS avoids
-that dependency path.
+completion and objective-bound approach. The HiGHS adapter uses the portable path with the supported OR-Tools build.
 
 Hints do not guarantee faster solving or a particular schedule. Locks can
 make the problem infeasible; they are never relaxed.
@@ -199,8 +235,8 @@ accepts an ORCAS model in Echo or JSON and a separate JSON study describing the
 alternatives to test. Both input files remain unchanged.
 
 ```bash
-python3 wave.py problems/wave/model.echo problems/wave/study.json --preview
-python3 wave.py problems/wave/model.echo problems/wave/study.json \
+.venv/bin/python wave.py problems/wave/model.echo problems/wave/study.json --preview
+.venv/bin/python wave.py problems/wave/model.echo problems/wave/study.json \
   --threads 1 -o build/wave.json
 ```
 
@@ -257,14 +293,9 @@ problem. Invalid input never authorizes overwriting the previous result.
 
 ## Updates and source exports
 
-Download the patch as `~/Downloads/ORCAS.zip`. The first installation can bootstrap
-the updater directly from the archive (replace the project path):
-
-```bash
-unzip -p ~/Downloads/ORCAS.zip update.py | python3 - --project ~/projects/orcas
-```
-
-Subsequent updates and source exports run from the repository root:
+An update ZIP contains changes for an existing ORCAS checkout, including any
+updated documentation. Download it as `~/Downloads/ORCAS.zip`, then run from
+your checkout:
 
 ```bash
 python3 update.py
@@ -282,8 +313,8 @@ see `python3 update.py --help`.
 The exporter creates `ORCAS-snapshot.zip`, including source, documentation,
 examples, and Git/environment context in `project-state.json`. It includes
 uncommitted source work but excludes build outputs, archives, and the OR-Tools
-tree. Keep the native dependency archive with the snapshot for a new environment.
-Use `python3 export.py -o PATH` to choose another output.
+tree. Native dependencies are installed separately; they are not part of a
+source update. Use `python3 export.py -o PATH` to choose another output.
 
 ## Echo: readable problem definitions
 
@@ -297,7 +328,7 @@ integers, and `//` or `/* */` comments. No solver dependency is needed to build 
 make bin/echo
 bin/echo problems/washer_problem/problem_statement.echo -o build/washer.json
 bin/orcas build/washer.json --threads 1 --time-limit 15
-python3 sonar.py build/washer.json
+.venv/bin/python sonar.py build/washer.json
 ```
 
 For example, the resource effects of a six-tick wash are written as:
@@ -351,7 +382,9 @@ Keep authored `.echo` files as source and compiled/solved JSON under `build/`.
 - An explicit precedence `delay` is measured from the antecedent's **start**.
   Omitting it waits for completion; `delay: 0` permits simultaneous starts.
   The default counts eligible antecedent occurrences; `one_time_gate: true`
-  lets one eligible occurrence unlock repeated dependent starts.
+  lets one eligible occurrence unlock repeated dependent starts. Dependencies
+  do not consume their antecedent: with A → B and A → C, either or both
+  dependents may run after an eligible A.
 - `max_utility` rewards only whole occurrences up to the cap. It does not forbid
   additional occurrences; use an occurrence bound for that.
 
@@ -361,8 +394,41 @@ utility 26. [Replanning](problems/replanning/problem_statement.echo) demonstrate
 soft hints and committed starts. The older commented camera JSON draft remains
 as reference material.
 
-Variable durations, preemption, uncertainty, and resource-level integrals are
-not implemented.
+### Event definitions and WAVE alternatives
+
+An event definition fixes its duration, resource-use profiles and utility for
+one solve. ORCAS chooses whether and when its occurrences run. For example,
+if `Process` has duration 3, every occurrence of that event lasts 3 ticks.
+
+WAVE can compare a duration-3 definition with a duration-5 definition in two
+separate solves, replacing the resource profiles as needed. This answers
+“which event design works better?” Both definitions are fully supported.
+
+Choosing duration 3 for one occurrence and duration 5 for another within the
+same schedule is a different modeling choice. Represent a finite set of modes
+as separate events with shared resource constraints. A duration selected freely
+by the optimizer, or a rule such as “this occurrence of B lasts twice as long
+as its matching occurrence of A,” is not a native constraint. That is an
+optional extension, not a requirement for the current event/resource model.
+
+Dependencies and resource consumption are independent concepts. To allow B
+or C but not both in the whole schedule, use an event-set occurrence maximum:
+
+```text
+occurrences {"B", "C"} at most 1
+```
+
+To permit one combined B/C occurrence for each completion of A, have A produce
+a token resource and B/C each consume one. Ordinary A → B and A → C precedence
+needs no token and permits both branches.
+
+Instantaneous conversion events normally have utility zero. Their resource
+effects can chain at one boundary; utility belongs to the valuable outcomes
+chosen by the model author. No extra ordering or delay is imposed.
+
+Other native-model limits are preemption, uncertainty and automatic integration
+of resource rates. Fixed additive deltas can explicitly express consumption
+at each time boundary.
 
 ## Examples
 
@@ -377,8 +443,8 @@ not implemented.
 | `problems/utility_cap/` | Capped event utility | Optimal 50 |
 | `problems/capture_data/` | Larger camera/chiller experiment | Known feasible utility 400; a 15-second CP-SAT run returned no schedule |
 
-These are observed results, not runtime guarantees. Old solved experiment files are preserved in
-the cleanup archive, rather than presented as fresh solver results.
+These are observed results, not runtime guarantees. The examples demonstrate
+the generic event/resource model; they do not define its scope.
 
 ## Wayfinder and mazes
 
@@ -392,7 +458,7 @@ and Matplotlib):
 ```bash
 mkdir -p build/demo
 python3 problems/maze/maze_generator.py --rows 61 --cols 61 --seed 1 > build/demo/maze_parameters.json
-python3 problems/maze/maze_viewer.py build/demo/maze_parameters.json
+.venv/bin/python problems/maze/maze_viewer.py build/demo/maze_parameters.json
 ```
 
 There is one generator, `problems/maze/maze_generator.py`. It uses the improved
@@ -415,7 +481,7 @@ make bin/wayfinder   # This target does not require OR-Tools.
 python3 problems/maze/maze_generator.py --rows 11 --cols 11 --seed 42 --duration 20 > build/demo/maze_parameters.json
 bin/wayfinder build/demo/maze_parameters.json > build/demo/maze.json
 bin/orcas build/demo/maze.json --threads 1 --time-limit 15
-python3 problems/maze/maze_viewer.py build/demo/maze.json
+.venv/bin/python problems/maze/maze_viewer.py build/demo/maze.json
 ```
 
 This example has optimal utility **100** and reaches its required endpoint in
@@ -442,7 +508,7 @@ Unknown parameter fields are rejected. Regenerate problem statements after
 changing parameters or the generator; generated event/resource IDs may change.
 Keep generated and solved output under ignored `build/`.
 
-## Tools, tests, and remaining work
+## Sonar and tests
 
 Sonar (`sonar.py`, Python + Matplotlib) plots saved event, resource, and objective
 timelines. Objective credit appears at event start, includes whole-occurrence
@@ -451,19 +517,14 @@ Instantaneous events have visible markers. Available status and bound metadata
 appear in plot titles; Sonar does not independently prove optimality.
 
 ```bash
-make test
+make test PYTHON=.venv/bin/python
 ```
 
 Tests cover independent schedule validation, save refusal and concurrent edits,
 the five solver adapters, Echo conversion and errors, WAVE experiments and bounds, headless Sonar rendering,
-update/export workflows, and nine focused generator cases (counts, rewards,
+update/export workflows, and generator behavior (counts, rewards,
 entries, endpoints, invalid inputs, and overflow). Sonar tests require Matplotlib.
 [The six interval fixtures](tests/AI/README.md) document four optimal results and
 two expected input rejections. They are useful fixtures, not an automated full
 pipeline suite.
 
-Next priorities: adaptive WAVE experiments and separate stress/recovery analysis
-for existing plans. Concurrent copies of an event remain a possible core extension.
-Simultaneous resource effects still use net changes at each boundary; the model
-and validator both merge touching forbidden windows. Exact final levels may be
-combined with compatible broader final minimum/maximum bounds.

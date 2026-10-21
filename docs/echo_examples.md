@@ -14,11 +14,11 @@ replanning example demonstrates hints and committed starts.
 make
 bin/echo problems/washer_problem/problem_statement.echo -o build/washer.json
 bin/orcas build/washer.json --backend cp_sat --log-search
-python3 sonar.py build/washer.json
+.venv/bin/python sonar.py build/washer.json
 
 bin/echo docs/drafts/camera_mission_example.echo -o build/camera.json
 bin/orcas build/camera.json --backend cp_sat --threads 1
-python3 sonar.py build/camera.json
+.venv/bin/python sonar.py build/camera.json
 ```
 
 Replace the input/output paths to run any other example. `bin/echo --check

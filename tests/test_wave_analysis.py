@@ -5,10 +5,14 @@ import json
 import unittest
 
 from wave_analysis import analyze
+from wave_model import generate_cases, prepare_study
 
 
-def dimension(name="r", baseline=3, values=(1, 2, 4), kind="resource_initial"):
-    return {"name": name, "kind": kind, "baseline_value": baseline, "values": list(values)}
+def dimension(name="r", baseline=3, values=(1, 2, 4), kind="resource_initial", resource_id=1):
+    result = {"name": name, "kind": kind, "baseline_value": baseline, "values": list(values)}
+    if kind in {"resource_initial", "resource_min", "resource_max", "final_min", "final_max", "final_exact"}:
+        result["resource_id"] = resource_id
+    return result
 
 
 def record(identifier="baseline", objective=10, changes=None, status="optimal", bound=None):
@@ -18,6 +22,20 @@ def record(identifier="baseline", objective=10, changes=None, status="optimal", 
 
 def interval(lower=None, upper=None):
     return {"lower": lower, "upper": upper}
+
+
+def reduction_model():
+    return {
+        "simulation_duration": 3,
+        "resource_dictionary": {"resources": [
+            {"id": 1, "name": "R", "min": 0, "max": 3},
+            {"id": 2, "name": "S", "min": 0, "max": 3}]},
+        "initial_resource_levels": {"1": 3, "2": 3},
+        "event_dictionary": {"events": [{
+            "id": 1, "name": "Use", "duration": 1, "utility": 10,
+            "resource_use": {"1": [-1, 0], "2": [-1, 0]}}]},
+        "event_maximum_occurrences": {"1": 1},
+    }
 
 
 class WaveAnalysisTests(unittest.TestCase):
@@ -112,7 +130,7 @@ class WaveAnalysisTests(unittest.TestCase):
         self.assertEqual(explicit["reductions"]["nondominated_case_ids"], ["case"])
 
     def test_exact_complementarity_and_large_integer_cancellation(self):
-        dimensions = [dimension("r"), dimension("s")]
+        dimensions = [dimension("r"), dimension("s", resource_id=2)]
         for score, extra, expected in ((0, 10, 10), (2**53 - 20, 2, 0)):
             with self.subTest(score=score):
                 records = [record(objective=score), record("r", score + (1 if score else 0), {"r": 4}),
@@ -125,7 +143,7 @@ class WaveAnalysisTests(unittest.TestCase):
                 self.assertEqual(item["pair_case_id"], "pair")
 
     def test_partial_interaction_bounds_and_negative_interaction(self):
-        dimensions = [dimension("r"), dimension("s")]
+        dimensions = [dimension("r"), dimension("s", resource_id=2)]
         records = [record(), record("r", 12, {"r": 4}, "feasible"),
                    record("s", 15, {"s": 4}), record("pair", 18, {"r": 4, "s": 4}, "feasible", 22.9)]
         item = self.analyze(records, dimensions, [("r", "s")])["interactions"][0]
@@ -142,7 +160,7 @@ class WaveAnalysisTests(unittest.TestCase):
         self.assertEqual(item["status"], "negative")
 
     def test_interaction_needs_all_four_feasible_comparable_cases(self):
-        dimensions = [dimension("r"), dimension("s")]
+        dimensions = [dimension("r"), dimension("s", resource_id=2)]
         source = [record(), record("r", 10, {"r": 4}), record("s", 10, {"s": 4}),
                   record("pair", 20, {"r": 4, "s": 4})]
         for missing_index in (0, 1, 2, 3):
@@ -175,7 +193,7 @@ class WaveAnalysisTests(unittest.TestCase):
         self.assertEqual(result["decrease"]["unresolved_nearer_points"], [])
 
     def test_threshold_excludes_joint_and_structural_changes_and_retains_missing_points(self):
-        dimensions = [dimension(baseline=5, values=(6, 7)), dimension("s"),
+        dimensions = [dimension(baseline=5, values=(6, 7)), dimension("s", resource_id=2),
                       dimension("profile", [1, 0], ([2, 0],), "event_profile"),
                       dimension("unset", None, (1, 2), "final_exact")]
         records = [record(), record("pair", 20, {"r": 6, "s": 4}),
@@ -189,7 +207,7 @@ class WaveAnalysisTests(unittest.TestCase):
                          [{"value": 6, "case_ids": [], "status": "not_run"}])
 
     def test_pure_reductions_and_joint_cases_are_observations_not_assumed_combinations(self):
-        dimensions = [dimension("r"), dimension("s", 4, (2, 3, 5), "resource_max"),
+        dimensions = [dimension("r"), dimension("s", 4, (2, 3, 5), "resource_max", resource_id=2),
                       dimension("h", 6, (4,), "horizon"), dimension("minimum", 1, (0,), "event_min_occurrences")]
         records = [record(), record("r", 10, {"r": 2}), record("s", 10, {"s": 3}),
                    record("joint", 10, {"r": 2, "s": 3}),
@@ -212,7 +230,7 @@ class WaveAnalysisTests(unittest.TestCase):
         self.assertEqual(separate["nondominated_case_ids"], ["r", "s"])
 
     def test_nondominance_does_not_exchange_resources_or_assume_unknown_upper(self):
-        dimensions = [dimension("r"), dimension("s")]
+        dimensions = [dimension("r"), dimension("s", resource_id=2)]
         records = [record(), record("r", 10, {"r": 1}, "feasible"),
                    record("s", 10, {"s": 1}), record("small-r", 10, {"r": 2}, "feasible"),
                    record("joint", 10, {"r": 2, "s": 2})]
@@ -224,6 +242,78 @@ class WaveAnalysisTests(unittest.TestCase):
         self.assertIn("small-r", reductions["dominated_case_ids"])
         self.assertIn("r", reductions["nondominated_case_ids"])
         self.assertIn("s", reductions["nondominated_case_ids"])
+
+    def test_reduction_ranking_is_invariant_to_grouping_and_names(self):
+        for field in ("initial_levels", "maximum_levels", "simulation_durations"):
+            base = reduction_model()
+            if field == "maximum_levels":
+                base["initial_resource_levels"]["1"] = 1
+            selector = {} if field == "simulation_durations" else {"resource_id": 1}
+            reference_models = None
+            experiments = [
+                [{"name": "Together", **selector, field: [2, 1]}],
+                [{"name": "Small reduction", **selector, field: [2]},
+                 {"name": "Large reduction", **selector, field: [1]}],
+                [{"name": "Renamed large", **selector, field: [2]},
+                 {"name": "Renamed small", **selector, field: [1]}],
+                [{**selector, field: [2]}, {**selector, field: [1]}],
+            ]
+            for entries in experiments:
+                with self.subTest(field=field, entries=entries):
+                    prepared = prepare_study(base, {"experiment": entries})
+                    cases = generate_cases(base, prepared)
+                    models = [case["model"] for case in cases]
+                    if reference_models is None:
+                        reference_models = models
+                    self.assertEqual(models, reference_models)
+                    records = [record(case["id"], 10, case["changes"]) for case in cases]
+                    result = analyze(records, prepared["dimensions"], [])["reductions"]
+                    self.assertEqual(result["dominated_case_ids"], ["case-001"])
+                    self.assertEqual(result["nondominated_case_ids"], ["case-002"])
+
+    def test_joint_reduction_dominates_alias_of_same_resource_target(self):
+        study = {"experiment": [
+            {"name": "R small", "resource_id": 1, "initial_levels": [2]},
+            {"name": "R large", "resource_id": 1, "initial_levels": [1]},
+            {"name": "S", "resource_id": 2, "initial_levels": [1]}],
+            "combine": [["R large", "S"]]}
+        base = reduction_model()
+        prepared = prepare_study(base, study)
+        cases = generate_cases(base, prepared)
+        records = [record(case["id"], 10, case["changes"]) for case in cases]
+        reductions = analyze(records, prepared["dimensions"], prepared["interactions"])["reductions"]
+        self.assertEqual(reductions["dominated_case_ids"], ["case-001", "case-002", "case-003"])
+        self.assertEqual(reductions["nondominated_case_ids"], ["case-004"])
+        self.assertEqual(reductions["joint_case_ids"], ["case-004"])
+        # The report still uses the user's labels; target identity is internal.
+        self.assertEqual(reductions["candidates"][-1]["amounts"], {"R large": 2, "S": 2})
+        study["combine"] = [["R small", "R large"]]
+        with self.assertRaisesRegex(ValueError, "overlapping writes"):
+            prepare_study(base, study)
+
+    def test_reduction_targets_distinguish_properties_and_resource_ids(self):
+        dimensions = [dimension("R initial", resource_id=1),
+                      dimension("S initial", resource_id=2),
+                      dimension("R maximum", kind="resource_max", resource_id=1)]
+        records = [record(), record("r", 10, {"R initial": 1}),
+                   record("s", 10, {"S initial": 1}),
+                   record("max", 10, {"R maximum": 1}),
+                   record("joint", 10, {"R initial": 1, "R maximum": 1})]
+        reductions = self.analyze(records, dimensions)["reductions"]
+        self.assertEqual(reductions["dominated_case_ids"], ["r", "max"])
+        self.assertEqual(reductions["nondominated_case_ids"], ["s", "joint"])
+
+    def test_alias_comparison_still_requires_a_proven_utility_order(self):
+        dimensions = [dimension("Small", values=(2,)), dimension("Large", values=(1,))]
+        records = [record(), record("small", 10, {"Small": 2}, "feasible"),
+                   record("large", 10, {"Large": 1})]
+        reductions = self.analyze(records, dimensions)["reductions"]
+        self.assertEqual(reductions["dominated_case_ids"], [])
+        self.assertEqual(reductions["nondominated_case_ids"], ["small", "large"])
+        records[1]["best_bound"] = 10
+        reductions = self.analyze(records, dimensions)["reductions"]
+        self.assertEqual(reductions["dominated_case_ids"], ["small"])
+        self.assertEqual(reductions["nondominated_case_ids"], ["large"])
 
     def test_inputs_unchanged_and_report_is_serializable(self):
         records = [record(), record("profile", 12, {"profile": [2, 0]})]
