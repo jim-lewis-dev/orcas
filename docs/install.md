@@ -5,13 +5,36 @@ with Python 3.12. Ubuntu 22.04 with Python 3.10 is also an intended target, but
 needs a separate fresh-computer verification. Keep the project in a path
 without spaces, such as `~/projects/orcas`.
 
-From the complete source directory:
+## New computer: copy and paste this
+
+Download the **complete `ORCAS-source.tar.gz`** into `~/Downloads`. With Python 3
+available (standard on Ubuntu), paste this entire block into a terminal. You can
+start in any directory; `~/projects/orcas` does not need to exist:
 
 ```bash
+mkdir -p "$HOME/projects" &&
+tar -xzf "$HOME/Downloads/ORCAS-source.tar.gz" -C "$HOME/projects" &&
+cd "$HOME/projects/orcas" &&
 ./install.py
 ```
 
-Run it as your normal user. The script uses sudo only for missing system packages.
+The first line creates the parent directory. The archive itself contains
+`orcas/`, so the second line creates `~/projects/orcas` and extracts **all of the
+source files** into it. The last two lines enter the new directory and run the
+executable installer. Each `&&` stops the sequence if the preceding command
+fails. Run it as your normal user; the installer uses sudo only for missing
+system packages.
+
+**Do not extract only `install.py`, tests, or documentation.** The installer
+builds the complete ORCAS source tree; it does not download the missing ORCAS
+source files. It downloads the external dependencies needed to build them.
+
+This same block repairs a newly created directory that contains only a few
+partially extracted installer files. It does not require deleting that directory.
+For an existing checkout with local source edits, use the update procedure in
+the README instead of extracting over it.
+
+## What the installer does
 
 This one command:
 
@@ -40,27 +63,26 @@ For the full native output in the terminal as well:
 ./install.py --verbose
 ```
 
-For a fresh computer, obtain the complete source archive or clone the repository.
-The source archive contains an `orcas/` directory and preserves executable
-permissions. With `ORCAS-source.tar.gz` in Downloads, use a new directory:
-
-```bash
-mkdir -p ~/projects
-mkdir ~/projects/orcas &&
-tar -xzf ~/Downloads/ORCAS-source.tar.gz -C ~/projects/orcas --strip-components=1 &&
-cd ~/projects/orcas &&
-./install.py
-```
-
-The command stops if `~/projects/orcas` already exists. Choose another new
-directory in that case. A fresh installation needs no native-dependency archive
-from another computer.
-
 The first native build downloads several dependencies and can take a substantial
 amount of time. Later runs reuse them. All project binaries, native dependencies
 and Python packages stay inside the project. There are no PATH, shell profile,
 global pip, or system-wide OR-Tools installation changes. Apt prerequisites are
 ordinary system packages.
+
+The source archive preserves executable permissions, so `./install.py` runs
+directly. A fresh installation needs no native-dependency archive from another
+computer.
+
+## Which file do I need?
+
+| File | Purpose |
+|---|---|
+| `ORCAS-source.tar.gz` | Complete source for a new installation. Extract the entire archive using the block above. |
+| `ORCAS.zip` | Changed files for an existing Git checkout, applied by `update.py`. It is not a complete installation. |
+| `ORCAS-snapshot.zip` | Project export for review, including source and project context. It is not the installer update package. |
+
+The source archive does not include Git history. `update.py` requires an existing
+Git repository; extracting a source archive does not create one.
 
 ## Use the installation
 
@@ -96,6 +118,24 @@ directory before further native dependency compilation.
 
 ## Installation choices and recovery
 
+If an installation stopped during a download, build, or test, fix the reported
+cause and rerun:
+
+```bash
+cd "$HOME/projects/orcas" &&
+./install.py
+```
+
+Completed work is reused where possible. Do not delete the project to retry.
+
+| Message or symptom | What to do |
+|---|---|
+| `cd: .../orcas: No such file or directory` | Run the complete new-computer block above. It extracts the archive before changing into the directory. |
+| Installer reports an incomplete ORCAS source tree | Run that same block to extract the whole source archive. Extracting four selected files is insufficient. |
+| `tar` cannot open the archive | Check that the download completed and its filename is exactly `~/Downloads/ORCAS-source.tar.gz`. If the browser renamed it, use that actual filename in the command. |
+| `./install.py: Permission denied` | From the complete source directory, run `chmod u+x install.py`, then `./install.py`. |
+| A build or test fails | Read the reported error and `build/install.log`, fix the cause, then rerun `./install.py`. |
+
 The default selects parallel compile jobs from usable CPUs and available memory.
 It budgets 3 GiB per job and leaves 1 GiB of available memory as headroom, with a
 minimum of one job. CPU affinity and enclosing Linux cgroup v2 limits are taken
@@ -122,10 +162,8 @@ The package list is `build-essential git cmake pkg-config patch python3-venv
 python3-tk ca-certificates`. Other Linux distributions need equivalent tools;
 their automatic package installation is not supported.
 
-For a download or build interruption, fix the reported cause and rerun the same
-command. Completed downloads and build work are normally reused. If an existing
-dependency directory is incomplete, belongs to another source revision, or has
-tracked source edits, the installer stops instead of replacing it. Its diagnostic
+If an existing dependency directory is incomplete, belongs to another source
+revision, or has tracked source edits, the installer stops instead of replacing it. Its diagnostic
 identifies the directory needing attention. An incomplete Python environment is
 also left intact for explicit repair.
 

@@ -205,8 +205,41 @@ def check_platform(root=ROOT):
         raise InstallError("This installer needs Linux and Python 3.10 or newer.")
     if any(character.isspace() for character in str(root)):
         raise InstallError("Use a project path without spaces; the native build requires it.")
-    if not (root / "source/main.cpp").is_file():
-        raise InstallError("Run the install.py supplied with the complete ORCAS source tree.")
+    require_source_tree(root)
+
+
+def require_source_tree(root):
+    required = (
+        "Makefile", "requirements.txt", "source/main.cpp", "source/echo.cpp",
+        "source/wayfinder.cpp", "source/solver_factory.cpp",
+        "include/problem_statement.hpp", "include/solver_api.hpp",
+        "third_party/json11/json11.cpp", "third_party/json11/json11.hpp",
+        "tests/test_validation.cpp", "sonar.py", "wave.py", "wave_model.py",
+        "wave_analysis.py", "problems/washer_problem/problem_statement.echo",
+    )
+    missing = [name for name in required if not (root / name).is_file()]
+    if not missing:
+        return
+    archive = Path.home() / "Downloads/ORCAS-source.tar.gz"
+    download = ("Use the complete source archive in ~/Downloads."
+                if archive.is_file() else
+                "First download the COMPLETE ORCAS-source.tar.gz into ~/Downloads; "
+                "that file is not currently there.")
+    raise InstallError(
+        f"Incomplete ORCAS source directory: {root}\n"
+        "Missing required files:\n  " + "\n  ".join(missing) + "\n\n"
+        "install.py needs the whole project. ORCAS.zip is only an update package.\n"
+        + download + "\n"
+        "Extract every file, not only install.py or the documentation. For the\n"
+        "standard ~/projects/orcas location, run:\n\n"
+        '  mkdir -p "$HOME/projects" &&\n'
+        '  tar -xzf "$HOME/Downloads/ORCAS-source.tar.gz" -C "$HOME/projects" &&\n'
+        '  cd "$HOME/projects/orcas" &&\n'
+        '  ./install.py\n\n'
+        "These commands also complete an existing partial source directory.\n"
+        "Nothing needs to be deleted. Extraction replaces matching source files;\n"
+        "keep any local edits you want before extracting."
+    )
 
 
 def missing_packages():

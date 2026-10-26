@@ -208,6 +208,51 @@ class InstallTests(unittest.TestCase):
         self.assertNotIn("ORCAS is ready", out.getvalue())
         self.assertIn("stop", err.getvalue())
 
+    def test_partial_source_tree_stops_before_mutation_with_full_extraction_steps(self):
+        partial = self.root / "partial"
+        partial.mkdir()
+        script = partial / "install.py"
+        script.write_bytes(Path(install.__file__).read_bytes())
+        script.chmod(0o755)
+        (partial / "my-model.json").write_text('{"keep":"my authored model"}\n')
+        home = self.root / "home"
+        home.mkdir()
+        before = {p.relative_to(partial): (p.read_bytes(), p.stat().st_mode)
+                  for p in partial.rglob("*") if p.is_file()}
+        result = subprocess.run([str(script)], cwd=self.root, capture_output=True,
+                                text=True, timeout=10,
+                                env=dict(os.environ, HOME=str(home)))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Missing required files:", result.stderr)
+        self.assertIn("source/main.cpp", result.stderr)
+        self.assertIn("Makefile", result.stderr)
+        self.assertIn("COMPLETE ORCAS-source.tar.gz", result.stderr)
+        self.assertIn("that file is not currently there", result.stderr)
+        self.assertIn('tar -xzf "$HOME/Downloads/ORCAS-source.tar.gz" -C "$HOME/projects"',
+                      result.stderr)
+        self.assertIn("Nothing needs to be deleted", result.stderr)
+        self.assertNotIn("ORCAS is ready", result.stdout)
+        after = {p.relative_to(partial): (p.read_bytes(), p.stat().st_mode)
+                 for p in partial.rglob("*") if p.is_file()}
+        self.assertEqual(after, before)
+        self.assertFalse((partial / "build").exists())
+        self.assertFalse((partial / ".venv").exists())
+        self.assertFalse((partial / "third_party").exists())
+
+    def test_partial_tree_with_downloaded_archive_points_to_extraction(self):
+        archive = self.root / "Downloads/ORCAS-source.tar.gz"
+        archive.parent.mkdir()
+        archive.write_bytes(b"download already present")
+        with patch.object(install.Path, "home", return_value=self.root):
+            with self.assertRaises(install.InstallError) as caught:
+                install.require_source_tree(self.root)
+        self.assertIn("Use the complete source archive in ~/Downloads", str(caught.exception))
+        self.assertNotIn("not currently there", str(caught.exception))
+        self.assertEqual(archive.read_bytes(), b"download already present")
+
+    def test_complete_project_passes_source_preflight(self):
+        install.require_source_tree(install.ROOT)
+
     def test_auto_jobs_balances_cpu_memory_and_unknown_memory(self):
         for cpus, memory_gib, expected in ((1, 64, 1), (16, 32, 10),
                                            (8, 16, 5), (64, 8, 2),

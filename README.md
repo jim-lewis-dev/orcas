@@ -17,12 +17,26 @@ processing, mission scheduling, logical prerequisites, and grid planning.
 
 ## Install and run
 
-On Ubuntu 24.04 on an Intel/AMD 64-bit computer, open a terminal in the full
-ORCAS source directory:
+On Ubuntu 24.04 on an Intel/AMD 64-bit computer, download the **complete
+`ORCAS-source.tar.gz`** to `~/Downloads`. Then copy this entire block into a
+terminal, from any directory:
 
 ```bash
+mkdir -p "$HOME/projects" &&
+tar -xzf "$HOME/Downloads/ORCAS-source.tar.gz" -C "$HOME/projects" &&
+cd "$HOME/projects/orcas" &&
 ./install.py
 ```
+
+The archive contains an `orcas/` directory, so extraction creates
+`~/projects/orcas` for you. Extract the **whole archive**, not just `install.py`
+or a few named files. This block also repairs a directory containing only those
+partially extracted installer files. Do not use it to overwrite an existing
+checkout with local source edits; use the update procedure below for that.
+
+If you already have the complete source tree and are retrying an interrupted
+installation, run `cd ~/projects/orcas && ./install.py`. There is no need to
+delete the directory or extract it again. Run the installer as your normal user.
 
 The installer installs missing system prerequisites, creates a project-local
 Python environment, builds OR-Tools and ORCAS, runs the tests, and compiles and
@@ -302,23 +316,30 @@ problem. Invalid input never authorizes overwriting the previous result.
 
 ## Updates and source exports
 
-An update ZIP contains changes for an existing ORCAS checkout, including any
-updated documentation. Download it as `~/Downloads/ORCAS.zip`, then run from
-your checkout:
+`ORCAS-source.tar.gz` is the complete source for a **new installation**.
+`ORCAS.zip` is an update for an **existing Git checkout** and cannot create a
+complete installation. A source-archive installation does not include Git
+history; the updater requires an existing Git repository.
+
+An update ZIP includes changed source and documentation. Download it as
+`~/Downloads/ORCAS.zip`, then run from your Git checkout:
 
 ```bash
 python3 update.py
-make -j2
-python3 export.py
 ```
 
-The updater applies changed files, commits only those files, then removes the
-downloaded ZIP after a successful commit. It refuses existing tracked changes
+The updater applies changed files, runs `make -j2 test` using `.venv/bin/python`
+when available, commits only those files, then removes the downloaded ZIP after
+the checks and commit succeed. Already-applied packages are checked again before
+their ZIP is removed. If checks fail, the ZIP and applied working-tree changes
+remain and no update commit is made. Fix the cause, then explicitly finish or
+undo those tracked changes before retrying. It refuses existing tracked changes
 and collisions with untracked files that the patch would replace. Unrelated
 untracked files are preserved. Commit or otherwise resolve tracked work before
 updating. An optional archive path, `--downloads`, and `--project` are supported;
 see `python3 update.py --help`.
 
+To share the current project for review, run `python3 export.py` separately.
 The exporter creates `ORCAS-snapshot.zip`, including source, documentation,
 examples, and Git/environment context in `project-state.json`. It includes
 uncommitted source work but excludes build outputs, archives, and the OR-Tools
