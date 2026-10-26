@@ -1,13 +1,17 @@
 # Install and run ORCAS
 
-The installer targets Ubuntu 22.04 and 24.04 with Python 3.10 or newer. Keep the
-project in a path without spaces, such as `~/projects/orcas`.
+The primary installation target is Ubuntu 24.04 on Intel/AMD 64-bit computers,
+with Python 3.12. Ubuntu 22.04 with Python 3.10 is also an intended target, but
+needs a separate fresh-computer verification. Keep the project in a path
+without spaces, such as `~/projects/orcas`.
 
 From the complete source directory:
 
 ```bash
-python3 install.py
+./install.py
 ```
+
+Run it as your normal user. The script uses sudo only for missing system packages.
 
 This one command:
 
@@ -17,11 +21,40 @@ This one command:
 3. Reuses a complete compatible OR-Tools 9.14 build, or downloads and builds
    the pinned OR-Tools source with CP-SAT, CBC, HiGHS, GLPK and SCIP enabled.
 4. Builds ORCAS, Echo and Wayfinder and runs the complete project test suite.
-5. Solves a fresh copy of the washer example at `build/demo/washer.json` and
+5. Compiles the washer Echo example to `build/demo/washer.json`, solves it, and
    checks its proven optimal utility is **200**.
 
-The installer prints success only after these checks pass. Example source files
-are unchanged. The demo copy is regenerated on each successful run.
+The installer reports five stages with their elapsed times and prints success
+only after these checks pass. It checks that Python can import both Matplotlib
+and Tk. Example source files are unchanged. The demo is regenerated after tests
+pass on each run.
+
+Native dependency downloads, configuration and compilation show periodic
+progress instead of every compiler warning. Errors are displayed, and a failed
+command also prints its last output and the log location. Complete native and
+ORCAS build/test output is saved to `build/install.log`, which is replaced on
+each installer run. ORCAS build/test output remains visible in the terminal.
+For the full native output in the terminal as well:
+
+```bash
+./install.py --verbose
+```
+
+For a fresh computer, obtain the complete source archive or clone the repository.
+The source archive contains an `orcas/` directory and preserves executable
+permissions. With `ORCAS-source.tar.gz` in Downloads, use a new directory:
+
+```bash
+mkdir -p ~/projects
+mkdir ~/projects/orcas &&
+tar -xzf ~/Downloads/ORCAS-source.tar.gz -C ~/projects/orcas --strip-components=1 &&
+cd ~/projects/orcas &&
+./install.py
+```
+
+The command stops if `~/projects/orcas` already exists. Choose another new
+directory in that case. A fresh installation needs no native-dependency archive
+from another computer.
 
 The first native build downloads several dependencies and can take a substantial
 amount of time. Later runs reuse them. All project binaries, native dependencies
@@ -63,17 +96,26 @@ directory before further native dependency compilation.
 
 ## Installation choices and recovery
 
-The default uses at most two parallel compile jobs, reduced to one when available
-memory is low. A larger computer can opt into more:
+The default selects parallel compile jobs from usable CPUs and available memory.
+It budgets 3 GiB per job and leaves 1 GiB of available memory as headroom, with a
+minimum of one job. CPU affinity and enclosing Linux cgroup v2 limits are taken
+into account. If memory information is unavailable, it uses at most two jobs.
+The selected count and detected resources are printed at startup. This is a
+resource estimate, not a guarantee of peak compiler memory use.
+
+To choose the count explicitly:
 
 ```bash
-python3 install.py --jobs 4
+./install.py --jobs 4
 ```
+
+`--jobs` overrides automatic selection. Build concurrency affects installation
+speed; it does not change solver thread settings for your models.
 
 If prerequisites are already provided, skip all apt/sudo activity:
 
 ```bash
-python3 install.py --no-system-packages
+./install.py --no-system-packages
 ```
 
 The package list is `build-essential git cmake pkg-config patch python3-venv
@@ -87,17 +129,42 @@ tracked source edits, the installer stops instead of replacing it. Its diagnosti
 identifies the directory needing attention. An incomplete Python environment is
 also left intact for explicit repair.
 
+To repeat the full ORCAS source-install test, remove its generated `bin/`,
+`build/`, `.venv/`, and `third_party/or-tools/` directories, then rerun
+`./install.py`. Keep wanted results from `build/` first. This retains the project
+source and Git history. Ubuntu packages and user download caches remain on the
+computer, so this repeats the native compilation but does not reproduce a fresh
+operating system.
+
 For ordinary source updates after installation:
 
 ```bash
 make -j2 test PYTHON=.venv/bin/python
 ```
 
+## Removing the installation
+
+A separate uninstaller is unnecessary: the installer puts ORCAS executables,
+native dependency sources/libraries, and its Python environment inside the
+project directory. It does not install a service or add shell/PATH settings.
+
+To discard generated build files while keeping source and models, use
+`make clean`. This also removes results stored under `build/`, including the
+installation demo; keep any results you want before cleaning. The downloaded
+native dependency tree (`third_party/or-tools/`) and Python environment
+(`.venv/`) can be removed separately when you want to reclaim their space.
+
+To remove ORCAS completely, keep any authored models or results you want and
+delete its project directory. Ubuntu packages installed through apt remain
+system-managed prerequisites; they may be used by other software and are not
+automatically removed with ORCAS. Package-manager download caches are also
+managed by Ubuntu. Python/Matplotlib may create their normal user cache files.
+
 ## Dependency identity and verification
 
 New source builds use Google's official `v9.14` tag, checked against commit
 `0d60e8afe450ec817f510aae965ab8898310cb41`. The complete Git history lets OR-Tools
-compute its own build number. Source and generated files live at
+compute its own build number, **9.14.6206**. Source and generated files live at
 `third_party/or-tools` and `third_party/or-tools/build` respectively.
 
 The previously supplied native archive identifies itself as **9.14.6213**; its
@@ -107,15 +174,23 @@ does not assert that it is byte-identical to a new build from the pinned tag.
 
 The CMake configuration builds dependencies and shared C++ libraries, explicitly
 enables all five adapters, and disables OR-Tools language wrappers, examples,
-samples and unrelated executables. ORCAS does not need the OR-Tools Python wheel.
+samples and unrelated executables. OR-Tools 9.14 requires its Gurobi loader and
+MathOpt components for a complete MPSolver link, so those upstream defaults stay
+enabled. This builds OR-Tools interface code; it does not install the commercial
+Gurobi solver or require a Gurobi license. ORCAS exposes the five backends listed
+above and does not need the OR-Tools Python wheel.
 Matplotlib is pinned in `requirements.txt`; its transitive dependencies are
 resolved by pip for the host Python version.
 
-The supplied native-build path and installer failure/recovery behavior are
-tested. A complete cold native source build on a fresh computer remains to be
-verified; the installer runs the same tests before declaring that installation
-successful. This is an automated source installation, not a prebuilt binary
-distribution.
+Fresh installation has completed on Ubuntu 24.04 x86_64, including automatic
+apt setup, Python environment creation, downloading and compiling OR-Tools,
+the full project tests, and the demonstration's proven optimum of 200.
+Additional source-build verification used Ubuntu 24.04.3, GCC 13.3, CMake 3.28.3
+and Python 3.12.14. End-to-end checks passed for all five solver backends, Echo,
+hints, locks, uniqueness, Wayfinder, a 16-case WAVE study, and all three Sonar
+plots rendered without a display. Executables were exercised from another
+working directory, and rerunning the installer reused the native build.
+Opening an interactive Sonar window still needs confirmation on a desktop.
 
 Upstream references:
 

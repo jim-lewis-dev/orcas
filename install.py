@@ -2,14 +2,19 @@
 """Install ORCAS locally, run its checks, and solve the washer example."""
 
 import argparse
+import codecs
+from collections import deque
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 
 
 ROOT = Path(__file__).resolve().parent
@@ -19,34 +24,180 @@ ORTOOLS_COMMIT = "0d60e8afe450ec817f510aae965ab8898310cb41"
 NATIVE_FLAGS = (
     "BUILD_DEPS", "BUILD_SHARED_LIBS", "BUILD_CXX",
     "USE_COINOR", "USE_GLPK", "USE_HIGHS", "USE_SCIP",
+    # OR-Tools 9.14's MPSolver always references its Gurobi loader; that loader's
+    # CMake target also requires MathOpt's protobuf target. Keep both upstream
+    # defaults enabled. This builds loader code, not a commercial solver SDK.
+    "USE_GUROBI", "BUILD_MATH_OPT",
 )
 APT_PACKAGES = (
     "build-essential", "git", "cmake", "pkg-config", "patch",
     "python3-venv", "python3-tk", "ca-certificates",
 )
+GIB = 1024 ** 3
+BUILD_PROGRESS_SECONDS = 15
 
 
 class InstallError(Exception):
     pass
 
 
-def run(command, *, cwd=ROOT, env=None, capture=False):
+@contextmanager
+def stage(label):
+    started = time.monotonic()
+    print(f"\n{label}", flush=True)
+    yield
+    print(f"Finished {label}: {time.monotonic() - started:.1f} seconds", flush=True)
+
+
+def run(command, *, cwd=ROOT, env=None, capture=False, log_path=None,
+        verbose=False, label="Building"):
     command = [str(part) for part in command]
+    if log_path is not None and not capture:
+        return run_logged(command, cwd=cwd, env=env, log_path=log_path,
+                          verbose=verbose, label=label)
     print("+ " + shlex.join(command), flush=True)
     return subprocess.run(command, cwd=cwd, env=env, check=True, text=True,
                           stdout=subprocess.PIPE if capture else None).stdout
 
 
-def default_jobs():
-    """Keep source builds modest; allow an explicit override on larger hosts."""
-    jobs = min(2, os.cpu_count() or 1)
+def run_logged(command, *, cwd, env, log_path, verbose, label):
+    """Keep complete build output on disk while reporting bounded progress."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    print(label + ("; full output follows." if verbose else "..."), flush=True)
+    started = time.monotonic()
+    next_progress = started + BUILD_PROGRESS_SECONDS
+    latest_percent = ""
+    warning_count = 0
+    tail = deque(maxlen=30)
+    pending = ""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    with log_path.open("ab", buffering=0) as log:
+        log.write(("\n+ " + shlex.join(command) + "\n").encode())
+        output_start = log.tell()
+        # A separate process group lets Ctrl-C stop compilers as well as make.
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=log,
+                              stderr=subprocess.STDOUT, start_new_session=True) as process:
+            try:
+                with log_path.open("rb") as reader:
+                    reader.seek(output_start)
+                    while True:
+                        try:
+                            interval = 0.2 if verbose else min(1, max(0.01, next_progress - time.monotonic()))
+                            process.wait(timeout=interval)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        chunk = reader.read(1024 * 1024)
+                        done = process.poll() is not None and not chunk
+                        text = decoder.decode(chunk, final=done)
+                        if verbose and text:
+                            print(text, end="", flush=True)
+                        pending += text.replace("\r", "\n")
+                        lines = pending.split("\n")
+                        pending = lines.pop()
+                        if done and pending:
+                            lines.append(pending)
+                            pending = ""
+                        for line in lines:
+                            tail.append(line)
+                            if "warning:" in line.lower():
+                                warning_count += 1
+                            if command[:2] == ["cmake", "--build"]:
+                                match = re.match(r"\[\s*(\d+)%\]", line)
+                                if match:
+                                    latest_percent = f" {match[1]}%"
+                            if not verbose and re.search(
+                                    r"(?:fatal error:|error:|CMake Error|undefined reference|FAILED:)", line):
+                                print(line, file=sys.stderr, flush=True)
+                        now = time.monotonic()
+                        if not verbose and process.poll() is None and now >= next_progress:
+                            print(f"{label}:{latest_percent} working, {now - started:.0f}s elapsed",
+                                  flush=True)
+                            next_progress = now + BUILD_PROGRESS_SECONDS
+                        if done:
+                            break
+            except BaseException:
+                stop_build(process)
+                raise
+        if process.returncode:
+            if not verbose and tail:
+                print("Last build output:\n" + "\n".join(tail), file=sys.stderr)
+            raise InstallError(f"{label} failed (exit {process.returncode}). Full output: {log_path}")
+    if warning_count and not verbose:
+        print(f"{label}: {warning_count} warning line(s); details in {log_path}", flush=True)
+    print(f"{label} finished in {time.monotonic() - started:.1f} seconds", flush=True)
+
+
+def stop_build(process):
+    """Stop the build's process group without leaving child compilers running."""
     try:
-        memory = Path("/proc/meminfo").read_text()
-        available_kib = int(re.search(r"MemAvailable:\s+(\d+)", memory)[1])
-        jobs = min(jobs, max(1, available_kib // (3 * 1024 * 1024)))
-    except (OSError, TypeError, ValueError):
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
         pass
-    return jobs
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def read_system_file(path):
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return ""
+
+
+def cgroup_directories():
+    """Include enclosing cgroup v2 limits, including a namespaced mount root."""
+    root = Path("/sys/fs/cgroup")
+    directories = [root]
+    for line in read_system_file("/proc/self/cgroup").splitlines():
+        if line.startswith("0::"):
+            relative = Path(line[3:].lstrip("/"))
+            if ".." not in relative.parts:
+                current = root / relative
+                while current != root:
+                    directories.append(current)
+                    current = current.parent
+            break
+    return directories
+
+
+def build_resources():
+    """Estimate available CPU/RAM, respecting affinity and cgroup v2 limits."""
+    cpus = os.cpu_count() or 1
+    try:
+        cpus = min(cpus, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    match = re.search(r"^MemAvailable:\s+(\d+)\s+kB", read_system_file("/proc/meminfo"), re.M)
+    memory = int(match[1]) * 1024 if match else None
+    for directory in cgroup_directories():
+        quota = read_system_file(directory / "cpu.max").split()
+        if len(quota) == 2 and all(part.isdigit() for part in quota) and int(quota[1]) > 0:
+            cpus = min(cpus, max(1, int(quota[0]) // int(quota[1])))
+        limit = read_system_file(directory / "memory.max").strip()
+        used = read_system_file(directory / "memory.current").strip()
+        if limit.isdigit() and used.isdigit():
+            # Inactive file cache can be reclaimed; don't count it as busy RAM.
+            match = re.search(r"^inactive_file\s+(\d+)",
+                              read_system_file(directory / "memory.stat"), re.M)
+            cache = min(int(used), int(match[1])) if match else 0
+            remaining = max(0, int(limit) - int(used) + cache)
+            memory = remaining if memory is None else min(memory, remaining)
+    return max(1, cpus), memory
+
+
+def default_jobs(resources=None):
+    """Budget 3 GiB per compiler and retain 1 GiB of available memory."""
+    cpus, memory = build_resources() if resources is None else resources
+    if memory is None:
+        return min(cpus, 2)
+    return min(cpus, max(1, (memory - GIB) // (3 * GIB)))
 
 
 def check_platform(root=ROOT):
@@ -100,6 +251,8 @@ def ensure_python(root=ROOT):
         raise InstallError(f"{venv} is incomplete. Repair or remove that environment, then rerun.")
     run([python, "-m", "pip", "install", "--disable-pip-version-check",
          "-r", root / "requirements.txt"], cwd=root)
+    # Import works without a display; an actual window needs a desktop session.
+    run([python, "-c", "import tkinter; import matplotlib"], cwd=root)
     env = os.environ.copy()
     env["PATH"] = str(venv / "bin") + os.pathsep + env.get("PATH", "")
     # The test suite renders figures without requiring a desktop session.
@@ -140,12 +293,11 @@ def configure_command(source):
         *[f"-D{flag}=ON" for flag in NATIVE_FLAGS],
         "-DBUILD_PYTHON=OFF", "-DBUILD_JAVA=OFF", "-DBUILD_DOTNET=OFF",
         "-DBUILD_SAMPLES=OFF", "-DBUILD_EXAMPLES=OFF", "-DBUILD_TESTING=OFF",
-        "-DBUILD_FLATZINC=OFF", "-DBUILD_MATH_OPT=OFF",
-        "-DUSE_GUROBI=OFF", "-DUSE_XPRESS=OFF", "-DUSE_CPLEX=OFF",
+        "-DBUILD_FLATZINC=OFF", "-DUSE_XPRESS=OFF", "-DUSE_CPLEX=OFF",
     ]
 
 
-def ensure_native(jobs, env, root=ROOT):
+def ensure_native(jobs, env, root=ROOT, *, log_path=None, verbose=False):
     source = root / "third_party/or-tools"
     if native_ready(source):
         version = read_cache(source / "build/CMakeCache.txt")["CMAKE_PROJECT_VERSION"]
@@ -157,7 +309,8 @@ def ensure_native(jobs, env, root=ROOT):
         source.parent.mkdir(parents=True, exist_ok=True)
         # Full history preserves OR-Tools' own patch-number calculation from v9.0.
         run(["git", "clone", "--branch", ORTOOLS_TAG, "--single-branch",
-             ORTOOLS_URL, source], cwd=root, env=env)
+             ORTOOLS_URL, source], cwd=root, env=env, log_path=log_path,
+            verbose=verbose, label="Downloading OR-Tools")
     if not (source / ".git").is_dir() or not (source / "CMakeLists.txt").is_file():
         raise InstallError(f"{source} is an incomplete or incompatible existing dependency tree. "
                            "It was not replaced. Restore its matching native build, or move it "
@@ -176,52 +329,79 @@ def ensure_native(jobs, env, root=ROOT):
         raise InstallError("The existing OR-Tools CMake cache belongs to another location. "
                            "Remove only third_party/or-tools/build before rebuilding here.")
     print("Building OR-Tools and its solver dependencies. The first build can take a while.", flush=True)
-    run(configure_command(source), cwd=root, env=env)
+    run(configure_command(source), cwd=root, env=env, log_path=log_path,
+        verbose=verbose, label="Configuring native dependencies")
     run(["cmake", "--build", source / "build", "--config", "Release",
-         "--target", "ortools", "--parallel", jobs], cwd=root, env=env)
+         "--target", "ortools", "--parallel", jobs], cwd=root, env=env,
+        log_path=log_path, verbose=verbose, label="Compiling native dependencies")
     if not native_ready(source):
         raise InstallError("Native build finished without the required headers, libraries, or solver settings.")
 
 
-def build_and_check(jobs, python, env, root=ROOT):
-    run(["make", f"-j{jobs}", "test", f"PYTHON={python}"], cwd=root, env=env)
+def build_and_check(jobs, python, env, root=ROOT, *, log_path=None):
+    with stage("4/5 Build ORCAS and run the tests"):
+        run(["make", f"-j{jobs}", "test", f"PYTHON={python}"], cwd=root, env=env,
+            log_path=log_path, verbose=True, label="ORCAS build and tests")
+    with stage("5/5 Compile and solve the Echo demonstration"):
+        demo = solve_demo(env, root)
+    print("\nORCAS is ready. All checks passed; washer optimal utility: 200.", flush=True)
+    print("Saved demonstration: " + str(demo))
+    print("View it on a desktop:")
+    print("  " + shlex.join([str(python), str(root / "sonar.py"), str(demo)]))
+    print("Run the WAVE example:")
+    print("  " + shlex.join([str(python), str(root / "wave.py"),
+                             str(root / "problems/wave/model.echo"),
+                             str(root / "problems/wave/study.json"), "--threads", "1",
+                             "-o", str(root / "build/demo/wave.json")]))
+
+
+def solve_demo(env, root=ROOT):
     demo = root / "build/demo/washer.json"
     demo.parent.mkdir(parents=True, exist_ok=True)
-    problem = json.loads((root / "problems/washer_problem/problem_statement.json").read_text())
-    problem.pop("solution", None)
-    demo.write_text(json.dumps(problem, indent=2) + "\n")
+    run([root / "bin/echo", root / "problems/washer_problem/problem_statement.echo",
+         "-o", demo], cwd=root, env=env)
     # A different working directory also checks the executable-relative library path.
     run([root / "bin/orcas", demo, "--backend", "cp_sat", "--threads", "1",
          "--time-limit", "15"], cwd=demo.parent, env=env)
     result = json.loads(demo.read_text()).get("solution", {})
     if result.get("status") != "optimal" or result.get("objective") != 200:
         raise InstallError("The washer demonstration did not prove its expected optimum of 200.")
-    print("\nORCAS is ready. All checks passed; washer optimal utility: 200.", flush=True)
-    print("Saved demonstration: " + str(demo))
-    print("View it on a desktop:")
-    print("  " + shlex.join([str(python), str(root / "sonar.py"), str(demo)]))
-    print("WAVE preview:")
-    print("  " + shlex.join([str(python), str(root / "wave.py"),
-                             str(root / "problems/wave/model.echo"),
-                             str(root / "problems/wave/study.json"), "--preview"]))
+    return demo
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--jobs", type=int, default=default_jobs(), metavar="N",
-                        help="parallel compile jobs (default: at most 2, limited by available memory)")
+    parser.add_argument("--jobs", type=int, metavar="N",
+                        help="parallel compile jobs (default: selected from available CPU and memory)")
+    parser.add_argument("--verbose", action="store_true",
+                        help="show complete native build output as well as saving build/install.log")
     parser.add_argument("--no-system-packages", action="store_true",
                         help="do not invoke apt/sudo; prerequisites must already be installed")
     args = parser.parse_args(argv)
-    if args.jobs < 1:
+    if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be at least 1")
+    started = time.monotonic()
     try:
         check_platform()
-        print(f"Installing in {ROOT}, with {args.jobs} compile job(s).", flush=True)
-        ensure_prerequisites(args.no_system_packages)
-        python, env = ensure_python()
-        ensure_native(args.jobs, env)
-        build_and_check(args.jobs, python, env)
+        resources = build_resources()
+        jobs = default_jobs(resources) if args.jobs is None else args.jobs
+        cpus, memory = resources
+        print(f"Installing in {ROOT}, with {jobs} compile job(s).", flush=True)
+        ram = f"{memory / GIB:.1f} GiB available RAM" if memory is not None else "available RAM unknown"
+        choice = "automatic" if args.jobs is None else "--jobs override"
+        print(f"Build resources: {cpus} usable CPU(s), {ram}; {choice}.", flush=True)
+        log_path = ROOT / "build/install.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(f"ORCAS installation: {jobs} compile job(s)\n", encoding="utf-8")
+        print(f"Build log: {log_path} (replaced on each installer run)", flush=True)
+        with stage("1/5 System prerequisites"):
+            ensure_prerequisites(args.no_system_packages)
+        with stage("2/5 Python environment and plotting dependencies"):
+            python, env = ensure_python()
+        with stage("3/5 Download and build OR-Tools with all five solvers"):
+            ensure_native(jobs, env, log_path=log_path, verbose=args.verbose)
+        build_and_check(jobs, python, env, log_path=log_path)
+        print(f"Total installation time: {time.monotonic() - started:.1f} seconds", flush=True)
     except (InstallError, OSError, subprocess.CalledProcessError) as error:
         print(f"Installation stopped: {error}", file=sys.stderr)
         print("Fix the reported problem and rerun the same command; existing files are retained.", file=sys.stderr)

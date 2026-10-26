@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,12 @@ class InstallTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.source = self.root / "third_party/or-tools"
         self.env = {"PATH": os.environ.get("PATH", "")}
+        self.console = io.StringIO()
+        self.errors = io.StringIO()
+        for redirect in (contextlib.redirect_stdout(self.console),
+                         contextlib.redirect_stderr(self.errors)):
+            redirect.__enter__()
+            self.addCleanup(redirect.__exit__, None, None, None)
 
     def native_tree(self, version="9.14.6213", missing_flag=None):
         files = ["ortools/sat/cp_model.h", "build/ortools/sat/cp_model.pb.h",
@@ -48,8 +55,10 @@ class InstallTests(unittest.TestCase):
     def test_requires_compatible_version_all_backends_and_headers(self):
         self.native_tree(version="9.15.0")
         self.assertFalse(install.native_ready(self.source))
-        self.native_tree(missing_flag="USE_GLPK")
-        self.assertFalse(install.native_ready(self.source))
+        for flag in ("USE_GLPK", "USE_GUROBI", "BUILD_MATH_OPT"):
+            with self.subTest(flag=flag):
+                self.native_tree(missing_flag=flag)
+                self.assertFalse(install.native_ready(self.source))
         self.native_tree()
         self.assertTrue(install.native_ready(self.source))
         (self.source / "build/ortools/sat/cp_model.pb.h").unlink()
@@ -102,6 +111,9 @@ class InstallTests(unittest.TestCase):
         configure = next(command for command in commands if command[:2] == ["cmake", "-S"])
         for backend in ("USE_COINOR", "USE_GLPK", "USE_HIGHS", "USE_SCIP"):
             self.assertIn(f"-D{backend}=ON", configure)
+        # Disabling these leaves unresolved Gurobi loader symbols in v9.14.
+        self.assertIn("-DUSE_GUROBI=ON", configure)
+        self.assertIn("-DBUILD_MATH_OPT=ON", configure)
         self.assertIn("--branch", commands[0])
         self.assertIn(install.ORTOOLS_TAG, commands[0])
         self.assertEqual(commands[-1][-2:], ["--parallel", "3"])
@@ -141,13 +153,16 @@ class InstallTests(unittest.TestCase):
                 install.build_and_check(2, Path("python"), self.env, self.root)
         self.assertEqual(demo.read_text(), "existing demo")
 
-    def test_demo_is_fresh_copy_and_wrong_optimum_is_failure(self):
-        original = self.root / "problems/washer_problem/problem_statement.json"
+    def test_demo_compiles_echo_and_wrong_optimum_is_failure(self):
+        original = self.root / "problems/washer_problem/problem_statement.echo"
         original.parent.mkdir(parents=True)
-        contents = json.dumps({"simulation_duration": 5, "solution": {"objective": 999}})
+        contents = 'simulation duration 5\n'
         original.write_text(contents)
 
         def execute(command, **kwargs):
+            if command[0] == self.root / "bin/echo":
+                self.assertEqual(command[1], original)
+                Path(command[-1]).write_text(json.dumps({"simulation_duration": 5}))
             if command[0] == self.root / "bin/orcas":
                 demo = Path(command[1])
                 self.assertNotIn("solution", json.loads(demo.read_text()))
@@ -157,6 +172,21 @@ class InstallTests(unittest.TestCase):
             with self.assertRaisesRegex(install.InstallError, "expected optimum"):
                 install.build_and_check(2, Path("python"), self.env, self.root)
         self.assertEqual(original.read_text(), contents)
+
+    def test_demo_compile_failure_does_not_run_solver_or_report_ready(self):
+        commands = []
+
+        def execute(command, **kwargs):
+            commands.append(command)
+            if command[0] == self.root / "bin/echo":
+                raise subprocess.CalledProcessError(1, command)
+
+        with patch.object(install, "run", side_effect=execute), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(subprocess.CalledProcessError):
+                install.build_and_check(2, Path("python"), self.env, self.root)
+        self.assertNotIn("ORCAS is ready", output.getvalue())
+        self.assertFalse(any(command[0] == self.root / "bin/orcas" for command in commands))
 
     def test_existing_non_venv_directory_is_not_modified(self):
         venv = self.root / ".venv"
@@ -177,6 +207,130 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertNotIn("ORCAS is ready", out.getvalue())
         self.assertIn("stop", err.getvalue())
+
+    def test_auto_jobs_balances_cpu_memory_and_unknown_memory(self):
+        for cpus, memory_gib, expected in ((1, 64, 1), (16, 32, 10),
+                                           (8, 16, 5), (64, 8, 2),
+                                           (8, 3, 1), (8, 0, 1),
+                                           (64, None, 2), (1, None, 1)):
+            with self.subTest(cpus=cpus, memory_gib=memory_gib):
+                memory = memory_gib * install.GIB if memory_gib is not None else None
+                jobs = install.default_jobs((cpus, memory))
+                self.assertEqual(jobs, expected)
+                self.assertLessEqual(jobs, cpus)
+
+    def test_affinity_and_enclosing_cgroup_limits_prevent_host_overallocation(self):
+        files = {
+            "/proc/meminfo": "MemAvailable: 67108864 kB\n",
+            "/proc/self/cgroup": "0::/restricted/session\n",
+            "/sys/fs/cgroup/cpu.max": "max 100000\n",
+            "/sys/fs/cgroup/restricted/cpu.max": "200000 100000\n",
+            "/sys/fs/cgroup/restricted/memory.max": str(8 * install.GIB),
+            "/sys/fs/cgroup/restricted/memory.current": str(2 * install.GIB),
+            "/sys/fs/cgroup/restricted/memory.stat": f"inactive_file {install.GIB}\n",
+        }
+        with patch.object(install, "read_system_file", side_effect=lambda p: files.get(str(p), "")), \
+                patch.object(install.os, "cpu_count", return_value=32), \
+                patch.object(install.os, "sched_getaffinity", return_value=set(range(8))):
+            resources = install.build_resources()
+        self.assertEqual(resources, (2, 7 * install.GIB))
+        self.assertEqual(install.default_jobs(resources), 2)
+
+    def test_affinity_is_used_when_no_cgroup_limits_exist(self):
+        with patch.object(install, "read_system_file", return_value=""), \
+                patch.object(install.os, "cpu_count", return_value=32), \
+                patch.object(install.os, "sched_getaffinity", return_value={0, 1, 2}):
+            self.assertEqual(install.build_resources(), (3, None))
+
+    def test_missing_or_malformed_resource_information_is_conservative(self):
+        files = {
+            "/proc/self/cgroup": "0::/../../outside\n",
+            "/sys/fs/cgroup/cpu.max": "100000 0\n",
+            "/sys/fs/cgroup/memory.max": "not-a-number",
+            "/sys/fs/cgroup/memory.current": "bad",
+        }
+        with patch.object(install, "read_system_file", side_effect=lambda p: files.get(str(p), "")), \
+                patch.object(install.os, "cpu_count", return_value=None), \
+                patch.object(install.os, "sched_getaffinity", side_effect=OSError):
+            self.assertEqual(install.build_resources(), (1, None))
+            self.assertEqual(install.cgroup_directories(), [Path("/sys/fs/cgroup")])
+            self.assertEqual(install.default_jobs(), 1)
+
+    def test_explicit_jobs_override_and_log_are_passed_through(self):
+        for argv, expected, verbose in (([], 5, False), (["--jobs", "7", "--verbose"], 7, True)):
+            with self.subTest(argv=argv), \
+                    patch.object(install, "ROOT", self.root), \
+                    patch.object(install, "check_platform"), \
+                    patch.object(install, "build_resources", return_value=(8, 16 * install.GIB)), \
+                    patch.object(install, "ensure_prerequisites"), \
+                    patch.object(install, "ensure_python", return_value=(Path("python"), self.env)), \
+                    patch.object(install, "ensure_native") as native, \
+                    patch.object(install, "build_and_check") as build:
+                self.assertEqual(install.main(argv), 0)
+            log = self.root / "build/install.log"
+            native.assert_called_once_with(expected, self.env, log_path=log, verbose=verbose)
+            build.assert_called_once_with(expected, Path("python"), self.env, log_path=log)
+            self.assertIn(f"{expected} compile job(s)", log.read_text())
+
+    def test_quiet_build_keeps_warnings_in_log_and_reports_live_progress(self):
+        log = self.root / "build/install.log"
+        code = "import time; print('dependency warning: example', flush=True); time.sleep(.12); print('done')"
+        with patch.object(install, "BUILD_PROGRESS_SECONDS", 0.02):
+            install.run([sys.executable, "-u", "-c", code], cwd=self.root,
+                        log_path=log, label="Compiling dependencies")
+        self.assertIn("dependency warning: example\ndone\n", log.read_text())
+        self.assertNotIn("dependency warning: example", self.console.getvalue())
+        self.assertIn("1 warning line(s)", self.console.getvalue())
+        self.assertIn("working,", self.console.getvalue())
+        self.assertIn("finished", self.console.getvalue())
+
+    def test_verbose_output_is_also_saved_and_multiple_commands_append(self):
+        log = self.root / "build/install.log"
+        for message in ("first output", "second output"):
+            install.run([sys.executable, "-c", f"print({message!r})"], cwd=self.root,
+                        log_path=log, verbose=True)
+            self.assertIn(message, self.console.getvalue())
+        self.assertIn("first output\n", log.read_text())
+        self.assertIn("second output\n", log.read_text())
+
+    def test_cmake_percentage_is_shown_without_compiler_line_noise(self):
+        command = self.root / "cmake"
+        command.write_text(f"#!{sys.executable}\nimport time\n"
+                           "print('[ 25%] Building CXX object example.cc.o', flush=True)\n"
+                           "time.sleep(.12)\nprint('[100%] Built target example')\n")
+        command.chmod(0o755)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ.get("PATH", ""))
+        with patch.object(install, "BUILD_PROGRESS_SECONDS", 0.02):
+            install.run(["cmake", "--build", str(self.root)], cwd=self.root, env=env,
+                        log_path=self.root / "build/install.log", label="Compiling dependencies")
+        self.assertIn("25% working", self.console.getvalue())
+        self.assertNotIn("example.cc.o", self.console.getvalue())
+
+    def test_build_failure_preserves_full_output_and_displays_error(self):
+        log = self.root / "build/install.log"
+        code = "import sys; print('compiler error: missing header', file=sys.stderr); sys.exit(7)"
+        with self.assertRaisesRegex(install.InstallError, r"exit 7.*install\.log"):
+            install.run([sys.executable, "-c", code], cwd=self.root, log_path=log)
+        self.assertIn("compiler error: missing header", log.read_text())
+        self.assertIn("compiler error: missing header", self.errors.getvalue())
+        self.assertNotIn("finished", self.console.getvalue())
+
+    def test_interrupt_stops_the_build_process(self):
+        processes = []
+        real_popen = subprocess.Popen
+
+        def start(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            processes.append(process)
+            return process
+
+        with patch.object(install.subprocess, "Popen", side_effect=start), \
+                patch.object(install.time, "monotonic", side_effect=[0, KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                install.run([sys.executable, "-c", "import time; time.sleep(30)"],
+                            cwd=self.root, log_path=self.root / "build/install.log")
+        self.assertEqual(len(processes), 1)
+        self.assertIsNotNone(processes[0].poll())
 
 
 if __name__ == "__main__":

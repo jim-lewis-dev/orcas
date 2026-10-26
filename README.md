@@ -17,16 +17,20 @@ processing, mission scheduling, logical prerequisites, and grid planning.
 
 ## Install and run
 
-On Ubuntu 22.04 or 24.04, open a terminal in the full ORCAS source directory:
+On Ubuntu 24.04 on an Intel/AMD 64-bit computer, open a terminal in the full
+ORCAS source directory:
 
 ```bash
-python3 install.py
+./install.py
 ```
 
 The installer installs missing system prerequisites, creates a project-local
-Python environment, builds OR-Tools and ORCAS, runs the tests, and solves a
-copied washer example. A compatible existing OR-Tools build is reused. The
-first source build downloads dependencies and takes longer than later runs;
+Python environment, builds OR-Tools and ORCAS, runs the tests, and compiles and
+solves the washer Echo example. It reports each stage and its elapsed time.
+It selects compile jobs from usable CPUs and available RAM. Native dependency
+output is summarized in the terminal, with periodic progress and complete build
+output saved to `build/install.log`. A compatible existing OR-Tools build is reused.
+The first source build downloads dependencies and takes longer than later runs;
 missing system packages may require your administrator password.
 
 A successful installation leaves the example result at
@@ -36,12 +40,17 @@ A successful installation leaves the example result at
 .venv/bin/python sonar.py build/demo/washer.json
 ```
 
-The installer targets these Ubuntu versions. The existing native build has
-passed the solver and application tests; a complete download-and-build run on
-a fresh host remains to be verified. [Installation details](docs/install.md) explain dependency versions,
-options, and troubleshooting. Use `python3 install.py --jobs 4` to choose build
-parallelism, or `--no-system-packages` when system prerequisites are already
-installed. No shell configuration or global Python packages are changed.
+Fresh installation on Ubuntu 24.04 x86_64 has passed, including automatic apt
+setup, the native download/build, all five backends, and the complete test suite.
+Application workflows and headless Sonar rendering have also passed; opening
+Sonar's interactive desktop window still needs confirmation.
+[Installation details](docs/install.md) explain dependencies and troubleshooting.
+Use `./install.py --jobs 4` to choose build parallelism, `--verbose` for complete
+native output in the terminal, or `--no-system-packages` when system prerequisites
+are already installed. No shell configuration or global Python packages are changed.
+The executable installer is included in the source archive. See
+[removing the installation](docs/install.md#removing-the-installation) for the
+project's local build files and shared Ubuntu prerequisites.
 
 For ordinary rebuilds and a different input:
 
