@@ -206,14 +206,24 @@ start mandatory leaves the optimum at **4**.
 
 ## Optional uniqueness check
 
+Use `--uniqueness` to check whether another event schedule attains the same
+optimum:
+
+```bash
+bin/orcas build/replan.json --uniqueness
+```
+
+This check has no time limit. For a bounded local check, use a separate positive
+integer budget instead:
+
 ```bash
 bin/orcas build/replan.json --time-limit 30 --uniqueness-time-limit 5
 ```
 
-The main solve keeps its own time limit. The optional check receives a separate,
-positive integer budget in seconds and runs only after the main optimum is
-proved and its validated result saved. It holds that score fixed and excludes
-the original event/start decisions. Existing locks remain in force.
+The main solve keeps its own time limit. Choose one uniqueness option; the
+check runs only after the main optimum is proved and its validated result saved.
+It holds that score fixed and excludes the original event/start decisions.
+Existing locks remain in force.
 
 - `unique`: the second model was proved infeasible; no other event schedule
   attains the optimum under these requirements.
@@ -390,20 +400,25 @@ From Custard:
 ```bash
 cd "$HOME/projects/orcas" &&
 .venv/bin/python remote.py solve docs/drafts/camera_mission_example.echo \
-  --server nats://dibbles.local:4222 -o build/remote-camera.json
+  --server nats://dibbles.local:4222 --uniqueness -o build/remote-camera.json
 ```
 
 Use the actual reachable broker address if `dibbles.local:4222` differs from your
-setup. The camera mission's optimum is **26**. Submission prints a job handle;
-closing the client leaves the remote solve running, and that handle retrieves
-its result later. A supplied JSON solution is automatically reused as a hint.
+setup. The camera mission returns optimal utility **26** and `Uniqueness: multiple`:
+another event schedule achieves the same optimum. Submission prints a name made
+from the input filename and a worker-assigned number, such as
+`camera_mission_example-00001`. Commands accept that name or just `1`.
+A supplied JSON solution is automatically reused as a hint.
 
 Use `submit` to return after acceptance, and `list` to inspect the queue. Higher
 `--priority` values run first and preempt lower-priority work; the paused solver
-later resumes in the same process. `pause`, `resume`, `priority`, `cancel`,
-`status`, `result`, and `forget` operate on the printed handle. Jobs and results
-remain in memory until forgotten or the worker exits. Paused processes retain
-RAM; remote solves currently require unlimited engine time (`--time-limit 0`).
+later resumes in the same process. For example, `remote.py pause 1` holds job 1
+and `remote.py resume 1` makes it eligible again. `list` shows the actual numbers
+and names in a compact table. `status`, `result`, `priority`, `cancel`, and
+`forget` use the same selectors. Closing the client leaves accepted jobs running.
+Jobs and results remain in memory until forgotten or the worker exits. Paused
+processes retain RAM; remote solving and optional uniqueness analysis use
+unlimited engine time so pausing does not exhaust a wall-clock limit.
 
 The [remote execution guide](docs/remote_execution.md) covers updating an
 archive-based installation, controlling jobs, retrieving results and checking

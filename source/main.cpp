@@ -301,8 +301,8 @@ static Json::object report_uniqueness(const ProblemStatement &problem, const Neu
         return report("unique", "only the empty event schedule is possible");
     }
     SolveOptions analysis_options = options;
-    analysis_options.time_limit_seconds = time_limit - seconds_since(started);
-    if (analysis_options.time_limit_seconds <= 0) {
+    analysis_options.time_limit_seconds = time_limit > 0 ? time_limit - seconds_since(started) : 0;
+    if (time_limit > 0 && analysis_options.time_limit_seconds <= 0) {
         return report("undetermined", "analysis budget exhausted");
     }
     Solution alternative;
@@ -390,6 +390,7 @@ static void print_usage(const char *prog) {
 		<< "  An embedded solution.event_timeline is used automatically as a starting schedule.\n"
 		<< "  Omit solution to solve from scratch.\n"
 		<< "  --lock FILE                              Require listed starts; save these model constraints\n"
+		<< "  --uniqueness                             Optional uniqueness check without a time limit\n"
 		<< "  --uniqueness-time-limit S                 Optional uniqueness check with its own positive time budget\n"
 		<< "  --seed N                                 CP-SAT random seed (default: 1)\n"
 		<< "  --log-search                             Enable CP-SAT search progress logging\n"
@@ -433,6 +434,7 @@ int main(int argc, char** argv) {
 	SolveOptions opts; // defaults to CP_SAT
 	std::filesystem::path input_path, lock_path;
 	bool input_set = false;
+    bool uniqueness_requested = false;
     int uniqueness_time_limit = 0;
 
 	// Minimal flag parser:
@@ -544,10 +546,22 @@ int main(int argc, char** argv) {
 			continue;
 		}
 
+        if (a == "--uniqueness") {
+            if (uniqueness_requested) {
+                std::cerr << "Error: specify --uniqueness or --uniqueness-time-limit only once\n";
+                return 2;
+            }
+            uniqueness_requested = true;
+            continue;
+        }
         if (a == "--uniqueness-time-limit" || a.rfind("--uniqueness-time-limit=", 0) == 0) {
             const std::string flag = "--uniqueness-time-limit";
-            if (uniqueness_time_limit || (a == flag && i + 1 >= argc)) {
-                std::cerr << "Error: specify one positive time budget after " << flag << "\n";
+            if (uniqueness_requested) {
+                std::cerr << "Error: specify --uniqueness or --uniqueness-time-limit only once\n";
+                return 2;
+            }
+            if (a == flag && i + 1 >= argc) {
+                std::cerr << "Error: " << flag << " requires a positive integer number of seconds\n";
                 return 2;
             }
             try {
@@ -557,6 +571,7 @@ int main(int argc, char** argv) {
                 std::cerr << "Error: " << flag << " requires a positive integer number of seconds\n";
                 return 2;
             }
+            uniqueness_requested = true;
             continue;
         }
 
@@ -866,7 +881,7 @@ int main(int argc, char** argv) {
 		for (int id : et.starts[t])
 			std::cout << "  t=" << t << ": start event " << id << "\n";
 	std::cout << "\nUpdated: " << problem_statement_path << " with validated solution\n";
-    if (uniqueness_time_limit) {
+    if (uniqueness_requested) {
         const auto analysis_started = Clock::now();
         Json::object analysis;
         try {

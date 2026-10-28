@@ -6,7 +6,7 @@ validation, results, hints, locks, uniqueness, and the event/resource model.
 | Guide | Contents |
 |---|---|
 | [Installation](install.md) | One-command setup, pinned dependencies, build options and troubleshooting |
-| [Remote execution](remote_execution.md) | Agent Messenger setup, priority queue, pause/resume, result retrieval and connection checks |
+| [Remote execution](remote_execution.md) | Agent Messenger setup, filename-based job names, priorities, pause/resume, uniqueness and result retrieval |
 | [Remote execution plan](remote_execution_plan.md) | Current progress and remaining resource-budget and live-result milestones |
 | [Echo language reference](echo_design.txt) | Every supported authoring statement and its scheduling semantics |
 | [Echo example catalog](echo_examples.md) | Runnable examples and what each demonstrates |

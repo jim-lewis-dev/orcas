@@ -24,10 +24,19 @@ from remote_worker import SolveWorker
 ROOT = Path(__file__).resolve().parent
 TERMINAL = {"succeeded", "failed", "cancelled"}
 STATES = TERMINAL | {"queued", "running", "paused", "cancelling"}
+UNIQUENESS = {"unique", "multiple", "undetermined", "not_checked", "error"}
 
 
 class RemoteError(Exception):
     pass
+
+
+class WorkerError(RemoteError):
+    """An error explicitly reported by the worker."""
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(f"{code}: {message}")
 
 
 class MessageTooLarge(RemoteError):
@@ -125,8 +134,7 @@ def run_worker(args):
         previous[sig] = signal.signal(sig, lambda signum, frame: stopping.set())
     try:
         with connection(args, incoming) as messenger:
-            print(f"{messenger.name} ready; instance {worker.instance}; "
-                  "priority queue, one running solve.", flush=True)
+            print(f"{messenger.name} ready; priority queue, one running solve.", flush=True)
             while not stopping.is_set():
                 try:
                     event = events.get(timeout=0.1)
@@ -163,60 +171,101 @@ def run_worker(args):
     return 0
 
 
+def valid_filename(value):
+    return (isinstance(value, str) and bool(value) and value not in {".", ".."}
+            and value.isprintable() and "/" not in value and "\\" not in value
+            and len(value.encode("utf-8")) <= 255)
+
+
+def validate_identity(job):
+    if (not isinstance(job, dict) or type(job.get("number")) is not int or job["number"] < 1
+            or not isinstance(job.get("name"), str) or not job["name"].isprintable()
+            or "/" in job["name"] or "\\" in job["name"]
+            or not job["name"].endswith(f"-{job['number']:05d}")
+            or len(job["name"]) <= len(f"-{job['number']:05d}")):
+        raise RemoteError("Worker returned an invalid job name or number")
+
+
 def validate_job(job):
+    validate_identity(job)
     if (not isinstance(job, dict)
             or not isinstance(job.get("job_id"), str)
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job["job_id"])
+            or not valid_filename(job.get("filename"))
+            or job["name"] != f"{Path(job['filename']).stem or job['filename']}-{job['number']:05d}"
             or not isinstance(job.get("state"), str) or job["state"] not in STATES
             or type(job.get("priority")) is not int or not 0 <= job["priority"] <= 2147483647
             or type(job.get("held")) is not bool or "pid" not in job
+            or not isinstance(job.get("backend"), str)
+            or job["backend"] not in {"cp_sat", "cbc", "highs", "glpk", "scip"}
             or (job["pid"] is not None and (type(job["pid"]) is not int or job["pid"] <= 0))):
         raise RemoteError("Worker returned an invalid job")
+    for field in ("active_seconds", "elapsed_seconds"):
+        if field in job and (type(job[field]) not in {int, float}
+                             or not 0 <= job[field] <= sys.float_info.max):
+            raise RemoteError("Worker returned invalid job timing")
+    if "objective" in job and type(job["objective"]) is not int:
+        raise RemoteError("Worker returned an invalid objective")
+    if "uniqueness" in job and (not isinstance(job["uniqueness"], str)
+                                or job["uniqueness"] not in UNIQUENESS):
+        raise RemoteError("Worker returned invalid uniqueness metadata")
+    settings = job.get("settings", {})
+    if not isinstance(settings, dict) or ("uniqueness" in settings and type(settings["uniqueness"]) is not bool):
+        raise RemoteError("Worker returned invalid job settings")
+
+
+def matches_selector(job, selector):
+    return job["number"] == int(selector) if re.fullmatch(r"[0-9]+", selector) else job["name"] == selector
 
 
 def request(messenger, args, payload):
     reply = decode(messenger.request(args.worker, encode(payload), timeout=args.request_timeout))
     if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
         raise RemoteError("Worker returned an invalid reply")
-    if not reply["ok"]:
-        raise RemoteError(f"{reply.get('error', 'error')}: {reply.get('message', '')}")
     instance = reply.get("instance")
     if not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance):
         raise RemoteError("Worker returned an invalid instance identity")
+    if not reply["ok"]:
+        if not isinstance(reply.get("error"), str) or not isinstance(reply.get("message"), str):
+            raise RemoteError("Worker returned an invalid error reply")
+        raise WorkerError(reply["error"], reply["message"])
     if "instance" in payload and instance != payload["instance"]:
         raise RemoteError("Worker reply belongs to a different instance")
     if payload["op"] == "forget":
-        if reply.get("forgotten") != payload["job_id"]:
+        validate_identity(reply)
+        if (not isinstance(reply.get("forgotten"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", reply["forgotten"])):
+            raise RemoteError("Worker returned an invalid forgotten job")
+        if ("job_id" in payload and reply.get("forgotten") != payload["job_id"]
+                or "job" in payload and not matches_selector(reply, payload["job"])):
             raise RemoteError("Worker reply belongs to a different job")
     elif payload["op"] == "list":
         jobs = reply.get("jobs")
         if not isinstance(jobs, list):
             raise RemoteError("Worker returned an invalid job list")
-        seen = set()
+        seen, numbers, names = set(), set(), set()
         for job in jobs:
             validate_job(job)
-            if job["job_id"] in seen:
+            if job["job_id"] in seen or job["number"] in numbers or job["name"] in names:
                 raise RemoteError("Worker returned duplicate jobs")
             seen.add(job["job_id"])
+            numbers.add(job["number"])
+            names.add(job["name"])
     elif payload["op"] != "ping":
         job = reply.get("job")
         validate_job(job)
-        if job["job_id"] != payload["job_id"]:
+        if ("job_id" in payload and job["job_id"] != payload["job_id"]
+                or "job" in payload and not matches_selector(job, payload["job"])):
             raise RemoteError("Worker reply belongs to a different job")
+        if payload["op"] == "submit" and job["filename"] != payload["filename"]:
+            raise RemoteError("Worker reply belongs to a different input file")
     return reply
 
 
-def handle_parts(handle):
-    parts = handle.split("/")
-    if (len(parts) != 2 or not re.fullmatch(r"[0-9a-f]{32}", parts[0])
-            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", parts[1])):
-        raise RemoteError("Job handle must be INSTANCE/JOB_ID, as printed on submission")
-    return parts
-
-
-def job_request(op, handle):
-    instance, job_id = handle_parts(handle)
-    return {"op": op, "instance": instance, "job_id": job_id}
+def validate_selector(value):
+    if (not value or not value.isprintable() or "/" in value or "\\" in value
+            or re.fullmatch(r"[0-9]+", value) and int(value) == 0):
+        raise RemoteError("Use the job name or positive number shown by remote.py list")
 
 
 def read_problem(path):
@@ -269,21 +318,70 @@ class OutputFile:
                 temporary.unlink(missing_ok=True)
 
 
-def show_job(reply):
-    job = reply.get("job")
-    if not isinstance(job, dict):
-        raise RemoteError("Worker returned an invalid job")
-    print(f"State: {job.get('state', 'unknown')}", flush=True)
-    if job.get("outcome"):
-        print(f"Solver outcome: {job['outcome']}", flush=True)
-    if job.get("state") == "failed":
+def state_label(job):
+    if job["held"] and job["state"] == "running":
+        return "pausing"
+    if job["held"] and job["state"] == "paused":
+        return "paused (held)"
+    return job["state"]
+
+
+def show_job(reply, details=False):
+    job = reply["job"]
+    print(f"Job: {job['name']}", flush=True)
+    print(f"State: {state_label(job)}", flush=True)
+    if details:
+        print(f"Number: {job['number']:05d}")
+        print(f"Priority: {job['priority']}")
+        print(f"Backend: {job['backend']}")
+        for field, label in (("active_seconds", "Active"), ("elapsed_seconds", "Elapsed")):
+            if field in job:
+                print(f"{label}: {job[field]:.3f} s")
+        if job["pid"] is not None:
+            print(f"PID: {job['pid']}")
+        if "objective" in job:
+            print(f"Utility: {job['objective']}")
+        if "uniqueness" in job:
+            print(f"Uniqueness: {job['uniqueness']}")
+    if job["state"] == "failed":
         print(str(job.get("message") or "Solve failed").strip(), file=sys.stderr)
         diagnostics = job.get("stderr") or job.get("stdout")
         if diagnostics:
             print(str(diagnostics).strip(), file=sys.stderr)
 
 
-def finish(reply, output):
+def show_list(jobs):
+    if not jobs:
+        print("No jobs.")
+        return
+    rows = [("ID", "JOB", "STATE", "PRIORITY", "UTILITY", "UNIQUENESS")]
+    rows += [(f"{job['number']:05d}", job["name"], state_label(job), str(job["priority"]),
+              str(job.get("objective", "-")), job.get("uniqueness", "-")) for job in jobs]
+    widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))]
+    for row in rows:
+        print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
+
+
+def show_control(command, reply):
+    if command == "forget":
+        print(f"Forgot {reply['name']}.")
+        return
+    job = reply["job"]
+    name = job["name"]
+    if command == "pause":
+        print(f"Paused {name}." if job["state"] == "paused" else f"Pause requested for {name}.")
+    elif command == "resume":
+        print(f"Resume requested for {name} (priority {job['priority']}).")
+    elif command == "priority":
+        print(f"{name}: priority {job['priority']}.")
+    elif command == "cancel":
+        if job["state"] == "cancelling":
+            print(f"Cancellation requested for {name}.")
+        else:
+            print(f"{name}: {job['state']}.")
+
+
+def finish(reply, output, require_uniqueness=False):
     show_job(reply)
     state = reply.get("job", {}).get("state")
     if state == "succeeded":
@@ -296,65 +394,101 @@ def finish(reply, output):
                 or solution.get("status") not in {"optimal", "feasible"}
                 or type(solution.get("objective")) is not int):
             raise RemoteError("Worker returned invalid solution metadata")
+        uniqueness = solution.get("uniqueness")
+        if ("uniqueness" in solution or require_uniqueness or "uniqueness" in reply["job"]
+                or reply["job"].get("settings", {}).get("uniqueness", False)):
+            if (not isinstance(uniqueness, dict) or not isinstance(uniqueness.get("status"), str)
+                    or uniqueness["status"] not in UNIQUENESS
+                    or "uniqueness" in reply["job"] and uniqueness["status"] != reply["job"]["uniqueness"]):
+                raise RemoteError("Worker returned invalid or missing uniqueness metadata")
         output.save(text)
         print(f"{solution['status']}: utility {solution['objective']}")
+        if uniqueness is not None:
+            print(f"Uniqueness: {uniqueness['status']}")
         print(f"Saved: {output.path}")
         return 0
     return 1 if state in TERMINAL else 2
 
 
 def run_client(args):
-    handle = getattr(args, "handle", None)
+    selector = getattr(args, "job", None)
+    if selector is not None:
+        validate_selector(selector)
+    if args.command in {"solve", "submit"} and not valid_filename(args.input.name):
+        raise RemoteError("Input filename must be a printable basename of at most 255 UTF-8 bytes")
     output = OutputFile(args.output) if getattr(args, "output", None) is not None else None
     # Read/compile before connecting; the client input is never written by submission.
     problem = read_problem(args.input) if args.command in {"solve", "submit"} else None
-    if handle is not None:
-        handle_parts(handle)
+    pending_submission = False
+    accepted_name = None
     try:
         with connection(args) as messenger:
+            ready = request(messenger, args, {"op": "ping"})
+            instance = ready["instance"]
             if args.command == "ping":
-                print(json.dumps(request(messenger, args, {"op": "ping"}), indent=2))
+                print(f"{args.worker} is ready.")
+                retained, maximum = ready.get("retained_jobs"), ready.get("max_jobs")
+                if type(retained) is int and type(maximum) is int:
+                    print(f"Jobs retained: {retained}/{maximum}")
                 return 0
             if args.command == "list":
-                ready = request(messenger, args, {"op": "ping"})
-                reply = request(messenger, args, {"op": "list", "instance": ready["instance"]})
-                print(json.dumps(reply, indent=2))
+                reply = request(messenger, args, {"op": "list", "instance": instance})
+                show_list(reply["jobs"])
                 return 0
             if args.command in {"solve", "submit"}:
-                ready = request(messenger, args, {"op": "ping"})
-                instance = ready.get("instance")
-                handle = f"{instance}/{uuid.uuid4().hex}"
+                job_id = uuid.uuid4().hex
                 settings = {"backend": args.backend, "time_limit": args.time_limit}
                 if args.threads is not None:
                     settings["threads"] = args.threads
                 if args.seed is not None:
                     settings["seed"] = args.seed
-                payload = job_request("submit", handle)
-                payload.update(problem_json=problem, settings=settings, priority=args.priority)
-                # Print before sending so a lost acceptance reply remains recoverable.
-                print(f"Job: {handle}", flush=True)
-                accepted = request(messenger, args, payload)
-                print(f"Accepted by {args.worker}.", flush=True)
+                if args.uniqueness:
+                    settings["uniqueness"] = True
+                payload = {"op": "submit", "instance": instance, "job_id": job_id,
+                           "filename": args.input.name, "problem_json": problem,
+                           "settings": settings, "priority": args.priority}
+                pending_submission = True
+                try:
+                    accepted = request(messenger, args, payload)
+                except WorkerError as error:
+                    # A reply-size error happens after the operation; acceptance
+                    # still needs checking when the normal acknowledgement is lost.
+                    pending_submission = error.code == "reply_too_large"
+                    raise
+                pending_submission = False
+                accepted_name = accepted["job"]["name"]
                 show_job(accepted)
+                print(f"Accepted by {args.worker}.", flush=True)
                 if args.command == "submit":
                     return 0
                 while True:
-                    reply = request(messenger, args, job_request("result", handle))
+                    reply = request(messenger, args, {"op": "result", "instance": instance, "job_id": job_id})
                     if reply.get("job", {}).get("state") in TERMINAL:
-                        return finish(reply, output)
+                        return finish(reply, output, require_uniqueness=args.uniqueness)
                     time.sleep(0.25)
-            payload = job_request(args.command, handle)
+            payload = {"op": args.command, "instance": instance, "job": selector}
             if args.command == "priority":
                 payload["priority"] = args.priority
             reply = request(messenger, args, payload)
             if args.command == "result":
                 return finish(reply, output)
-            print(json.dumps(reply, indent=2))
+            if args.command == "status":
+                show_job(reply, details=True)
+            else:
+                show_control(args.command, reply)
             return 0
     except KeyboardInterrupt:
-        if handle is not None:
-            print(f"Stopped waiting. The remote job was not cancelled: {handle}", file=sys.stderr)
+        if pending_submission:
+            print("Stopped waiting for acceptance. Run remote.py list before submitting again.", file=sys.stderr)
+        elif accepted_name is not None:
+            print(f"Stopped waiting. {accepted_name} was not cancelled.", file=sys.stderr)
+        else:
+            print("Stopped waiting. Use remote.py list to check the worker.", file=sys.stderr)
         return 130
+    except (RemoteError, OSError, ValueError, TypeError, RecursionError):
+        if pending_submission:
+            print("Submission acceptance is uncertain. Run remote.py list before submitting again.", file=sys.stderr)
+        raise
 
 
 def positive(value):
@@ -421,8 +555,10 @@ def parser():
                               help="must be 0 (unlimited) while remote pause/resume is enabled")
             part.add_argument("--threads", type=nonnegative)
             part.add_argument("--seed", type=nonnegative)
+            part.add_argument("--uniqueness", action="store_true",
+                              help="check whether the optimal event schedule is unique (unlimited analysis)")
         elif command in {"status", "result", "pause", "resume", "priority", "cancel", "forget"}:
-            part.add_argument("handle", help="INSTANCE/JOB_ID from submission")
+            part.add_argument("job", help="job name or number shown by list, such as camera-00001 or 1")
             if command == "priority":
                 part.add_argument("priority", type=nonnegative, help="new priority; higher values run first")
         if command in {"solve", "result"}:

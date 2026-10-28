@@ -137,11 +137,13 @@ class RemoteIntegrationTests(unittest.TestCase):
     def job_request(self, worker, operation, job_id, **fields):
         return {"op": operation, "instance": worker["instance"], "job_id": job_id, **fields}
 
-    def submit(self, worker, problem=None, backend="cp_sat", job_id=None, client=None, priority=0):
+    def submit(self, worker, problem=None, backend="cp_sat", job_id=None, client=None, priority=0,
+               filename="camera.json", uniqueness=False):
         job_id = job_id or uuid.uuid4().hex
         request = self.job_request(worker, "submit", job_id,
                                    problem_json=self.camera_text if problem is None else problem,
-                                   settings={"backend": backend, "time_limit": 0}, priority=priority)
+                                   settings={"backend": backend, "time_limit": 0, "uniqueness": uniqueness},
+                                   priority=priority, filename=filename)
         response = self.request(worker, request, client=client)
         self.assertTrue(response.get("ok"), response)
         return job_id, request, response
@@ -257,6 +259,8 @@ class RemoteIntegrationTests(unittest.TestCase):
         output = self.folder / "answer.json"
         solved = self.cli(worker, "solve", source, "-o", output)
         self.assertEqual(solved.returncode, 0, solved.stdout + solved.stderr)
+        self.assertIn("mission-00001", solved.stdout)
+        self.assertNotIn(worker["instance"], solved.stdout)
         self.assertEqual(source.read_bytes(), original)
         saved = json.loads(output.read_text())
         self.assertEqual(saved["solution"]["objective"], 26)
@@ -281,6 +285,60 @@ class RemoteIntegrationTests(unittest.TestCase):
                 response = self.result(worker, job_id)
                 self.assertEqual(response["job"]["state"], "failed", response)
                 self.assertNotIn("problem_json", response)
+
+    def test_filename_names_numbered_controls_and_real_uniqueness(self):
+        worker = self.start_worker(self.start_broker())
+        source = self.folder / "Camera mission.echo"
+        source.write_bytes(CAMERA.read_bytes())
+        output = self.folder / "answer.json"
+        for number, backend in enumerate(("cp_sat", "cbc", "highs", "glpk", "scip"), 1):
+            with self.subTest(backend=backend):
+                result = self.cli(worker, "solve", source, "--backend", backend,
+                                  "--uniqueness", "-o", output)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                name = f"Camera mission-{number:05d}"
+                self.assertIn(name, result.stdout)
+                self.assertIn("optimal: utility 26", result.stdout)
+                self.assertIn("Uniqueness: multiple", result.stdout)
+                self.assertNotIn(worker["instance"], result.stdout)
+                saved = json.loads(output.read_text())["solution"]
+                self.assertEqual(saved["backend"], backend)
+                self.assertEqual(saved["uniqueness"]["status"], "multiple")
+                self.assertNotEqual(saved["event_timeline"],
+                                    saved["uniqueness"]["alternative_event_timeline"])
+                self.assertIsNone(saved["settings"]["time_limit_seconds"])
+                status = self.cli(worker, "status", f"{number:05d}")
+                self.assertEqual(status.returncode, 0, status.stderr)
+                self.assertIn(name, status.stdout)
+                self.assertIn("multiple", status.stdout)
+                self.assertNotIn(worker["instance"], status.stdout)
+
+        listed = self.cli(worker, "list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(listed.stdout.count("Camera mission-"), 5)
+        self.assertIn("multiple", listed.stdout)
+        forgotten = self.cli(worker, "forget", "1")
+        self.assertEqual(forgotten.returncode, 0, forgotten.stderr)
+        self.assertIn("Camera mission-00001", forgotten.stdout)
+        missing = self.cli(worker, "status", "1")
+        self.assertEqual(missing.returncode, 1)
+        self.assertNotIn("Traceback", missing.stderr)
+
+        # One positive event can start only at zero, so its optimum is unique.
+        source = self.folder / "Single event.json"
+        source.write_text(json.dumps({
+            "simulation_duration": 1,
+            "resource_dictionary": {"resources": []},
+            "event_dictionary": {"events": [{"id": 1, "name": "Only event",
+                "duration": 1, "utility": 10}]},
+            "initial_resource_levels": {},
+            "event_maximum_occurrences": {"1": 1},
+        }))
+        unique = self.cli(worker, "solve", source, "--uniqueness", "-o", output)
+        self.assertEqual(unique.returncode, 0, unique.stdout + unique.stderr)
+        self.assertIn("Single event-00006", unique.stdout)
+        self.assertIn("Uniqueness: unique", unique.stdout)
+        self.assertEqual(json.loads(output.read_text())["solution"]["uniqueness"]["status"], "unique")
 
     def test_queue_duplicate_conflict_and_client_disconnect_preserve_solves(self):
         executable, marker = self.slow_executable(delay=1.2)
@@ -310,7 +368,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         second_result = self.result(worker, second_id, client=replacement)
         self.assertEqual(second_result["job"]["state"], "succeeded", second_result)
         self.assertEqual(len(marker.read_text().splitlines()), 2)
-        retrieved = self.cli(worker, "result", worker["instance"] + "/" + job_id,
+        retrieved = self.cli(worker, "result", result["job"]["name"],
                              "-o", self.folder / "reconnected.json")
         self.assertEqual(retrieved.returncode, 0, retrieved.stdout + retrieved.stderr)
 
@@ -326,17 +384,17 @@ class RemoteIntegrationTests(unittest.TestCase):
             f"os.execv({str(ROOT / 'bin/orcas')!r}, [{str(ROOT / 'bin/orcas')!r}, *sys.argv[1:]])\n")
         executable.chmod(0o755)
         worker = self.start_worker(self.start_broker(), executable=executable)
-        first, submitted, _ = self.submit(worker, self.camera_text + "\n" * 64, priority=1)
+        first, submitted, first_accepted = self.submit(worker, self.camera_text + "\n" * 64, priority=1)
         pid = self.wait_for_pid(self.folder / "first.pid")
-        first_handle = worker["instance"] + "/" + first
+        first_name = first_accepted["job"]["name"]
         queued, _, accepted = self.submit(worker)
         self.assertEqual(accepted["job"]["state"], "queued")
-        cancelled = self.cli(worker, "cancel", worker["instance"] + "/" + queued)
+        cancelled = self.cli(worker, "cancel", accepted["job"]["number"])
         self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
         self.assertEqual(self.result(worker, queued)["job"]["state"], "cancelled")
         self.assertFalse((self.folder / "urgent.pid").exists())
 
-        urgent, _, _ = self.submit(worker, priority=10)
+        urgent, _, urgent_accepted = self.submit(worker, priority=10)
         self.wait_for_pid(self.folder / "urgent.pid")
         paused = self.wait_state(worker, first, "paused")
         self.assertEqual(paused["pid"], pid)
@@ -346,15 +404,18 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertEqual((process / "stat").read_text().rsplit(")", 1)[1].split()[0], "T")
         listed = self.cli(worker, "list")
         self.assertEqual(listed.returncode, 0, listed.stderr)
-        jobs = json.loads(listed.stdout)["jobs"]
-        self.assertEqual(jobs[0]["job_id"], urgent)
-        self.assertEqual({job["job_id"] for job in jobs}, {first, queued, urgent})
-        held = self.cli(worker, "pause", first_handle)
+        for job in (first_accepted["job"], accepted["job"], urgent_accepted["job"]):
+            self.assertIn(job["name"], listed.stdout)
+            self.assertNotIn(job["job_id"], listed.stdout)
+        self.assertNotIn(worker["instance"], listed.stdout)
+        self.assertLess(listed.stdout.index(urgent_accepted["job"]["name"]),
+                        listed.stdout.index(first_name))
+        held = self.cli(worker, "pause", first_name)
         self.assertEqual(held.returncode, 0, held.stderr)
-        self.assertTrue(json.loads(held.stdout)["job"]["held"])
-        priority = self.cli(worker, "priority", first_handle, "20")
+        self.assertTrue(self.request(worker, self.job_request(worker, "status", first))["job"]["held"])
+        priority = self.cli(worker, "priority", "00001", "20")
         self.assertEqual(priority.returncode, 0, priority.stderr)
-        self.assertEqual(json.loads(priority.stdout)["job"]["priority"], 20)
+        self.assertEqual(self.request(worker, self.job_request(worker, "status", first))["job"]["priority"], 20)
         # A retry still refers to the original submission after its priority changes.
         repeated = self.request(worker, submitted)
         self.assertTrue(repeated["ok"], repeated)
@@ -373,10 +434,10 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(later["active_seconds"], held_job["active_seconds"])
         output = self.folder / "keep.json"
         output.write_text("previous answer\n")
-        unfinished = self.cli(worker, "result", first_handle, "-o", output)
+        unfinished = self.cli(worker, "result", first_name, "-o", output)
         self.assertEqual(unfinished.returncode, 2, unfinished.stdout + unfinished.stderr)
         self.assertEqual(output.read_text(), "previous answer\n")
-        resumed = self.cli(worker, "resume", first_handle)
+        resumed = self.cli(worker, "resume", "1")
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         running = self.wait_state(worker, first, "running")
         self.assertEqual(running["pid"], pid)
@@ -442,9 +503,14 @@ class RemoteIntegrationTests(unittest.TestCase):
         client.send_signal(signal.SIGINT)
         stdout, stderr = client.communicate(timeout=5)
         self.assertEqual(client.returncode, 130, stdout + stderr)
-        handle = next(line[5:] for line in stdout.splitlines() if line.startswith("Job: "))
-        instance, job_id = handle.split("/", 1)
-        self.assertEqual(instance, worker["instance"])
+        jobs = self.request(worker, {"op": "list", "instance": worker["instance"]})["jobs"]
+        self.assertEqual(len(jobs), 1)
+        job = jobs[0]
+        job_id = job["job_id"]
+        self.assertEqual(job["name"], "input-00001")
+        self.assertIn(job["name"], stdout + stderr)
+        self.assertNotIn(worker["instance"], stdout + stderr)
+        self.assertNotIn(job_id, stdout + stderr)
         self.assertFalse(output.exists())
         result = self.result(worker, job_id)
         self.assertEqual(result["job"]["state"], "succeeded", result)
@@ -487,7 +553,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertNotIn("problem_json", reply)
         output = self.folder / "previous.json"
         output.write_text("previous result\n")
-        fetched = self.cli(worker, "result", worker["instance"] + "/" + job_id, "-o", output)
+        fetched = self.cli(worker, "result", status["job"]["name"], "-o", output)
         self.assertEqual(fetched.returncode, 1, fetched.stdout + fetched.stderr)
         self.assertEqual(output.read_text(), "previous result\n")
         retained = self.request(worker, self.job_request(worker, "status", job_id))

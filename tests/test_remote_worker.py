@@ -62,7 +62,18 @@ if mode == "badresult":
     problem["solution"]["objective"] = True
 if mode == "oversize":
     problem["solution"]["huge"] = "x" * 100000
+if "--uniqueness" in sys.argv and mode != "missing_uniqueness":
+    problem["solution"]["uniqueness"] = {"status": problem.get("uniqueness_status", "multiple"),
+                                          "elapsed_seconds": 0.01}
 replacement = path.with_suffix(".new")
+if mode == "double_replace":
+    primary = dict(problem, solution=dict(problem["solution"]))
+    primary["solution"].pop("uniqueness", None)
+    replacement.write_text(json.dumps(primary))
+    replacement.replace(path)
+    Path(problem["between_file"]).write_text(str(path.stat().st_ino))
+    while not Path(problem["release"]).exists():
+        time.sleep(0.005)
 replacement.write_text(json.dumps(problem))
 replacement.replace(path)
 '''
@@ -81,6 +92,8 @@ class RemoteWorkerTests(unittest.TestCase):
         self.addCleanup(self.worker.close)
 
     def request(self, op, job_id="test", **fields):
+        if op == "submit":
+            fields.setdefault("filename", "problem.json")
         return self.worker.handle({"op": op, "instance": self.worker.instance, "job_id": job_id, **fields})
 
     def model(self, mode="success", **extra):
@@ -156,7 +169,8 @@ class RemoteWorkerTests(unittest.TestCase):
     def test_queued_duplicate_and_conflict_do_not_start_another_solve(self):
         pid_file = self.folder / "pid"
         original = self.model("slow", pid_file=str(pid_file))
-        request = {"op": "submit", "instance": self.worker.instance, "job_id": "one", "problem_json": original}
+        request = {"op": "submit", "instance": self.worker.instance, "job_id": "one",
+                   "filename": "problem.json", "problem_json": original}
         self.assertTrue(self.worker.handle(request)["ok"])
         pid = self.wait_file(pid_file)
         self.assertTrue(self.worker.handle(request)["ok"])
@@ -186,6 +200,84 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(result["job"]["state"], "failed")
         self.assertIn("newly saved", result["job"]["message"])
         self.assertNotIn("problem_json", result)
+
+    def test_two_atomic_saves_keep_the_original_inode_reserved_until_validation(self):
+        between = self.folder / "between"
+        release = self.folder / "release"
+        self.submit("double_replace", settings={"uniqueness": True},
+                    between_file=str(between), release=str(release))
+        replaced_inode = int(self.wait_file(between))
+        with self.worker._condition:
+            job = self.worker._jobs["test"]
+            descriptor = job.original_fd
+            self.assertIsNotNone(descriptor)
+            identity = os.fstat(descriptor)
+            self.assertEqual((identity.st_dev, identity.st_ino), job.original_identity)
+            self.assertEqual(identity.st_nlink, 0)
+            self.assertNotEqual(identity.st_ino, replaced_inode)
+            self.assertEqual(os.pread(descriptor, len(job.original.encode("utf-8")), 0),
+                             job.original.encode("utf-8"))
+            self.assertFalse(os.get_inheritable(descriptor))
+        release.touch()
+        result = self.done()
+        self.assertEqual(result["job"]["state"], "succeeded", result)
+        self.assertEqual(result["job"]["uniqueness"], "multiple")
+        self.assertIsNone(job.original_fd)
+        with self.assertRaises(OSError):
+            os.fstat(descriptor)
+
+    def test_original_descriptors_close_on_failure_cancellation_and_shutdown(self):
+        opened = []
+        original_open = os.open
+
+        def remember_open(path, flags, *args, **kwargs):
+            descriptor = original_open(path, flags, *args, **kwargs)
+            if os.fspath(path).endswith("problem.json"):
+                opened.append(descriptor)
+            return descriptor
+
+        with mock.patch("remote_worker.os.open", side_effect=remember_open):
+            for mode in ("fail", "unchanged", "badresult"):
+                self.submit(mode, job_id=mode)
+                self.assertEqual(self.done(mode)["job"]["state"], "failed")
+                self.assertIsNone(self.worker._jobs[mode].original_fd)
+                with self.assertRaises(OSError):
+                    os.fstat(opened[-1])
+            heartbeat, _ = self.gated("cancelled")
+            self.wait_file(heartbeat)
+            self.request("cancel", "cancelled")
+            self.done("cancelled")
+            self.assertIsNone(self.worker._jobs["cancelled"].original_fd)
+            with self.assertRaises(OSError):
+                os.fstat(opened[-1])
+            heartbeat, _ = self.gated("shutdown")
+            self.wait_file(heartbeat)
+            self.worker.close()
+            self.assertIsNone(self.worker._jobs["shutdown"].original_fd)
+            with self.assertRaises(OSError):
+                os.fstat(opened[-1])
+        self.assertEqual(len(opened), 5)
+
+    def test_original_descriptor_closes_when_process_launch_fails(self):
+        opened = []
+        original_open = os.open
+
+        def remember_open(path, flags, *args, **kwargs):
+            descriptor = original_open(path, flags, *args, **kwargs)
+            if os.fspath(path).endswith("problem.json"):
+                opened.append(descriptor)
+            return descriptor
+
+        with mock.patch("remote_worker.os.open", side_effect=remember_open), \
+                mock.patch("remote_worker.subprocess.Popen", side_effect=OSError("test launch failure")):
+            self.submit()
+            result = self.done()
+        self.assertEqual(result["job"]["state"], "failed", result)
+        self.assertIn("test launch failure", result["job"]["message"])
+        self.assertEqual(len(opened), 1)
+        self.assertIsNone(self.worker._jobs["test"].original_fd)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
 
     def test_failure_logs_are_drained_and_bounded(self):
         self.submit("logfail")
@@ -290,7 +382,7 @@ class RemoteWorkerTests(unittest.TestCase):
         program = (
             "import time\nfrom pathlib import Path\nfrom remote_worker import SolveWorker\n"
             f"w=SolveWorker(Path({str(self.executable)!r}))\n"
-            f"w.handle({{'op':'submit','instance':w.instance,'job_id':'test','problem_json':{original!r}}})\n"
+            f"w.handle({{'op':'submit','instance':w.instance,'job_id':'test','filename':'problem.json','problem_json':{original!r}}})\n"
             "time.sleep(30)\n"
         )
         parent = subprocess.Popen([sys.executable, "-c", program], cwd=Path(__file__).resolve().parents[1])
@@ -451,6 +543,135 @@ class RemoteWorkerTests(unittest.TestCase):
             self.request("cancel", job_id)
         self.worker.close()
         self.assertTrue(all(job.state == "cancelled" for job in self.worker._jobs.values()))
+
+    def test_filename_names_and_retries_keep_the_assigned_number(self):
+        original = self.model("slow")
+        first = self.request("submit", "first", filename="camera_mission_example.echo",
+                             problem_json=original, priority=1)["job"]
+        self.assertEqual(first["name"], "camera_mission_example-00001")
+        self.assertEqual(first["number"], 1)
+        self.assertEqual(first["filename"], "camera_mission_example.echo")
+        self.request("priority", "first", priority=10)
+        retry = self.request("submit", "first", filename="camera_mission_example.echo",
+                             problem_json=original, priority=1)["job"]
+        self.assertEqual(retry["name"], first["name"])
+        self.assertEqual(retry["number"], 1)
+        self.assertEqual(retry["priority"], 10)
+        conflict = self.request("submit", "first", filename="different.echo",
+                                problem_json=original, priority=1)
+        self.assertEqual(conflict["error"], "conflict")
+        second = self.request("submit", "second", filename="camera_mission_example.echo",
+                              problem_json=original)["job"]
+        self.assertEqual(second["name"], "camera_mission_example-00002")
+        self.assertEqual(second["number"], 2)
+        self.assertEqual(self.worker.handle({"op": "ping"})["retained_jobs"], 2)
+
+    def test_public_name_and_number_selectors_control_the_same_job(self):
+        heartbeat, _ = self.gated("internal")
+        self.wait_file(heartbeat)
+        job = self.state("internal")
+
+        def command(op, selector, **fields):
+            return self.worker.handle({"op": op, "instance": self.worker.instance,
+                                       "job": selector, **fields})
+
+        for selector in ("1", "00001", job["name"]):
+            reply = command("status", selector)
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["job"]["job_id"], "internal")
+        self.assertTrue(command("pause", "1")["ok"])
+        self.assert_frozen("internal", heartbeat)
+        self.assertTrue(command("priority", "00001", priority=4)["ok"])
+        self.assertEqual(self.state("internal")["priority"], 4)
+        self.assertTrue(command("resume", job["name"])["ok"])
+        self.wait_state("running", "internal")
+        self.assertTrue(command("cancel", "1")["ok"])
+        self.done("internal")
+        forgotten = command("forget", job["name"])
+        self.assertEqual(forgotten, {"ok": True, "instance": self.worker.instance,
+                                    "forgotten": "internal", "name": job["name"], "number": 1})
+        self.assertEqual(command("status", "1")["error"], "unknown_job")
+        next_job = self.submit(job_id="next")["job"]
+        self.assertEqual(next_job["number"], 2)
+        self.assertEqual(command("status", "1")["error"], "unknown_job")
+
+    def test_selector_is_exact_and_separate_from_internal_identity(self):
+        self.submit("slow", job_id="2")
+        self.submit("slow", job_id="other")
+        base = {"op": "status", "instance": self.worker.instance}
+        public = self.worker.handle({**base, "job": "2"})
+        self.assertEqual(public["job"]["job_id"], "other")
+        internal = self.worker.handle({**base, "job_id": "2"})
+        self.assertEqual(internal["job"]["number"], 1)
+        for fields in ({}, {"job": "1", "job_id": "2"}, {"job": None}, {"job": 1},
+                       {"job": ""}, {"job": "bad\nname"}, {"job": "1" * 301}):
+            self.assertEqual(self.worker.handle({**base, **fields})["error"], "invalid_request")
+        for selector in ("0", "3", "problem", "problem.json", "Problem-00001", "internal"):
+            self.assertEqual(self.worker.handle({**base, "job": selector})["error"], "unknown_job")
+        stale = self.worker.handle({**base, "instance": "old", "job": "1"})
+        self.assertEqual(stale["error"], "worker_restarted")
+        self.assertEqual(self.state("2")["held"], False)
+
+    def test_filename_validation_preserves_names_without_paths_or_control_text(self):
+        request = {"op": "submit", "instance": self.worker.instance, "job_id": "file",
+                   "problem_json": self.model()}
+        self.assertEqual(self.worker.handle(request)["error"], "invalid_request")
+        for filename in (None, 1, "", ".", "..", "../camera.json", "/camera.json", "dir\\camera.json",
+                         "bad\nname.json", "bad\x1bname.json", "\ud800", "x" * 256, "é" * 128):
+            with self.subTest(filename=filename):
+                reply = self.worker.handle({**request, "filename": filename})
+                self.assertEqual(reply["error"], "invalid_request")
+        self.assertEqual(self.worker.handle({"op": "ping"})["retained_jobs"], 0)
+        filename = "Café mission.v2 $(literal).json"
+        reply = self.worker.handle({**request, "filename": filename})
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(reply["job"]["name"], "Café mission.v2 $(literal)-00001")
+        self.assertEqual(self.done("file")["job"]["state"], "succeeded")
+        self.assertTrue(self.worker.handle({"op": "status", "instance": self.worker.instance,
+                                            "job": reply["job"]["name"]})["ok"])
+
+    def test_job_number_padding_does_not_wrap(self):
+        with self.worker._condition:
+            self.worker._sequence = 99998
+        first = self.submit(job_id="last_five")["job"]
+        second = self.submit(job_id="first_six")["job"]
+        self.assertEqual(first["name"], "problem-99999")
+        self.assertEqual(second["name"], "problem-100000")
+        self.assertEqual(second["number"], 100000)
+
+    def test_uniqueness_is_forwarded_and_valid_report_is_retained(self):
+        for status in ("unique", "multiple", "undetermined", "not_checked", "error"):
+            args_file = self.folder / (status + "-args")
+            reply = self.submit(job_id=status, settings={"uniqueness": True},
+                                args_file=str(args_file), uniqueness_status=status)
+            self.assertTrue(reply["ok"], reply)
+            result = self.done(status)
+            self.assertEqual(result["job"]["state"], "succeeded", result)
+            self.assertEqual(result["job"]["uniqueness"], status)
+            self.assertIn("--uniqueness", json.loads(args_file.read_text()))
+            self.assertEqual(json.loads(result["problem_json"])["solution"]["uniqueness"]["status"], status)
+
+    def test_requested_uniqueness_cannot_succeed_without_a_valid_report(self):
+        self.submit("missing_uniqueness", job_id="missing", settings={"uniqueness": True})
+        for name, status in (("unknown", "yes"), ("nonstring", {"status": "unique"})):
+            self.submit(job_id=name, settings={"uniqueness": True}, uniqueness_status=status)
+        for name in ("missing", "unknown", "nonstring"):
+            result = self.done(name)
+            self.assertEqual(result["job"]["state"], "failed", result)
+            self.assertNotIn("uniqueness", result["job"])
+            self.assertNotIn("problem_json", result)
+            self.assertIn("uniqueness report", result["job"]["message"])
+        for value in (None, 1, 0, "true", [], {}):
+            self.assertEqual(self.submit(job_id="invalid", settings={"uniqueness": value})["error"],
+                             "invalid_request")
+
+    def test_explicit_false_uniqueness_matches_omitted_setting(self):
+        accepted = self.submit("slow", settings={"uniqueness": False})
+        self.assertTrue(accepted["ok"], accepted)
+        self.assertNotIn("uniqueness", accepted["job"]["settings"])
+        repeated = self.submit("slow")
+        self.assertEqual(repeated["job"]["number"], accepted["job"]["number"])
+        self.assertEqual(self.submit("slow", settings={"uniqueness": True})["error"], "conflict")
 
     def test_exit_between_poll_and_stop_ack_is_not_a_scheduler_failure(self):
         process = subprocess.Popen([sys.executable, "-c", "pass"])

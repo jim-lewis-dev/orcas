@@ -20,6 +20,7 @@ import uuid
 
 BACKENDS = {"cp_sat", "cbc", "highs", "glpk", "scip"}
 TERMINAL = {"succeeded", "failed", "cancelled"}
+UNIQUENESS = {"unique", "multiple", "undetermined", "not_checked", "error"}
 LOG_LIMIT = 8192
 INT_MAX = 2147483647
 
@@ -38,6 +39,8 @@ class _Job:
     original: str
     priority: int
     order: int
+    filename: str
+    name: str
     state: str = "queued"
     held: bool = False
     submitted: float = field(default_factory=time.monotonic)
@@ -51,6 +54,7 @@ class _Job:
     exit_seen: float | None = None
     folder: tempfile.TemporaryDirectory | None = None
     model: Path | None = None
+    original_fd: int | None = None
     original_identity: tuple | None = None
     tails: list = field(default_factory=lambda: [bytearray(), bytearray()])
     pipe_eof: list = field(default_factory=lambda: [False, False])
@@ -60,6 +64,7 @@ class _Job:
     stderr: str = ""
     outcome: str | None = None
     objective: int | None = None
+    uniqueness: str | None = None
     message: str | None = None
 
 
@@ -70,8 +75,8 @@ def _priority(value):
 
 
 def _settings(value):
-    if not isinstance(value, dict) or set(value) - {"backend", "threads", "time_limit", "seed"}:
-        raise _RequestError("invalid_request", "settings accepts backend, threads, time_limit and seed")
+    if not isinstance(value, dict) or set(value) - {"backend", "threads", "time_limit", "seed", "uniqueness"}:
+        raise _RequestError("invalid_request", "settings accepts backend, threads, time_limit, seed and uniqueness")
     backend = value.get("backend", "cp_sat")
     if not isinstance(backend, str) or backend not in BACKENDS:
         raise _RequestError("invalid_request", "Unknown solver backend")
@@ -90,7 +95,24 @@ def _settings(value):
         raise _RequestError("invalid_request", f"{backend} does not support a threads override")
     if backend != "cp_sat" and "seed" in result:
         raise _RequestError("invalid_request", "Only cp_sat supports an explicit seed")
+    if "uniqueness" in value:
+        if type(value["uniqueness"]) is not bool:
+            raise _RequestError("invalid_request", "uniqueness must be a boolean")
+        if value["uniqueness"]:
+            result["uniqueness"] = True
     return result
+
+
+def _filename(value):
+    if (not isinstance(value, str) or not value or not value.isprintable()
+            or value in {".", ".."} or "/" in value or "\\" in value):
+        raise _RequestError("invalid_request", "filename must be a printable file basename")
+    try:
+        if len(value.encode("utf-8")) > 255:
+            raise _RequestError("invalid_request", "filename exceeds 255 UTF-8 bytes")
+    except UnicodeError:
+        raise _RequestError("invalid_request", "filename must be valid UTF-8 text") from None
+    return value
 
 
 def _strict_json(text):
@@ -116,7 +138,7 @@ def _strict_json(text):
     return json.loads(text, parse_float=exact_number, object_pairs_hook=unique, parse_constant=nonfinite)
 
 
-def _checked_output(original, saved):
+def _checked_output(original, saved, uniqueness=False):
     """The executable validates semantics; this checks its output boundary."""
     before, after = _strict_json(original), _strict_json(saved)
     if not isinstance(before, dict) or not isinstance(after, dict):
@@ -147,7 +169,14 @@ def _checked_output(original, saved):
             not isinstance(row, list) or len(row) != horizon + 2 or any(type(level) is not int for level in row)
             for row in levels.values()):
         raise ValueError("Saved resource timeline is malformed")
-    return solution["status"], objective
+    uniqueness_status = None
+    if uniqueness:
+        report = solution.get("uniqueness")
+        if (not isinstance(report, dict) or not isinstance(report.get("status"), str)
+                or report["status"] not in UNIQUENESS):
+            raise ValueError("Solver did not save the requested uniqueness report")
+        uniqueness_status = report["status"]
+    return solution["status"], objective, uniqueness_status
 
 
 class SolveWorker:
@@ -179,6 +208,7 @@ class SolveWorker:
         active = job.active_seconds + (now - job.active_since if job.active_since is not None else 0)
         result = {
             "job_id": job.job_id, "state": job.state,
+            "name": job.name, "number": job.order, "filename": job.filename,
             "priority": job.priority, "held": job.held,
             "pid": job.process.pid if job.process is not None else None,
             "backend": job.settings["backend"], "settings": dict(job.settings),
@@ -191,6 +221,8 @@ class SolveWorker:
                           outcome=job.outcome)
             if job.objective is not None:
                 result["objective"] = job.objective
+            if job.uniqueness is not None:
+                result["uniqueness"] = job.uniqueness
             if job.message is not None:
                 result["message"] = job.message
         return result
@@ -213,10 +245,10 @@ class SolveWorker:
                         "ping", "list", "submit", "status", "result", "cancel", "forget", "pause", "resume", "priority"}:
                     raise _RequestError("invalid_request", "Unknown operation")
                 fields = {"op"} if op == "ping" else {"op", "instance"}
-                if op not in {"ping", "list"}:
-                    fields.add("job_id")
                 if op == "submit":
-                    fields |= {"problem_json", "settings", "priority"}
+                    fields |= {"job_id", "problem_json", "settings", "priority", "filename"}
+                elif op not in {"ping", "list"}:
+                    fields |= {"job_id", "job"}
                 if op == "priority":
                     fields.add("priority")
                 if set(request) - fields:
@@ -228,19 +260,17 @@ class SolveWorker:
                 if op == "list":
                     return self._reply(jobs=[self._snapshot(job) for job in sorted(
                         self._jobs.values(), key=lambda job: (-job.priority, job.order))])
-                job_id = request.get("job_id")
-                if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
-                    raise _RequestError("invalid_request", "job_id must contain 1-64 letters, digits, underscores or hyphens")
                 if op == "submit":
+                    job_id = request.get("job_id")
+                    if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
+                        raise _RequestError("invalid_request", "job_id must contain 1-64 letters, digits, underscores or hyphens")
                     return self._submit(job_id, request)
-                job = self._jobs.get(job_id)
-                if job is None:
-                    raise _RequestError("unknown_job", "Job is unknown or was explicitly forgotten")
+                job = self._find_job(request)
                 if op == "forget":
                     if job.state not in TERMINAL:
                         raise _RequestError("job_running", "Cancel or finish the job before forgetting it")
-                    del self._jobs[job_id]
-                    return self._reply(forgotten=job_id)
+                    del self._jobs[job.job_id]
+                    return self._reply(forgotten=job.job_id, name=job.name, number=job.order)
                 if op in {"pause", "resume", "priority"}:
                     if job.state in TERMINAL | {"cancelling"}:
                         raise _RequestError("job_finished", "This job is finished or being cancelled")
@@ -262,7 +292,30 @@ class SolveWorker:
         except _RequestError as error:
             return {"ok": False, "instance": self.instance, "error": error.code, "message": error.message}
 
+    def _find_job(self, request):
+        if ("job_id" in request) == ("job" in request):
+            raise _RequestError("invalid_request", "Specify one job name or number")
+        if "job_id" in request:
+            job_id = request["job_id"]
+            if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
+                raise _RequestError("invalid_request", "Invalid internal job identity")
+            job = self._jobs.get(job_id)
+        else:
+            selector = request["job"]
+            if (not isinstance(selector, str) or not selector or not selector.isprintable()
+                    or len(selector) > 300):
+                raise _RequestError("invalid_request", "Specify a job name or number from list")
+            if re.fullmatch(r"[0-9]+", selector):
+                number = int(selector)
+                job = next((job for job in self._jobs.values() if job.order == number), None)
+            else:
+                job = next((job for job in self._jobs.values() if job.name == selector), None)
+        if job is None:
+            raise _RequestError("unknown_job", "Job is unknown or was explicitly forgotten; use list")
+        return job
+
     def _submit(self, job_id, request):
+        filename = _filename(request.get("filename"))
         original = request.get("problem_json")
         if not isinstance(original, str):
             raise _RequestError("invalid_request", "problem_json must contain the original problem JSON text")
@@ -275,7 +328,7 @@ class SolveWorker:
         settings = _settings(request.get("settings", {}))
         priority = _priority(request.get("priority", 0))
         fingerprint = hashlib.sha256(encoded + b"\0" + json.dumps(
-            {"settings": settings, "priority": priority}, sort_keys=True).encode()).hexdigest()
+            {"settings": settings, "priority": priority, "filename": filename}, sort_keys=True).encode()).hexdigest()
         previous = self._jobs.get(job_id)
         if previous is not None:
             if previous.fingerprint != fingerprint:
@@ -284,7 +337,8 @@ class SolveWorker:
         if len(self._jobs) >= self.max_jobs:
             raise _RequestError("capacity", "Retained job capacity reached; forget a completed job")
         self._sequence += 1
-        job = _Job(job_id, fingerprint, settings, original, priority, self._sequence)
+        name = f"{Path(filename).stem or filename}-{self._sequence:05d}"
+        job = _Job(job_id, fingerprint, settings, original, priority, self._sequence, filename, name)
         self._jobs[job_id] = job
         self._condition.notify()
         return self._reply(job=self._snapshot(job))
@@ -339,12 +393,18 @@ class SolveWorker:
             job.folder = tempfile.TemporaryDirectory(prefix="orcas-solve-")
             job.model = Path(job.folder.name) / "problem.json"
             job.model.write_bytes(job.original.encode("utf-8"))
-            identity = job.model.stat()
+            # Keep the original inode alive until validation. Uniqueness saves
+            # twice, and an unreferenced original inode could otherwise be reused
+            # by its second atomic replacement and look like an unchanged file.
+            job.original_fd = os.open(job.model, os.O_RDONLY | os.O_CLOEXEC)
+            identity = os.fstat(job.original_fd)
             job.original_identity = (identity.st_dev, identity.st_ino)
             argv = [str(self.executable), str(job.model), "--backend", job.settings["backend"], "--time-limit", "0"]
             for key, flag in (("threads", "--threads"), ("seed", "--seed")):
                 if key in job.settings:
                     argv += [flag, str(job.settings[key])]
+            if job.settings.get("uniqueness"):
+                argv.append("--uniqueness")
             job.process = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).resolve()), "--run-child", str(os.getpid()), *argv],
                 cwd=job.folder.name, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -360,7 +420,7 @@ class SolveWorker:
     def _finish(self, job, error=None):
         cancelled = job.state == "cancelling"
         self._deactivate(job)
-        saved, outcome, objective = None, None, None
+        saved, outcome, objective, uniqueness = None, None, None, None
         job.exit_code = job.process.returncode if job.process is not None else None
         job.stdout, job.stderr = (tail.decode("utf-8", errors="replace") for tail in job.tails)
         if not cancelled:
@@ -381,15 +441,20 @@ class SolveWorker:
                     if len(data) > self.max_document_bytes:
                         raise ValueError("Saved result exceeds the worker document limit")
                     saved = data.decode("utf-8")
-                    outcome, objective = _checked_output(job.original, saved)
+                    outcome, objective, uniqueness = _checked_output(
+                        job.original, saved, job.settings.get("uniqueness", False))
             except Exception as failure:
                 saved, outcome, error = None, "error", str(failure)
         job.state = "cancelled" if cancelled else ("succeeded" if saved is not None and error is None else "failed")
         job.result = saved if job.state == "succeeded" else None
         job.outcome = outcome if not cancelled else None
         job.objective = objective if job.state == "succeeded" else None
+        job.uniqueness = uniqueness if job.state == "succeeded" else None
         job.message = error
         job.elapsed_seconds = time.monotonic() - job.submitted
+        if job.original_fd is not None:
+            os.close(job.original_fd)
+            job.original_fd = None
         if job.process is not None:
             for stream in (job.process.stdout, job.process.stderr):
                 stream.close()

@@ -111,6 +111,35 @@ class UniquenessCLI(unittest.TestCase):
                 self.assertIn("remove t=", result.stdout)
                 self.assertIn("add    t=", result.stdout)
 
+    def test_unlimited_analysis_finds_an_alternative_on_all_backends(self):
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                result = self.run_solver(backend, ("--uniqueness",))
+                solution = self.check_saved(result, "multiple")["solution"]
+                self.assertEqual(solution["objective"], 10)
+                primary = solution["event_timeline"]
+                alternative = solution["uniqueness"]["alternative_event_timeline"]
+                self.assert_fixture_schedule(primary, 10)
+                self.assert_fixture_schedule(alternative, 10)
+                self.assertNotEqual(primary, alternative)
+
+    def test_unlimited_analysis_handles_unique_and_empty_schedules(self):
+        for empty in (False, True):
+            if empty:
+                self.source.pop("event_start_locks", None)
+                self.source["event_maximum_occurrences"] = {"1": 0}
+            else:
+                self.source["event_start_locks"] = {"1": [1]}
+            for backend in BACKENDS:
+                with self.subTest(backend=backend, empty=empty):
+                    result = self.run_solver(backend, ("--uniqueness",))
+                    expected = {"unique", "error"} if backend == "glpk" and not empty else "unique"
+                    solution = self.check_saved(result, expected)["solution"]
+                    self.assertEqual(solution["objective"], 0 if empty else 10)
+                    self.assertEqual(solution["event_timeline"]["starts"],
+                                     [[], [], [], []] if empty else [[], [1], [], []])
+                    self.assertNotIn("alternative_event_timeline", solution["uniqueness"])
+
     def test_locks_remain_part_of_uniqueness(self):
         self.source["event_start_locks"] = {"1": [1]}
         for backend in BACKENDS:
@@ -169,6 +198,16 @@ class UniquenessCLI(unittest.TestCase):
                 ("--uniqueness-time-limit=-1",), ("--uniqueness-time-limit=0.5",),
                 ("--uniqueness-time-limit=2147483648",),
                 ("--uniqueness-time-limit=1", "--uniqueness-time-limit=2")):
+            with self.subTest(arguments=arguments):
+                result = self.run_solver(extra=arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(json.loads(self.path.read_text()), self.source)
+
+    def test_conflicting_or_repeated_uniqueness_options_preserve_input(self):
+        for arguments in (("--uniqueness", "--uniqueness"),
+                ("--uniqueness", "--uniqueness-time-limit", "2"),
+                ("--uniqueness-time-limit=2", "--uniqueness"),
+                ("--uniqueness=1",)):
             with self.subTest(arguments=arguments):
                 result = self.run_solver(extra=arguments)
                 self.assertNotEqual(result.returncode, 0)

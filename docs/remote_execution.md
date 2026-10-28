@@ -14,9 +14,18 @@ Both need the updated ORCAS source and a working installation. Apply `ORCAS.zip`
 with `python3 update.py` in the main Git checkout. If Dibbles was installed from
 a source archive, it has no Git history and cannot use that updater directly.
 Create a new archive with `python3 export.py --source` in the updated checkout,
-copy it to Dibbles and follow the [source installation instructions](install.md).
-Keep any local source edits before extracting over an existing installation.
-The installer reuses compatible native dependencies and checks the new source.
+then copy it to `~/Downloads` on Dibbles. Stop the old worker before updating.
+This update changes the native executable, so rebuild after extraction:
+
+```bash
+tar -xzf "$HOME/Downloads/ORCAS-source.tar.gz" -C "$HOME/projects" &&
+cd "$HOME/projects/orcas" &&
+make -j2
+```
+
+This reuses the existing native dependencies. Preserve local source edits before
+extracting over an installation. For a fresh computer, follow the
+[source installation instructions](install.md) instead.
 
 Install the optional messaging dependency in each ORCAS environment:
 
@@ -36,7 +45,7 @@ cd "$HOME/projects/orcas" &&
 .venv/bin/python remote.py worker --server nats://127.0.0.1:4222
 ```
 
-Wait for `orcas-dibbles ready; instance ...`. Keep this worker terminal open.
+Wait for the `orcas-dibbles ready` message. Keep this worker terminal open.
 Ctrl-C stops the worker and all its running or paused solver processes. Each
 worker must have a unique name; `--name` changes the default `orcas-dibbles`.
 
@@ -48,7 +57,7 @@ cd "$HOME/projects/orcas" &&
   --server nats://dibbles.local:4222 -o build/remote-camera.json
 ```
 
-The client compiles Echo locally, sends the problem, prints a job handle and
+The client compiles Echo locally, sends the problem, prints its job name after
 acceptance, then waits for the result. Expect `optimal: utility 26` and a saved
 `build/remote-camera.json`. View it with:
 
@@ -81,18 +90,58 @@ timers can expire while a process is paused. Use `cancel` to stop work you no
 longer want. CBC and GLPK do not accept positive thread overrides; explicit
 seeds are CP-SAT-only. Local ORCAS time limits are unchanged.
 
+## Check uniqueness
+
+Add `--uniqueness` to `solve` or `submit`:
+
+```bash
+.venv/bin/python remote.py solve docs/drafts/camera_mission_example.echo \
+  --server nats://dibbles.local:4222 --uniqueness -o build/remote-camera.json
+```
+
+After proving the optimum, ORCAS looks for a different event schedule with the
+same utility. The camera example returns optimal utility **26** and
+`Uniqueness: multiple` on all five backends. Its saved
+`solution.uniqueness.alternative_event_timeline` contains another checked
+schedule worth 26.
+
+| Result | Meaning |
+|---|---|
+| `unique` | ORCAS proved that no different event schedule attains the optimum. |
+| `multiple` | It found and checked a different schedule with the same optimum. |
+| `undetermined` | The analysis did not establish either conclusion. |
+| `not_checked` | The primary solve did not prove optimality, so uniqueness was not checked. |
+| `error` | The analysis failed; this does not invalidate the saved primary schedule. |
+
+The uniqueness check has no time limit and can be paused with its job. The remote
+result becomes available after the check finishes. This does not expose a live
+candidate while solving or paused. The local executable also accepts
+`--uniqueness`; local `--uniqueness-time-limit S` remains available for a bounded
+check. Choose one of those local options.
+
 ## Retrieve a result later
 
 `solve` waits in the client. Ctrl-C or closing that client does not cancel the
 accepted remote job. Use `submit` instead of `solve` to exit immediately after
 acceptance; it takes the same input and solver options without `-o`.
 
-Both print `Job: INSTANCE/JOB_ID`. Replace `HANDLE` below with that complete value:
+Jobs use the submitted filename plus a number. On a fresh worker, the first
+submission of `camera_mission_example.echo` becomes
+`camera_mission_example-00001`; the next job receives number 2, whatever its
+filename. The worker assigns these numbers, so simultaneous submissions cannot
+claim the same one.
+
+Use `list` to see the current jobs. Commands accept either the full name or the
+number, with or without leading zeros. For job 1:
 
 ```bash
-.venv/bin/python remote.py status HANDLE --server nats://dibbles.local:4222
-.venv/bin/python remote.py result HANDLE --server nats://dibbles.local:4222 -o build/remote-camera.json
+.venv/bin/python remote.py list --server nats://dibbles.local:4222
+.venv/bin/python remote.py status 1 --server nats://dibbles.local:4222
+.venv/bin/python remote.py result 1 --server nats://dibbles.local:4222 -o build/remote-camera.json
 ```
+
+`status camera_mission_example-00001` addresses that same job. If other jobs were
+submitted first, use the number shown by `list` instead of 1.
 
 `result` exits 2 while work is queued, running, paused or cancelling and leaves
 the output unchanged.
@@ -100,8 +149,8 @@ After successful completion it exits 0 and saves the answer. A failed or
 cancelled solve exits 1 and does not save an answer. Failed attempts never
 return an old embedded solution as if this run succeeded.
 
-`cancel HANDLE` cancels queued work or stops a running or paused solver.
-`forget HANDLE` releases a terminal job's record and result; cancel or finish
+`cancel 1` cancels job 1, including a queued or paused job.
+`forget 1` releases its terminal record and result; cancel or finish
 work before forgetting it. Both use the same connection options as `status`.
 
 ## Queue, priorities and pause/resume
@@ -119,26 +168,26 @@ export ORCAS_NATS_SERVER=nats://dibbles.local:4222
 .venv/bin/python remote.py list
 ```
 
-Use the complete printed handle in the following commands:
+For job 1, these commands control its progress:
 
 | Command | Effect |
 |---|---|
-| `remote.py status HANDLE` | Inspect one job, including its state, priority and process ID. |
-| `remote.py pause HANDLE` | Hold the job until explicitly resumed; pause its process if it has started. |
-| `remote.py resume HANDLE` | Release the manual hold; the job runs when its priority wins. |
-| `remote.py priority HANDLE 20` | Change the job's priority and reconsider which eligible job should run. |
-| `remote.py cancel HANDLE` | Cancel the job, including a queued or paused one. |
-| `remote.py result HANDLE -o build/answer.json` | Retrieve a successful final result. |
-| `remote.py forget HANDLE` | Release a terminal job and its retained result. |
+| `remote.py status 1` | Inspect its state, priority and process ID. |
+| `remote.py pause 1` | Hold it until explicitly resumed; pause its process if it has started. |
+| `remote.py resume 1` | Release the manual hold; it runs when its priority wins. |
+| `remote.py priority 1 20` | Change its priority to 20 and reconsider which eligible job should run. |
+| `remote.py cancel 1` | Cancel it, including a queued or paused job. |
+| `remote.py result 1 -o build/answer.json` | Retrieve its successful final result. |
+| `remote.py forget 1` | Release its terminal record and retained result. |
 
-Run each command with `.venv/bin/python`. `list` inspects all retained jobs;
-`held` distinguishes an explicit manual hold from an automatic preemption.
+Run each command with `.venv/bin/python`. `list` shows all retained jobs in a
+compact table. Status distinguishes an explicit manual hold from an automatic preemption.
 A manually paused job stays held even when the worker would otherwise be idle.
-Pausing a job before it starts also holds it; its `pid` remains null.
-Commands acknowledge the requested change promptly. A `pause` reply can briefly
-show `running` with `held: true`; check `status` for `paused` to confirm the stop.
-Status reports `active_seconds` separately from total `elapsed_seconds`, excluding time
-queued or paused from the active count.
+Pausing a job before it starts also holds it, without starting a process.
+Commands acknowledge the requested change promptly; check `status` for `paused`
+to confirm that a running process has stopped. Status reports active time
+separately from total elapsed time, excluding time queued or paused from the
+active count.
 A preempted job remains eligible and resumes automatically when higher-priority
 work finishes, is paused, is cancelled, or loses priority.
 
@@ -164,10 +213,11 @@ bin/wayfinder problems/roomba/weighted_obstacles.json > build/remote-route.json
 .venv/bin/python remote.py submit build/remote-route.json --priority 1
 ```
 
-1. Record its handle and `pid` from `status` once it is running.
+1. Find its job number with `list`, then check `status` for its process ID once
+   it is running. The name is `remote-route-00001` if this is job 1.
 2. Submit the camera example with `--priority 10`. The first job pauses; the
    camera job returns optimal utility 26.
-3. Check the original job again: it resumes with the same `pid`.
+3. Check the original job again: it resumes with the same process ID.
 4. Manually `pause` it and verify it remains held, then `resume` it and retrieve
    its final result, or `cancel` it.
 
@@ -177,20 +227,21 @@ priority changes execution order, not the problem's utility.
 
 ## Session lifetime and retries
 
-The handle is printed before the acceptance request is sent, so it remains
-available if the reply is lost. A printed handle alone does not prove acceptance:
-use `status` to check it. Running `submit` or `solve` again creates a new job ID;
-use the existing handle to recover a previous submission. Repeating the exact
-protocol submission with the same retained ID and original priority returns the
-existing job; changing its submitted contents is rejected. A later `priority`
-command changes scheduling without changing that submission identity. `forget`
-deletes that protection along with the record.
+The worker assigns the name when it accepts a submission. If the acceptance
+reply is lost, run `list` before submitting again: the job may already be
+running. A new `submit` or `solve` command creates a new job. Use the listed name
+or number to inspect and retrieve an existing one.
 
-Jobs and results live in the worker's memory. A worker restart changes its
-instance identity and rejects old handles. The client can then submit the
-problem again. Current adapters return answers after solving; this interface
-does not yet expose live candidates. Closing a client leaves the worker and its
-jobs running; stopping the worker loses unfinished searches and retained results.
+Numbers increase throughout the worker session and are never reused after
+`forget`. Five digits is the minimum padding; numbering does not wrap at 99999.
+Jobs and results live in the worker's memory. Restarting it clears them and
+starts numbering again. Names and numbers always address the current worker
+session, so check `list` after a restart. The client detects a restart between
+connecting and acting rather than applying that request to the new session.
+
+Closing a client leaves accepted jobs running. Stopping the worker loses
+unfinished searches and retained results. Current adapters return answers
+after solving; this interface does not expose live candidates.
 
 ## Connection checks and limits
 

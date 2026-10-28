@@ -13,8 +13,9 @@ implementation durations and resource estimates have not been measured.
 Source export and installation on Dibbles are complete; the washer example's
 optimum of 200 has been confirmed. Custard has also completed a remote camera
 mission through Agent Messenger using `nats://dibbles.local:4222`, returning
-optimal utility 26. The current worker adds an in-memory priority queue and
-live process pause/resume. See the [remote execution guide](remote_execution.md)
+optimal utility 26. The current worker has an in-memory priority queue,
+live process pause/resume, filename-based job names and optional uniqueness
+analysis. See the [remote execution guide](remote_execution.md)
 for commands and an end-to-end preemption check.
 
 ## Implementation order
@@ -57,8 +58,10 @@ The current CLI retains its original input on failure, including any supplied
 solution. Therefore, finding a `solution` member in the working file is not
 proof that the current attempt succeeded. Require successful completion of the
 current solve and valid output; return failures with their exit status and
-diagnostics. Keep optional uniqueness analysis out of the first remote milestone
-so its separate completion behavior does not complicate this boundary.
+diagnostics. Optional `--uniqueness` analysis now runs after the primary optimum
+is proved. The remote result is returned after the analysis finishes, with its
+status in `solution.uniqueness`. Its unlimited time allowance permits live pause
+and resume without exhausting a wall-clock budget.
 
 Check serialized request and result sizes, including their envelopes, against
 the actual NATS connection's payload limit. Report oversize messages explicitly.
@@ -76,13 +79,17 @@ status, rather than requiring identical event starts when several optima exist.
 it does not retain messages for disconnected subscribers. The worker's explicit
 acceptance reply establishes that a job entered its current in-memory session.
 
-Use a stable submission ID. While its record is retained, retrying that ID with
-the same request returns the existing job instead of launching another solve.
-Reject reuse of the ID with different content. Explicitly forgetting a completed
-job deletes its record and ends this duplicate-submission protection. Give each
-worker start a new instance identity so clients can distinguish reconnecting to
-the same session from encountering a restarted worker. A restarted worker
-rejects the former handle; the client can deliberately submit a new job.
+The worker names each job from its submitted filename and an increasing number:
+`camera_mission_example.echo` becomes `camera_mission_example-00001` for job 1.
+Commands accept the name or number. Numbers are never reused within a session,
+including after `forget`; a restart clears the jobs and starts numbering again.
+
+Internal submission IDs preserve retry protection without appearing in normal
+commands. Repeating an identical protocol submission returns the same retained
+job; changed contents are rejected. Forgetting a completed job ends that
+protection. If an acceptance reply is lost, the client directs the user to
+`list` before submitting again. Instance checks reject a request if the worker
+restarts between lookup and action.
 
 The worker retains completed results in memory for its session. The current
 `--max-jobs` limit counts all retained jobs, including completed ones. Clients
