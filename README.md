@@ -373,7 +373,7 @@ source update. Use `python3 export.py -o PATH` to choose another output.
 
 ## Remote solving
 
-`remote.py` runs one solve at a time on another computer using the
+`remote.py` queues problems on another computer and runs one solver at a time using the
 [GitHub Agent Messenger package](https://github.com/jim-lewis-dev/agent_messenger)
 and your existing NATS server. Install the pinned optional dependency on both
 computers with `.venv/bin/python -m pip install -r requirements-remote.txt`.
@@ -385,23 +385,30 @@ cd "$HOME/projects/orcas" &&
 .venv/bin/python remote.py worker --server nats://127.0.0.1:4222
 ```
 
-From the other computer:
+From Custard:
 
 ```bash
 cd "$HOME/projects/orcas" &&
 .venv/bin/python remote.py solve docs/drafts/camera_mission_example.echo \
-  --server nats://dibbles:4222 -o build/remote-camera.json
+  --server nats://dibbles.local:4222 -o build/remote-camera.json
 ```
 
-Use the actual reachable broker address if `dibbles:4222` differs from your
+Use the actual reachable broker address if `dibbles.local:4222` differs from your
 setup. The camera mission's optimum is **26**. Submission prints a job handle;
 closing the client leaves the remote solve running, and that handle retrieves
 its result later. A supplied JSON solution is automatically reused as a hint.
 
+Use `submit` to return after acceptance, and `list` to inspect the queue. Higher
+`--priority` values run first and preempt lower-priority work; the paused solver
+later resumes in the same process. `pause`, `resume`, `priority`, `cancel`,
+`status`, `result`, and `forget` operate on the printed handle. Jobs and results
+remain in memory until forgotten or the worker exits. Paused processes retain
+RAM; remote solves currently require unlimited engine time (`--time-limit 0`).
+
 The [remote execution guide](docs/remote_execution.md) covers updating an
-archive-based installation, retrieving results, cancellation and connection
-checks. Waiting queues, priorities, process pause/resume and live candidate
-checkpoints remain later steps in the [implementation plan](docs/remote_execution_plan.md).
+archive-based installation, controlling jobs, retrieving results and checking
+connections. Live candidate checkpoints remain a separate future step in the
+[implementation plan](docs/remote_execution_plan.md).
 
 ## Echo: readable problem definitions
 

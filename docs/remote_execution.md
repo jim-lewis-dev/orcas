@@ -1,6 +1,7 @@
-# One remote ORCAS solve
+# Remote ORCAS execution
 
-Run ORCAS on Dibbles and retrieve the checked answer from another computer.
+Submit problems to Dibbles, control their priorities, and retrieve checked answers
+from another computer.
 The worker uses your existing NATS server through
 [Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger), pinned to
 `ec34a8cb25623a6b7675830d739fa82c4dcbf157` in `requirements-remote.txt`.
@@ -25,7 +26,7 @@ cd "$HOME/projects/orcas" &&
 ```
 
 The examples below assume the existing broker listens on port 4222 and the
-client can resolve the hostname `dibbles`. Substitute your actual broker URL
+client can resolve the hostname `dibbles.local`. Substitute your actual broker URL
 where necessary. One reachable broker serves both computers.
 
 ## Start the worker on Dibbles
@@ -35,16 +36,16 @@ cd "$HOME/projects/orcas" &&
 .venv/bin/python remote.py worker --server nats://127.0.0.1:4222
 ```
 
-Wait for `orcas-dibbles ready; instance ...; one active solve.` Keep this worker
-terminal open. Ctrl-C stops the worker and its active solver. Each worker must
-have a unique name; `--name` changes the default `orcas-dibbles`.
+Wait for `orcas-dibbles ready; instance ...`. Keep this worker terminal open.
+Ctrl-C stops the worker and all its running or paused solver processes. Each
+worker must have a unique name; `--name` changes the default `orcas-dibbles`.
 
-## Submit the camera mission from the other computer
+## Submit the camera mission from Custard
 
 ```bash
 cd "$HOME/projects/orcas" &&
 .venv/bin/python remote.py solve docs/drafts/camera_mission_example.echo \
-  --server nats://dibbles:4222 -o build/remote-camera.json
+  --server nats://dibbles.local:4222 -o build/remote-camera.json
 ```
 
 The client compiles Echo locally, sends the problem, prints a job handle and
@@ -69,13 +70,16 @@ Submit a previously solved JSON to use its solution as the hint:
 
 ```bash
 .venv/bin/python remote.py solve build/remote-camera.json \
-  --server nats://dibbles:4222 -o build/remote-camera-again.json
+  --server nats://dibbles.local:4222 -o build/remote-camera-again.json
 ```
 
 Omit `solution` for a fresh search. Execution settings remain outside the
-problem: `--backend`, `--threads`, `--seed` and `--time-limit` select this attempt.
-The default is CP-SAT with one thread and unlimited solver time. CBC and GLPK
-do not accept positive thread overrides; explicit seeds are CP-SAT-only.
+problem: `--backend`, `--threads` and `--seed` select this attempt.
+The default is CP-SAT with one thread. Remote solves require unlimited engine
+time (`--time-limit 0`); nonzero limits are rejected because engine wall-clock
+timers can expire while a process is paused. Use `cancel` to stop work you no
+longer want. CBC and GLPK do not accept positive thread overrides; explicit
+seeds are CP-SAT-only. Local ORCAS time limits are unchanged.
 
 ## Retrieve a result later
 
@@ -86,54 +90,128 @@ acceptance; it takes the same input and solver options without `-o`.
 Both print `Job: INSTANCE/JOB_ID`. Replace `HANDLE` below with that complete value:
 
 ```bash
-.venv/bin/python remote.py status HANDLE --server nats://dibbles:4222
-.venv/bin/python remote.py result HANDLE --server nats://dibbles:4222 -o build/remote-camera.json
+.venv/bin/python remote.py status HANDLE --server nats://dibbles.local:4222
+.venv/bin/python remote.py result HANDLE --server nats://dibbles.local:4222 -o build/remote-camera.json
 ```
 
-`result` exits 2 while work is still running and leaves the output unchanged.
+`result` exits 2 while work is queued, running, paused or cancelling and leaves
+the output unchanged.
 After successful completion it exits 0 and saves the answer. A failed or
 cancelled solve exits 1 and does not save an answer. Failed attempts never
 return an old embedded solution as if this run succeeded.
 
-`cancel HANDLE` stops an active solve. `forget HANDLE` releases a completed
-job's record and result. Both use the same connection options as `status`.
-Each worker retains at most 16 jobs by default (`--max-jobs` changes this).
-It accepts one active solve; another distinct submission receives `busy` until
-that solve finishes. There is no waiting queue in this version.
+`cancel HANDLE` cancels queued work or stops a running or paused solver.
+`forget HANDLE` releases a terminal job's record and result; cancel or finish
+work before forgetting it. Both use the same connection options as `status`.
+
+## Queue, priorities and pause/resume
+
+Every accepted problem enters the worker's in-memory queue. Higher numeric
+priorities run first; `--priority` defaults to 0 and accepts nonnegative integers.
+When choosing the next job, equal priorities use original submission order.
+Only a strictly higher-priority eligible job preempts running work. The worker runs one solver at a time.
+
+Set the broker URL once for these commands:
+
+```bash
+export ORCAS_NATS_SERVER=nats://dibbles.local:4222
+.venv/bin/python remote.py submit docs/drafts/camera_mission_example.echo --priority 10
+.venv/bin/python remote.py list
+```
+
+Use the complete printed handle in the following commands:
+
+| Command | Effect |
+|---|---|
+| `remote.py status HANDLE` | Inspect one job, including its state, priority and process ID. |
+| `remote.py pause HANDLE` | Hold the job until explicitly resumed; pause its process if it has started. |
+| `remote.py resume HANDLE` | Release the manual hold; the job runs when its priority wins. |
+| `remote.py priority HANDLE 20` | Change the job's priority and reconsider which eligible job should run. |
+| `remote.py cancel HANDLE` | Cancel the job, including a queued or paused one. |
+| `remote.py result HANDLE -o build/answer.json` | Retrieve a successful final result. |
+| `remote.py forget HANDLE` | Release a terminal job and its retained result. |
+
+Run each command with `.venv/bin/python`. `list` inspects all retained jobs;
+`held` distinguishes an explicit manual hold from an automatic preemption.
+A manually paused job stays held even when the worker would otherwise be idle.
+Pausing a job before it starts also holds it; its `pid` remains null.
+Commands acknowledge the requested change promptly. A `pause` reply can briefly
+show `running` with `held: true`; check `status` for `paused` to confirm the stop.
+Status reports `active_seconds` separately from total `elapsed_seconds`, excluding time
+queued or paused from the active count.
+A preempted job remains eligible and resumes automatically when higher-priority
+work finishes, is paused, is cancelled, or loses priority.
+
+A waiting job has no solver process until first selected. Once started, pausing
+keeps that same process and its internal search state in RAM. Resume continues
+that search. It does not create a saved candidate or checkpoint, and `result`
+does not provide a partial answer while a job is paused. Submitting an embedded
+solution starts a new search with that candidate; it is a separate operation.
+
+The worker retains at most 16 jobs by default (`--max-jobs` changes this).
+Queued, running, paused and terminal jobs all count toward this limit. When
+full, new submissions are rejected; retrieve wanted results and `forget`
+terminal jobs to make room. This bounds the number of solver processes, not
+their RAM usage. Paused processes still consume memory, and one large problem
+can require more memory than several small ones. The worker does not discard
+paused search state to make room.
+
+To check preemption, generate the larger route-planning example on Custard:
+
+```bash
+mkdir -p build
+bin/wayfinder problems/roomba/weighted_obstacles.json > build/remote-route.json
+.venv/bin/python remote.py submit build/remote-route.json --priority 1
+```
+
+1. Record its handle and `pid` from `status` once it is running.
+2. Submit the camera example with `--priority 10`. The first job pauses; the
+   camera job returns optimal utility 26.
+3. Check the original job again: it resumes with the same `pid`.
+4. Manually `pause` it and verify it remains held, then `resume` it and retrieve
+   its final result, or `cancel` it.
+
+The camera example can finish too quickly to catch its running state in a
+separate status request. Use a longer problem for the first job; increasing
+priority changes execution order, not the problem's utility.
+
+## Session lifetime and retries
 
 The handle is printed before the acceptance request is sent, so it remains
 available if the reply is lost. A printed handle alone does not prove acceptance:
 use `status` to check it. Running `submit` or `solve` again creates a new job ID;
 use the existing handle to recover a previous submission. Repeating the exact
-protocol submission with the same retained ID returns the existing job; changing
-its contents is rejected. `forget` deletes that protection along with the record.
+protocol submission with the same retained ID and original priority returns the
+existing job; changing its submitted contents is rejected. A later `priority`
+command changes scheduling without changing that submission identity. `forget`
+deletes that protection along with the record.
 
 Jobs and results live in the worker's memory. A worker restart changes its
 instance identity and rejects old handles. The client can then submit the
 problem again. Current adapters return answers after solving; this interface
-does not yet expose live candidates, priority scheduling or process pause/resume.
+does not yet expose live candidates. Closing a client leaves the worker and its
+jobs running; stopping the worker loses unfinished searches and retained results.
 
 ## Connection checks and limits
 
 Check the worker without submitting a problem:
 
 ```bash
-.venv/bin/python remote.py ping --server nats://dibbles:4222
+.venv/bin/python remote.py ping --server nats://dibbles.local:4222
 ```
 
 | Message or symptom | Check |
 |---|---|
-| Cannot resolve `dibbles` | Use the broker's reachable LAN hostname or IP. |
+| Cannot resolve `dibbles.local` | Use the broker's reachable LAN hostname or IP. |
 | Connection refused or connection timeout | Check the existing broker address, port and network access. `127.0.0.1` on the client means the client itself. |
 | Broker connects but worker does not reply | Confirm the worker's ready message, its `--name`, the client's `--worker`, and matching `--prefix` values. |
-| `busy` | Retrieve or cancel the active job, then submit after it finishes. |
 | Retained-job capacity reached | Retrieve wanted results and `forget` completed jobs. |
 | `worker_restarted` | The previous worker session is gone; deliberately submit a new job. |
 | Document or encoded-message size error | The document or full Messenger envelope exceeds its limit; this version does not split large transfers. |
 
 `--request-timeout` defaults to five seconds per network operation. It does not
 set the solver time limit and a timeout does not cancel accepted work.
-`--time-limit 0` means unlimited solver time. The default document limit is
+Only `--time-limit 0` is accepted for remote solves. The default document limit is
 1 MiB (`--max-document-bytes` on the worker); the broker's negotiated payload
 limit also applies to the full encoded request or reply.
 

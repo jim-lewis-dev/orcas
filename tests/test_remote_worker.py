@@ -1,4 +1,4 @@
-"""Single-solve lifecycle using real child processes and bounded wire results."""
+"""Priority scheduling, live processes, and bounded result handling."""
 
 import json
 import os
@@ -10,8 +10,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
-from remote_worker import LOG_LIMIT, SingleSolveWorker
+from remote_worker import LOG_LIMIT, SolveWorker
 
 
 FAKE = '''#!/usr/bin/env python3
@@ -27,7 +28,18 @@ if "raw_file" in problem:
     Path(problem["raw_file"]).write_text(raw)
 if "args_file" in problem:
     Path(problem["args_file"]).write_text(json.dumps(sys.argv[2:]))
+if mode == "gated":
+    counter = 0
+    heartbeat = Path(problem["heartbeat"])
+    release = Path(problem["release"])
+    while not release.exists():
+        counter += 1
+        temporary = heartbeat.with_suffix(".new")
+        temporary.write_text(str(counter))
+        temporary.replace(heartbeat)
+        time.sleep(0.005)
 if mode in ("slow", "stubborn"):
+
     if mode == "stubborn":
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     time.sleep(30)
@@ -65,7 +77,7 @@ class RemoteWorkerTests(unittest.TestCase):
         self.executable = self.folder / "fake_orcas"
         self.executable.write_text(FAKE)
         self.executable.chmod(0o755)
-        self.worker = SingleSolveWorker(self.executable)
+        self.worker = SolveWorker(self.executable)
         self.addCleanup(self.worker.close)
 
     def request(self, op, job_id="test", **fields):
@@ -74,8 +86,41 @@ class RemoteWorkerTests(unittest.TestCase):
     def model(self, mode="success", **extra):
         return json.dumps({"simulation_duration": 2, "test_mode": mode, **extra})
 
-    def submit(self, mode="success", job_id="test", settings=None, **extra):
-        return self.request("submit", job_id, problem_json=self.model(mode, **extra), settings=settings or {})
+    def submit(self, mode="success", job_id="test", settings=None, priority=0, **extra):
+        return self.request("submit", job_id, problem_json=self.model(mode, **extra),
+                            settings=settings or {}, priority=priority)
+
+    def state(self, job_id="test"):
+        reply = self.request("status", job_id)
+        self.assertTrue(reply["ok"], reply)
+        return reply["job"]
+
+    def wait_state(self, state, job_id="test", timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            job = self.state(job_id)
+            if job["state"] == state:
+                return job
+            time.sleep(0.01)
+        self.fail(f"Job {job_id} did not become {state}: {job}")
+
+    def gated(self, job_id, priority=0):
+        heartbeat = self.folder / (job_id + "-heartbeat")
+        release = self.folder / (job_id + "-release")
+        reply = self.submit("gated", job_id, priority=priority,
+                            heartbeat=str(heartbeat), release=str(release))
+        self.assertTrue(reply["ok"], reply)
+        return heartbeat, release
+
+    def assert_frozen(self, job_id, heartbeat):
+        self.wait_state("paused", job_id)
+        before = heartbeat.read_text()
+        active = self.state(job_id)["active_seconds"]
+        time.sleep(0.08)
+        self.assertEqual(heartbeat.read_text(), before)
+        self.assertEqual(self.state(job_id)["active_seconds"], active)
+        return before
+
 
     def done(self, job_id="test", timeout=8):
         deadline = time.monotonic() + timeout
@@ -108,14 +153,15 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(json.loads(result["problem_json"])["solution"]["status"], "optimal")
         self.assertEqual(self.worker.handle({"op": "ping"})["active_job"], None)
 
-    def test_busy_duplicate_and_conflict_do_not_start_another_solve(self):
+    def test_queued_duplicate_and_conflict_do_not_start_another_solve(self):
         pid_file = self.folder / "pid"
         original = self.model("slow", pid_file=str(pid_file))
         request = {"op": "submit", "instance": self.worker.instance, "job_id": "one", "problem_json": original}
         self.assertTrue(self.worker.handle(request)["ok"])
         pid = self.wait_file(pid_file)
         self.assertTrue(self.worker.handle(request)["ok"])
-        self.assertEqual(self.submit(job_id="two")["error"], "busy")
+        self.assertEqual(self.submit(job_id="two")["job"]["state"], "queued")
+        self.assertIsNone(self.state("two")["pid"])
         self.assertEqual(self.request("submit", "one", problem_json=self.model())["error"], "conflict")
         self.assertEqual(self.wait_file(pid_file), pid)
         self.assertEqual(self.request("status", "one")["job"]["state"], "running")
@@ -160,7 +206,7 @@ class RemoteWorkerTests(unittest.TestCase):
 
     def test_payload_output_and_retained_job_limits(self):
         self.worker.close()
-        self.worker = SingleSolveWorker(self.executable, max_jobs=1, max_document_bytes=2048)
+        self.worker = SolveWorker(self.executable, max_jobs=1, max_document_bytes=2048)
         self.addCleanup(self.worker.close)
         self.assertEqual(self.request("submit", problem_json="x" * 2049)["error"], "document_too_large")
         self.submit("oversize")
@@ -179,7 +225,7 @@ class RemoteWorkerTests(unittest.TestCase):
             self.assertEqual(self.worker.handle(request)["error"], "invalid_request")
         self.assertEqual(self.worker.handle({"op": "submit", "instance": "old", "job_id": "old", "problem_json": self.model()})["error"], "worker_restarted")
         for settings in ({"backend": []}, {"threads": True}, {"time_limit": 0.5},
-                         {"time_limit": -1}, {"seed": 2 ** 31}, {"arbitrary_arg": 1},
+                         {"time_limit": -1}, {"time_limit": 1}, {"seed": 2 ** 31}, {"arbitrary_arg": 1},
                          {"backend": "cbc", "threads": 1}, {"backend": "glpk", "seed": 1}):
             with self.subTest(settings=settings):
                 self.assertEqual(self.request("submit", problem_json=self.model(), settings=settings)["error"], "invalid_request")
@@ -210,9 +256,9 @@ class RemoteWorkerTests(unittest.TestCase):
         original = re.sub(r'("utility"\s*:\s*)0\b', lambda match: match.group(1) + "0e" + "9" * 50,
                           original, count=1)
         self.worker.close()
-        self.worker = SingleSolveWorker(root / "bin/orcas")
+        self.worker = SolveWorker(root / "bin/orcas")
         self.addCleanup(self.worker.close)
-        self.assertTrue(self.request("submit", problem_json=original, settings={"time_limit": 15})["ok"])
+        self.assertTrue(self.request("submit", problem_json=original, settings={"time_limit": 0})["ok"])
         reply = self.done(timeout=20)
         self.assertEqual(reply["job"]["state"], "succeeded", reply)
         self.assertEqual(reply["job"]["outcome"], "optimal")
@@ -242,8 +288,8 @@ class RemoteWorkerTests(unittest.TestCase):
         pid_file = self.folder / "orphan-pid"
         original = self.model("slow", pid_file=str(pid_file))
         program = (
-            "import time\nfrom pathlib import Path\nfrom remote_worker import SingleSolveWorker\n"
-            f"w=SingleSolveWorker(Path({str(self.executable)!r}))\n"
+            "import time\nfrom pathlib import Path\nfrom remote_worker import SolveWorker\n"
+            f"w=SolveWorker(Path({str(self.executable)!r}))\n"
             f"w.handle({{'op':'submit','instance':w.instance,'job_id':'test','problem_json':{original!r}}})\n"
             "time.sleep(30)\n"
         )
@@ -252,15 +298,200 @@ class RemoteWorkerTests(unittest.TestCase):
         pid = int(self.wait_file(pid_file))
         parent.kill()
         parent.wait(timeout=5)
+        # The killed worker cannot reap its child. A zombie has stopped work;
+        # namespace-aware /proc lookup avoids mistaking an unrelated host PID.
+        namespace = os.readlink("/proc/self/ns/pid")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            stat_path = Path(f"/proc/{pid}/stat")
-            if not stat_path.exists() or stat_path.read_text().split()[2] == "Z":
+            alive = False
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    if os.readlink(entry / "ns/pid") != namespace:
+                        continue
+                    status = (entry / "status").read_text()
+                    number = next(line for line in status.splitlines() if line.startswith("NSpid:")).split()[-1]
+                    if int(number) == pid:
+                        alive = not re.search(r"^State:\s+Z", status, re.MULTILINE)
+                        break
+                except (OSError, StopIteration):
+                    continue
+            if not alive:
                 break
             time.sleep(0.01)
         else:
             os.kill(pid, signal.SIGKILL)
             self.fail("Solver kept running after its worker died")
+
+    def test_preemption_freezes_then_resumes_same_live_search(self):
+        heartbeat, release = self.gated("low", priority=1)
+        self.wait_file(heartbeat)
+        low = self.wait_state("running", "low")
+        high_heartbeat, high_release = self.gated("high", priority=10)
+        self.wait_file(high_heartbeat)
+        self.wait_state("running", "high")
+        count = int(self.assert_frozen("low", heartbeat))
+        self.assertFalse(self.state("low")["held"])
+        self.assertEqual(self.state("low")["pid"], low["pid"])
+        high_release.touch()
+        self.assertEqual(self.done("high")["job"]["objective"], 26)
+        resumed = self.wait_state("running", "low")
+        self.assertEqual(resumed["pid"], low["pid"])
+        deadline = time.monotonic() + 2
+        while int(heartbeat.read_text()) <= count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertGreater(int(heartbeat.read_text()), count)
+        release.touch()
+        self.assertEqual(self.done("low")["job"]["state"], "succeeded")
+
+    def test_manual_pause_holds_and_resume_only_makes_eligible(self):
+        old_heartbeat, old_release = self.gated("older", priority=1)
+        self.wait_file(old_heartbeat)
+        older = self.wait_state("running", "older")
+        self.assertTrue(self.request("pause", "older")["ok"])
+        self.assert_frozen("older", old_heartbeat)
+        self.assertTrue(self.state("older")["held"])
+        self.assertIsNone(self.worker.handle({"op": "ping"})["active_job"])
+        new_heartbeat, new_release = self.gated("newer", priority=1)
+        self.wait_file(new_heartbeat)
+        self.wait_state("running", "newer")
+        self.request("resume", "older")
+        self.assert_frozen("older", old_heartbeat)
+        self.assertFalse(self.state("older")["held"])
+        self.assertEqual(self.state("newer")["state"], "running")
+        new_release.touch()
+        self.done("newer")
+        self.assertEqual(self.wait_state("running", "older")["pid"], older["pid"])
+        old_release.touch()
+        self.done("older")
+
+    def test_queued_fifo_manual_hold_and_reprioritization(self):
+        first_heartbeat, first_release = self.gated("first", priority=10)
+        self.wait_file(first_heartbeat)
+        second_heartbeat, second_release = self.gated("second", priority=1)
+        third_heartbeat, third_release = self.gated("third", priority=1)
+        self.assertEqual(self.state("second")["state"], "queued")
+        self.assertEqual(self.state("third")["state"], "queued")
+        self.assertFalse(second_heartbeat.exists())
+        self.assertFalse(third_heartbeat.exists())
+        self.assertEqual(self.request("pause", "second")["job"]["state"], "paused")
+        self.assertIsNone(self.state("second")["pid"])
+        self.request("resume", "second")
+        first_release.touch()
+        self.done("first")
+        self.wait_file(second_heartbeat)
+        self.wait_state("running", "second")
+        self.assertFalse(third_heartbeat.exists())
+        self.assertTrue(self.request("priority", "third", priority=2)["ok"])
+        self.wait_file(third_heartbeat)
+        self.assert_frozen("second", second_heartbeat)
+        jobs = self.worker.handle({"op": "list", "instance": self.worker.instance})["jobs"]
+        self.assertEqual([job["job_id"] for job in jobs], ["first", "third", "second"])
+        self.request("priority", "third", priority=0)
+        self.wait_state("running", "second")
+        self.assert_frozen("third", third_heartbeat)
+        second_release.touch()
+        self.done("second")
+        self.wait_state("running", "third")
+        third_release.touch()
+        self.done("third")
+
+    def test_cancel_queued_and_paused_without_start_or_resume(self):
+        heartbeat, _ = self.gated("active", priority=10)
+        self.wait_file(heartbeat)
+        queued_heartbeat, _ = self.gated("queued", priority=1)
+        self.assertEqual(self.request("cancel", "queued")["job"]["state"], "cancelled")
+        self.assertFalse(queued_heartbeat.exists())
+        self.request("pause", "active")
+        self.assert_frozen("active", heartbeat)
+        pid = self.state("active")["pid"]
+        self.request("cancel", "active")
+        self.assertEqual(self.done("active")["job"]["state"], "cancelled")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_close_reaps_all_paused_and_running_children(self):
+        pids = []
+        for priority in range(1, 5):
+            job_id = str(priority)
+            heartbeat, _ = self.gated(job_id, priority=priority)
+            self.wait_file(heartbeat)
+            pids.append(self.wait_state("running", job_id)["pid"])
+        self.worker.close()
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    def test_priority_validation_and_original_submission_idempotency(self):
+        heartbeat, _ = self.gated("first", priority=1)
+        self.wait_file(heartbeat)
+        original = self.model("gated", heartbeat=str(heartbeat), release=str(self.folder / "first-release"))
+        self.request("priority", "first", priority=7)
+        retry = self.request("submit", "first", problem_json=original, priority=1)
+        self.assertTrue(retry["ok"], retry)
+        self.assertEqual(retry["job"]["priority"], 7)
+        self.assertEqual(self.request("submit", "first", problem_json=original, priority=7)["error"], "conflict")
+        for value in (None, True, -1, 2**31, "1", 1.0):
+            self.assertEqual(self.request("priority", "first", priority=value)["error"], "invalid_request")
+            self.assertEqual(self.request("submit", "invalid", problem_json=self.model(), priority=value)["error"], "invalid_request")
+        self.request("cancel", "first")
+        self.done("first")
+        for op in ("pause", "resume", "priority"):
+            self.assertEqual(self.request(op, "first", **({"priority": 1} if op == "priority" else {}))["error"], "job_finished")
+        self.assertEqual(self.worker.handle({"op": "list", "instance": "old"})["error"], "worker_restarted")
+        self.assertEqual(self.worker.handle({"op": "list", "instance": self.worker.instance, "job_id": "first"})["error"], "invalid_request")
+
+    def test_controls_during_bootstrap_and_immediate_close_are_safe(self):
+        for index in range(12):
+            job_id = str(index)
+            self.submit("slow", job_id=job_id)
+            self.request("pause", job_id)
+            self.request("resume", job_id)
+            self.request("cancel", job_id)
+        self.worker.close()
+        self.assertTrue(all(job.state == "cancelled" for job in self.worker._jobs.values()))
+
+    def test_exit_between_poll_and_stop_ack_is_not_a_scheduler_failure(self):
+        process = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        # Wait for an exit without reaping it. WSTOPPED then raises ECHILD on
+        # Linux although waitid(WEXITED|WNOWAIT) can still observe the exit.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("Child did not exit")
+        self.assertFalse(self.worker._stopped(type("Exited", (), {"process": process})()))
+        self.assertEqual(process.wait(timeout=5), 0)
+
+    def test_scheduler_signal_failure_is_reported_and_reaps_all_children(self):
+        heartbeat, _ = self.gated("low", priority=1)
+        self.wait_file(heartbeat)
+        pid = self.wait_state("running", "low")["pid"]
+        original_killpg = os.killpg
+
+        def fail_stop(pid, sig):
+            if sig == signal.SIGSTOP:
+                raise PermissionError("test stop failure")
+            return original_killpg(pid, sig)
+
+        with mock.patch("remote_worker.os.killpg", side_effect=fail_stop):
+            self.submit(job_id="urgent", priority=10)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                reply = self.worker.handle({"op": "ping"})
+                if not reply["ok"]:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(reply["error"], "worker_failed")
+            self.assertIn("test stop failure", reply["message"])
+        self.worker.close()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
 
 
 if __name__ == "__main__":

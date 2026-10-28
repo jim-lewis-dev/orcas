@@ -137,11 +137,11 @@ class RemoteIntegrationTests(unittest.TestCase):
     def job_request(self, worker, operation, job_id, **fields):
         return {"op": operation, "instance": worker["instance"], "job_id": job_id, **fields}
 
-    def submit(self, worker, problem=None, backend="cp_sat", job_id=None, client=None):
+    def submit(self, worker, problem=None, backend="cp_sat", job_id=None, client=None, priority=0):
         job_id = job_id or uuid.uuid4().hex
         request = self.job_request(worker, "submit", job_id,
                                    problem_json=self.camera_text if problem is None else problem,
-                                   settings={"backend": backend, "time_limit": 10})
+                                   settings={"backend": backend, "time_limit": 0}, priority=priority)
         response = self.request(worker, request, client=client)
         self.assertTrue(response.get("ok"), response)
         return job_id, request, response
@@ -186,11 +186,41 @@ class RemoteIntegrationTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("Controlled solver subprocess did not start")
 
+    @staticmethod
+    def process_path(pid):
+        # /proc may expose host PIDs while the worker and test use a PID namespace.
+        namespace = Path("/proc/self/ns/pid").stat().st_ino
+        for path in Path("/proc").glob("[0-9]*"):
+            try:
+                if (path / "ns/pid").stat().st_ino != namespace:
+                    continue
+                status = (path / "status").read_text()
+                ids = next(line.split()[1:] for line in status.splitlines()
+                           if line.startswith("NSpid:"))
+                if int(ids[-1]) == pid:
+                    return path
+            except (OSError, StopIteration, ValueError):
+                continue
+        return None
+
+    def wait_state(self, worker, job_id, state, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            reply = self.request(worker, self.job_request(worker, "status", job_id))
+            self.assertTrue(reply.get("ok"), reply)
+            if reply["job"]["state"] == state:
+                return reply["job"]
+            time.sleep(0.02)
+        self.fail(f"Job did not reach {state}: {reply}")
+
     def assert_process_stopped(self, pid):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
+            path = self.process_path(pid)
+            if path is None:
+                return
             try:
-                state = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                state = (path / "stat").read_text().rsplit(")", 1)[1].split()[0]
                 if state == "Z":
                     return  # An abruptly orphaned child can await the host's reaper.
             except FileNotFoundError:
@@ -252,21 +282,24 @@ class RemoteIntegrationTests(unittest.TestCase):
                 self.assertEqual(response["job"]["state"], "failed", response)
                 self.assertNotIn("problem_json", response)
 
-    def test_busy_duplicate_conflict_and_client_disconnect_preserve_one_solve(self):
+    def test_queue_duplicate_conflict_and_client_disconnect_preserve_solves(self):
         executable, marker = self.slow_executable(delay=1.2)
         worker = self.start_worker(self.start_broker(), executable=executable)
         first_client = worker["client"]
         job_id, request, accepted = self.submit(worker)
-        self.assertEqual(accepted["job"]["state"], "running")
+        self.assertIn(accepted["job"]["state"], {"queued", "running"})
+        self.wait_for_pid(marker)
         repeated = self.request(worker, request)
         self.assertTrue(repeated["ok"], repeated)
         self.assertEqual(repeated["job"]["job_id"], job_id)
         conflict = self.request(worker, {**request, "problem_json": request["problem_json"] + "\n"})
         self.assertFalse(conflict["ok"], conflict)
         self.assertEqual(conflict["error"], "conflict")
-        busy = self.request(worker, {**request, "job_id": uuid.uuid4().hex})
-        self.assertFalse(busy["ok"], busy)
-        self.assertEqual(busy["error"], "busy")
+        second_id = uuid.uuid4().hex
+        queued = self.request(worker, {**request, "job_id": second_id})
+        self.assertTrue(queued["ok"], queued)
+        self.assertEqual(queued["job"]["state"], "queued")
+        self.assertIsNone(queued["job"]["pid"])
         status = self.request(worker, self.job_request(worker, "status", job_id))
         self.assertEqual(status["job"]["state"], "running")
         first_client.close()
@@ -274,10 +307,84 @@ class RemoteIntegrationTests(unittest.TestCase):
         result = self.result(worker, job_id, client=replacement)
         self.assertEqual(result["job"]["state"], "succeeded", result)
         self.assertEqual(json.loads(result["problem_json"])["solution"]["objective"], 26)
-        self.assertEqual(len(marker.read_text().splitlines()), 1)
+        second_result = self.result(worker, second_id, client=replacement)
+        self.assertEqual(second_result["job"]["state"], "succeeded", second_result)
+        self.assertEqual(len(marker.read_text().splitlines()), 2)
         retrieved = self.cli(worker, "result", worker["instance"] + "/" + job_id,
                              "-o", self.folder / "reconnected.json")
         self.assertEqual(retrieved.returncode, 0, retrieved.stdout + retrieved.stderr)
+
+    def test_priority_preemption_manual_hold_and_resume_through_messenger(self):
+        executable = self.folder / "gated-orcas"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, time\nfrom pathlib import Path\n"
+            f"folder = Path({str(self.folder)!r})\n"
+            "kind = 'first' if Path(sys.argv[1]).read_text().endswith('\\n' * 64) else 'urgent'\n"
+            "(folder / (kind + '.pid')).write_text(str(os.getpid()))\n"
+            "while not (folder / (kind + '.release')).exists(): time.sleep(0.01)\n"
+            f"os.execv({str(ROOT / 'bin/orcas')!r}, [{str(ROOT / 'bin/orcas')!r}, *sys.argv[1:]])\n")
+        executable.chmod(0o755)
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        first, submitted, _ = self.submit(worker, self.camera_text + "\n" * 64, priority=1)
+        pid = self.wait_for_pid(self.folder / "first.pid")
+        first_handle = worker["instance"] + "/" + first
+        queued, _, accepted = self.submit(worker)
+        self.assertEqual(accepted["job"]["state"], "queued")
+        cancelled = self.cli(worker, "cancel", worker["instance"] + "/" + queued)
+        self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+        self.assertEqual(self.result(worker, queued)["job"]["state"], "cancelled")
+        self.assertFalse((self.folder / "urgent.pid").exists())
+
+        urgent, _, _ = self.submit(worker, priority=10)
+        self.wait_for_pid(self.folder / "urgent.pid")
+        paused = self.wait_state(worker, first, "paused")
+        self.assertEqual(paused["pid"], pid)
+        self.assertFalse(paused["held"])
+        process = self.process_path(pid)
+        self.assertIsNotNone(process)
+        self.assertEqual((process / "stat").read_text().rsplit(")", 1)[1].split()[0], "T")
+        listed = self.cli(worker, "list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        jobs = json.loads(listed.stdout)["jobs"]
+        self.assertEqual(jobs[0]["job_id"], urgent)
+        self.assertEqual({job["job_id"] for job in jobs}, {first, queued, urgent})
+        held = self.cli(worker, "pause", first_handle)
+        self.assertEqual(held.returncode, 0, held.stderr)
+        self.assertTrue(json.loads(held.stdout)["job"]["held"])
+        priority = self.cli(worker, "priority", first_handle, "20")
+        self.assertEqual(priority.returncode, 0, priority.stderr)
+        self.assertEqual(json.loads(priority.stdout)["job"]["priority"], 20)
+        # A retry still refers to the original submission after its priority changes.
+        repeated = self.request(worker, submitted)
+        self.assertTrue(repeated["ok"], repeated)
+        self.assertEqual(repeated["job"]["priority"], 20)
+        self.assertEqual(repeated["job"]["pid"], pid)
+
+        (self.folder / "urgent.release").touch()
+        answer = self.result(worker, urgent)
+        self.assertEqual(answer["job"]["state"], "succeeded", answer)
+        self.assertEqual(json.loads(answer["problem_json"])["solution"]["objective"], 26)
+        held_job = self.wait_state(worker, first, "paused")
+        self.assertTrue(held_job["held"])
+        self.assertIsNone(self.request(worker, {"op": "ping"})["active_job"])
+        time.sleep(0.12)
+        later = self.wait_state(worker, first, "paused")
+        self.assertEqual(later["active_seconds"], held_job["active_seconds"])
+        output = self.folder / "keep.json"
+        output.write_text("previous answer\n")
+        unfinished = self.cli(worker, "result", first_handle, "-o", output)
+        self.assertEqual(unfinished.returncode, 2, unfinished.stdout + unfinished.stderr)
+        self.assertEqual(output.read_text(), "previous answer\n")
+        resumed = self.cli(worker, "resume", first_handle)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        running = self.wait_state(worker, first, "running")
+        self.assertEqual(running["pid"], pid)
+        self.assertFalse(running["held"])
+        (self.folder / "first.release").touch()
+        answer = self.result(worker, first)
+        self.assertEqual(answer["job"]["state"], "succeeded", answer)
+        self.assertEqual(json.loads(answer["problem_json"])["solution"]["objective"], 26)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process ownership")
     def test_cancel_shutdown_and_abrupt_worker_exit_stop_owned_children(self):
@@ -292,22 +399,32 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(result["job"]["state"], "cancelled", result)
         self.assertNotIn("problem_json", result)
         self.assert_process_stopped(pid)
-        _, _, _ = self.submit(worker)
+        second, _, _ = self.submit(worker)
         second_pid = self.wait_for_pid(marker, 2)
+        self.assertTrue(self.request(worker, self.job_request(worker, "pause", second))["ok"])
+        self.wait_state(worker, second, "paused")
+        self.submit(worker, priority=1)
+        third_pid = self.wait_for_pid(marker, 3)
         self.stop_process(worker["process"])
         self.assertEqual(worker["process"].returncode, 0,
                          worker["log"].read_text(errors="replace"))
         self.assert_process_stopped(second_pid)
+        self.assert_process_stopped(third_pid)
         restarted = self.start_worker(server, executable=executable, name=worker["name"])
         self.assertNotEqual(restarted["instance"], worker["instance"])
         stale = self.request(restarted, self.job_request(worker, "status", job_id))
         self.assertFalse(stale["ok"], stale)
         self.assertEqual(stale["error"], "worker_restarted")
-        _, _, _ = self.submit(restarted)
-        third_pid = self.wait_for_pid(marker, 3)
+        fourth, _, _ = self.submit(restarted)
+        fourth_pid = self.wait_for_pid(marker, 4)
+        self.assertTrue(self.request(restarted, self.job_request(restarted, "pause", fourth))["ok"])
+        self.wait_state(restarted, fourth, "paused")
+        self.submit(restarted, priority=1)
+        fifth_pid = self.wait_for_pid(marker, 5)
         restarted["process"].kill()
         restarted["process"].wait(timeout=5)
-        self.assert_process_stopped(third_pid)
+        self.assert_process_stopped(fourth_pid)
+        self.assert_process_stopped(fifth_pid)
 
     def test_interrupting_waiting_client_leaves_result_retrievable(self):
         executable, marker = self.slow_executable(delay=1.2)

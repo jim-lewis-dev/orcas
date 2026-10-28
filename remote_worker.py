@@ -1,4 +1,4 @@
-"""One live ORCAS solve with session-local job records; no transport dependency."""
+"""In-memory ORCAS priority queue with one running solver and live pause/resume."""
 
 from __future__ import annotations
 
@@ -35,12 +35,25 @@ class _Job:
     job_id: str
     fingerprint: str
     settings: dict
-    state: str = "running"
-    started: float = field(default_factory=time.monotonic)
+    original: str
+    priority: int
+    order: int
+    state: str = "queued"
+    held: bool = False
+    submitted: float = field(default_factory=time.monotonic)
     elapsed_seconds: float | None = None
-    cancel: threading.Event = field(default_factory=threading.Event)
-    thread: threading.Thread | None = None
+    active_seconds: float = 0.0
+    active_since: float | None = None
     process: subprocess.Popen | None = None
+    ready: bool = False
+    stop_requested: bool = False
+    cancel_deadline: float | None = None
+    exit_seen: float | None = None
+    folder: tempfile.TemporaryDirectory | None = None
+    model: Path | None = None
+    original_identity: tuple | None = None
+    tails: list = field(default_factory=lambda: [bytearray(), bytearray()])
+    pipe_eof: list = field(default_factory=lambda: [False, False])
     result: str | None = None
     exit_code: int | None = None
     stdout: str = ""
@@ -48,6 +61,12 @@ class _Job:
     outcome: str | None = None
     objective: int | None = None
     message: str | None = None
+
+
+def _priority(value):
+    if type(value) is not int or not 0 <= value <= INT_MAX:
+        raise _RequestError("invalid_request", f"priority must be an integer from 0 to {INT_MAX}")
+    return value
 
 
 def _settings(value):
@@ -65,6 +84,8 @@ def _settings(value):
             if type(number) is not int or not 0 <= number <= INT_MAX:
                 raise _RequestError("invalid_request", f"{name} must be an integer from 0 to {INT_MAX}")
             result[name] = number
+    if result["time_limit"] != 0:
+        raise _RequestError("invalid_request", "Remote pause/resume requires time_limit=0; use cancel to stop a job")
     if backend in {"cbc", "glpk"} and result.get("threads", 0) > 0:
         raise _RequestError("invalid_request", f"{backend} does not support a threads override")
     if backend != "cp_sat" and "seed" in result:
@@ -129,8 +150,8 @@ def _checked_output(original, saved):
     return solution["status"], objective
 
 
-class SingleSolveWorker:
-    """Accept one active solve; retain bounded results until explicitly forgotten."""
+class SolveWorker:
+    """Schedule bounded, session-local jobs; only the scheduler touches children."""
 
     def __init__(self, executable: Path, max_jobs=16, max_document_bytes=1024 * 1024):
         if sys.platform != "linux":
@@ -144,17 +165,26 @@ class SingleSolveWorker:
         self.max_jobs = max_jobs
         self.max_document_bytes = max_document_bytes
         self.instance = uuid.uuid4().hex
-        self._lock = threading.RLock()
+        self._condition = threading.Condition(threading.RLock())
         self._jobs: dict[str, _Job] = {}
         self._active: str | None = None
+        self._sequence = 0
         self._closed = False
+        self._failure: str | None = None
+        self._thread = threading.Thread(target=self._run, name="orcas-scheduler", daemon=True)
+        self._thread.start()
 
     def _snapshot(self, job):
+        now = time.monotonic()
+        active = job.active_seconds + (now - job.active_since if job.active_since is not None else 0)
         result = {
             "job_id": job.job_id, "state": job.state,
+            "priority": job.priority, "held": job.held,
+            "pid": job.process.pid if job.process is not None else None,
             "backend": job.settings["backend"], "settings": dict(job.settings),
             "elapsed_seconds": round(job.elapsed_seconds if job.elapsed_seconds is not None
-                                     else time.monotonic() - job.started, 3),
+                                     else now - job.submitted, 3),
+            "active_seconds": round(active, 3),
         }
         if job.state in TERMINAL:
             result.update(exit_code=job.exit_code, stdout=job.stdout, stderr=job.stderr,
@@ -169,25 +199,35 @@ class SingleSolveWorker:
         return {"ok": True, "instance": self.instance, **fields}
 
     def handle(self, request: dict) -> dict:
-        """Handle an application request without waiting for solver completion."""
+        """Accept commands promptly; status reports the acknowledged process state."""
         try:
-            with self._lock:
+            with self._condition:
+                if self._failure is not None:
+                    raise _RequestError("worker_failed", self._failure)
                 if self._closed:
                     raise _RequestError("closed", "The worker is shutting down")
                 if not isinstance(request, dict):
                     raise _RequestError("invalid_request", "Request must be an object")
                 op = request.get("op")
-                if not isinstance(op, str) or op not in {"ping", "submit", "status", "result", "cancel", "forget"}:
+                if not isinstance(op, str) or op not in {
+                        "ping", "list", "submit", "status", "result", "cancel", "forget", "pause", "resume", "priority"}:
                     raise _RequestError("invalid_request", "Unknown operation")
-                fields = {"op"} if op == "ping" else {"op", "instance", "job_id"}
+                fields = {"op"} if op == "ping" else {"op", "instance"}
+                if op not in {"ping", "list"}:
+                    fields.add("job_id")
                 if op == "submit":
-                    fields |= {"problem_json", "settings"}
+                    fields |= {"problem_json", "settings", "priority"}
+                if op == "priority":
+                    fields.add("priority")
                 if set(request) - fields:
                     raise _RequestError("invalid_request", "Request contains unsupported fields")
                 if op == "ping":
                     return self._reply(active_job=self._active, retained_jobs=len(self._jobs), max_jobs=self.max_jobs)
                 if request.get("instance") != self.instance:
                     raise _RequestError("worker_restarted", "Worker instance differs; query the worker before submitting new work")
+                if op == "list":
+                    return self._reply(jobs=[self._snapshot(job) for job in sorted(
+                        self._jobs.values(), key=lambda job: (-job.priority, job.order))])
                 job_id = request.get("job_id")
                 if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
                     raise _RequestError("invalid_request", "job_id must contain 1-64 letters, digits, underscores or hyphens")
@@ -201,9 +241,20 @@ class SingleSolveWorker:
                         raise _RequestError("job_running", "Cancel or finish the job before forgetting it")
                     del self._jobs[job_id]
                     return self._reply(forgotten=job_id)
+                if op in {"pause", "resume", "priority"}:
+                    if job.state in TERMINAL | {"cancelling"}:
+                        raise _RequestError("job_finished", "This job is finished or being cancelled")
+                    if op == "priority":
+                        job.priority = _priority(request.get("priority"))
+                    else:
+                        job.held = op == "pause"
+                        if job.process is None:
+                            job.state = "paused" if job.held else "queued"
                 if op == "cancel" and job.state not in TERMINAL:
                     job.state = "cancelling"
-                    job.cancel.set()
+                    if job.process is None:
+                        self._finish(job)
+                self._condition.notify()
                 reply = self._reply(job=self._snapshot(job))
                 if op == "result" and job.state == "succeeded":
                     reply["problem_json"] = job.result
@@ -222,150 +273,244 @@ class SingleSolveWorker:
         if len(encoded) > self.max_document_bytes:
             raise _RequestError("document_too_large", "Problem exceeds the worker document limit")
         settings = _settings(request.get("settings", {}))
-        fingerprint = hashlib.sha256(encoded + b"\0" + json.dumps(settings, sort_keys=True).encode()).hexdigest()
+        priority = _priority(request.get("priority", 0))
+        fingerprint = hashlib.sha256(encoded + b"\0" + json.dumps(
+            {"settings": settings, "priority": priority}, sort_keys=True).encode()).hexdigest()
         previous = self._jobs.get(job_id)
         if previous is not None:
             if previous.fingerprint != fingerprint:
-                raise _RequestError("conflict", "This job_id already identifies a different problem or settings")
+                raise _RequestError("conflict", "This job_id already identifies a different submission")
             return self._reply(job=self._snapshot(previous))
-        if self._active is not None:
-            raise _RequestError("busy", "The worker is already solving another problem")
         if len(self._jobs) >= self.max_jobs:
             raise _RequestError("capacity", "Retained job capacity reached; forget a completed job")
-        job = _Job(job_id, fingerprint, settings)
+        self._sequence += 1
+        job = _Job(job_id, fingerprint, settings, original, priority, self._sequence)
         self._jobs[job_id] = job
-        self._active = job_id
-        job.thread = threading.Thread(target=self._run, args=(job, original), name=f"orcas-solve-{job_id}", daemon=True)
-        try:
-            job.thread.start()
-        except Exception:
-            del self._jobs[job_id]
-            self._active = None
-            raise _RequestError("start_failed", "Could not start the solver worker thread") from None
+        self._condition.notify()
         return self._reply(job=self._snapshot(job))
 
     @staticmethod
-    def _drain(stream, tail):
+    def _signal(job, sig):
         try:
-            while block := stream.read(4096):
-                tail.extend(block)
-                if len(tail) > LOG_LIMIT:
-                    del tail[:-LOG_LIMIT]
-        finally:
-            stream.close()
+            os.killpg(job.process.pid, sig)
+        except ProcessLookupError:
+            # Exit can race any command. The scheduler will reap on its next pass.
+            pass
 
     @staticmethod
-    def _stop(process):
-        if process.poll() is not None:
-            return
+    def _stopped(job):
+        # Consume only stop notifications, never exit status needed by Popen.poll.
+        # A group-stop notification acknowledges that all solver threads stopped.
         try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=5)
+            event = os.waitid(os.P_PID, job.process.pid, os.WSTOPPED | os.WNOHANG)
+        except ChildProcessError:
+            # An exit racing poll() leaves no stop notification to wait for.
+            return False
+        return event is not None and event.si_code == os.CLD_STOPPED
 
-    def _run(self, job, original):
-        process = None
-        readers = []
-        tails = [bytearray(), bytearray()]
-        saved, outcome, objective, error = None, None, None, None
-        exit_code = None
+    @staticmethod
+    def _drain(job):
+        # Bound each pass so noisy solvers cannot starve commands or scheduling.
+        for index, stream in enumerate((job.process.stdout, job.process.stderr)):
+            if job.pipe_eof[index]:
+                continue
+            for _ in range(64):
+                try:
+                    block = os.read(stream.fileno(), 4096)
+                except BlockingIOError:
+                    break
+                if not block:
+                    job.pipe_eof[index] = True
+                    stream.close()
+                    break
+                job.tails[index].extend(block)
+                if len(job.tails[index]) > LOG_LIMIT:
+                    del job.tails[index][:-LOG_LIMIT]
+
+    def _deactivate(self, job):
+        if job.active_since is not None:
+            job.active_seconds += time.monotonic() - job.active_since
+            job.active_since = None
+        if self._active == job.job_id:
+            self._active = None
+
+    def _launch(self, job):
         try:
-            with tempfile.TemporaryDirectory(prefix="orcas-solve-") as folder:
-                model = Path(folder) / "problem.json"
-                model.write_bytes(original.encode("utf-8"))
-                original_identity = model.stat()
-                argv = [str(self.executable), str(model), "--backend", job.settings["backend"],
-                        "--time-limit", str(job.settings["time_limit"])]
-                for key, flag in (("threads", "--threads"), ("seed", "--seed")):
-                    if key in job.settings:
-                        argv += [flag, str(job.settings[key])]
-                with self._lock:
-                    if job.cancel.is_set():
-                        return
-                    process = subprocess.Popen(
-                        [sys.executable, "-I", str(Path(__file__).resolve()), "--run-child", str(os.getpid()), *argv],
-                        cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        start_new_session=True,
-                    )
-                    job.process = process
-                for stream, tail in zip((process.stdout, process.stderr), tails):
-                    reader = threading.Thread(target=self._drain, args=(stream, tail), daemon=True)
-                    reader.start()
-                    readers.append(reader)
-                while process.poll() is None:
-                    if job.cancel.wait(0.05):
-                        self._stop(process)
-                        break
-                exit_code = process.wait()
-                for reader in readers:
-                    reader.join(timeout=5)
-                if any(reader.is_alive() for reader in readers):
-                    raise RuntimeError("Solver output pipes did not close")
-                if not job.cancel.is_set() and exit_code == 0:
-                    saved_identity = model.stat()
-                    if (original_identity.st_dev, original_identity.st_ino) == (saved_identity.st_dev, saved_identity.st_ino):
+            job.folder = tempfile.TemporaryDirectory(prefix="orcas-solve-")
+            job.model = Path(job.folder.name) / "problem.json"
+            job.model.write_bytes(job.original.encode("utf-8"))
+            identity = job.model.stat()
+            job.original_identity = (identity.st_dev, identity.st_ino)
+            argv = [str(self.executable), str(job.model), "--backend", job.settings["backend"], "--time-limit", "0"]
+            for key, flag in (("threads", "--threads"), ("seed", "--seed")):
+                if key in job.settings:
+                    argv += [flag, str(job.settings[key])]
+            job.process = subprocess.Popen(
+                [sys.executable, "-I", str(Path(__file__).resolve()), "--run-child", str(os.getpid()), *argv],
+                cwd=job.folder.name, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            for stream in (job.process.stdout, job.process.stderr):
+                os.set_blocking(stream.fileno(), False)
+        except Exception as error:
+            if job.process is not None:
+                raise  # The scheduler's failure cleanup must stop an owned child.
+            self._finish(job, str(error))
+
+    def _finish(self, job, error=None):
+        cancelled = job.state == "cancelling"
+        self._deactivate(job)
+        saved, outcome, objective = None, None, None
+        job.exit_code = job.process.returncode if job.process is not None else None
+        job.stdout, job.stderr = (tail.decode("utf-8", errors="replace") for tail in job.tails)
+        if not cancelled:
+            try:
+                if error is not None:
+                    raise RuntimeError(error)
+                if job.exit_code != 0:
+                    match = re.search(r"^Status:\s*(optimal|feasible|infeasible|unbounded|unknown|invalid_model|error)\s*$",
+                                      job.stderr, re.MULTILINE)
+                    outcome = match.group(1) if match else "error"
+                    error = "ORCAS did not return a validated result"
+                else:
+                    identity = job.model.stat()
+                    if job.original_identity == (identity.st_dev, identity.st_ino):
                         raise ValueError("ORCAS did not replace the input with a newly saved result")
-                    with model.open("rb") as stream:
+                    with job.model.open("rb") as stream:
                         data = stream.read(self.max_document_bytes + 1)
                     if len(data) > self.max_document_bytes:
                         raise ValueError("Saved result exceeds the worker document limit")
                     saved = data.decode("utf-8")
-                    outcome, objective = _checked_output(original, saved)
-                elif not job.cancel.is_set():
-                    match = re.search(r"^Status:\s*(optimal|feasible|infeasible|unbounded|unknown|invalid_model|error)\s*$",
-                                      tails[1].decode("utf-8", errors="replace"), re.MULTILINE)
-                    outcome = match.group(1) if match else "error"
-                    error = "ORCAS did not return a validated result"
+                    outcome, objective = _checked_output(job.original, saved)
+            except Exception as failure:
+                saved, outcome, error = None, "error", str(failure)
+        job.state = "cancelled" if cancelled else ("succeeded" if saved is not None and error is None else "failed")
+        job.result = saved if job.state == "succeeded" else None
+        job.outcome = outcome if not cancelled else None
+        job.objective = objective if job.state == "succeeded" else None
+        job.message = error
+        job.elapsed_seconds = time.monotonic() - job.submitted
+        if job.process is not None:
+            for stream in (job.process.stdout, job.process.stderr):
+                stream.close()
+        job.process = None
+        job.original = ""
+        job.tails = []
+        if job.folder is not None:
+            job.folder.cleanup()
+            job.folder = None
+
+    def _poll(self):
+        now = time.monotonic()
+        for job in self._jobs.values():
+            if job.process is None:
+                continue
+            self._drain(job)
+            if job.process.poll() is not None:
+                self._deactivate(job)
+                if job.exit_seen is None:
+                    job.exit_seen = now
+                if all(job.pipe_eof):
+                    self._finish(job)
+                elif now - job.exit_seen >= 5:
+                    self._finish(job, "Solver output pipes did not close")
+                continue
+            if job.state == "cancelling":
+                if job.cancel_deadline is None:
+                    # A stopped child must never be resumed merely to terminate it.
+                    # Running children get the existing short graceful shutdown.
+                    running = self._active == job.job_id and not job.stop_requested
+                    self._signal(job, signal.SIGTERM if running else signal.SIGKILL)
+                    job.cancel_deadline = now + (1 if running else 0)
+                elif now >= job.cancel_deadline:
+                    self._signal(job, signal.SIGKILL)
+                continue
+            if not job.ready or job.stop_requested:
+                if self._stopped(job):
+                    job.ready = True
+                    job.stop_requested = False
+                    self._deactivate(job)
+                    job.state = "paused"
+
+    def _schedule(self):
+        eligible = [job for job in self._jobs.values()
+                    if job.state in {"queued", "running", "paused"} and not job.held]
+        candidate = min(eligible, key=lambda job: (-job.priority, job.order), default=None)
+        if self._active is not None:
+            active = self._jobs[self._active]
+            if active.state == "cancelling" or active.stop_requested:
+                return
+            if active.held or (candidate is not None and candidate.priority > active.priority):
+                self._signal(active, signal.SIGSTOP)
+                active.stop_requested = True
+            return
+        if candidate is None:
+            return
+        if candidate.process is None:
+            # Wait for any bootstrap to acknowledge its initial stop first.
+            if not any(job.process is not None and not job.ready for job in self._jobs.values()):
+                self._launch(candidate)
+        elif candidate.ready and candidate.process.returncode is None:
+            self._signal(candidate, signal.SIGCONT)
+            candidate.state = "running"
+            candidate.active_since = time.monotonic()
+            self._active = candidate.job_id
+
+    def _run(self):
+        try:
+            with self._condition:
+                while True:
+                    self._poll()
+                    if self._closed:
+                        if all(job.state in TERMINAL for job in self._jobs.values()):
+                            return
+                    else:
+                        self._schedule()
+                    self._condition.wait(timeout=0.01)
         except Exception as failure:
-            saved = None
-            outcome = "error"
-            error = str(failure)
-        finally:
-            if process is not None:
-                try:
-                    self._stop(process)
-                except Exception as failure:
-                    saved = None
-                    error = f"Could not stop the solver process: {failure}"
-                    outcome = "error"
-                exit_code = process.returncode
-            for reader in readers:
-                reader.join(timeout=1)
-            with self._lock:
-                job.state = "cancelled" if job.cancel.is_set() else ("succeeded" if saved is not None and error is None else "failed")
-                job.result = saved if job.state == "succeeded" else None
-                job.exit_code = exit_code
-                job.stdout, job.stderr = (tail.decode("utf-8", errors="replace") for tail in tails)
-                job.outcome = outcome if job.state != "cancelled" else None
-                job.objective = objective if job.state == "succeeded" else None
-                job.message = error
-                job.elapsed_seconds = time.monotonic() - job.started
-                job.process = None
-                if self._active == job.job_id:
-                    self._active = None
+            # A broken scheduler must not leave an unseen solver running or start
+            # another one. Report a sticky failure and clean up every owned child.
+            with self._condition:
+                self._failure = f"Solver scheduler failed: {failure}"
+                self._closed = True
+                for job in self._jobs.values():
+                    if job.process is not None:
+                        try:
+                            self._signal(job, signal.SIGKILL)
+                            job.process.wait(timeout=5)
+                        except Exception as cleanup_error:
+                            self._failure += f"; could not stop {job.job_id}: {cleanup_error}"
+                            # Retain ownership when cleanup cannot confirm exit.
+                            continue
+                    if job.state not in TERMINAL:
+                        try:
+                            self._finish(job, self._failure)
+                        except Exception as cleanup_error:
+                            self._failure += f"; could not release {job.job_id}: {cleanup_error}"
 
     def close(self):
-        with self._lock:
+        with self._condition:
             self._closed = True
-            threads = []
             for job in self._jobs.values():
                 if job.state not in TERMINAL:
                     job.state = "cancelling"
-                    job.cancel.set()
-                if job.thread is not None:
-                    threads.append(job.thread)
-        for thread in threads:
-            thread.join(timeout=10)
-        if any(thread.is_alive() for thread in threads):
+                    if job.process is None:
+                        self._finish(job)
+            self._condition.notify()
+        self._thread.join(timeout=10)
+        if self._thread.is_alive():
             raise RuntimeError("Solver worker did not finish shutdown")
+        # Retry any child cleanup that a failed scheduler could not complete.
+        # Its thread has exited, so these process operations have a single owner.
+        with self._condition:
+            for job in self._jobs.values():
+                if job.process is not None:
+                    try:
+                        self._signal(job, signal.SIGKILL)
+                        job.process.wait(timeout=5)
+                    except Exception as failure:
+                        raise RuntimeError(f"Could not stop solver {job.job_id}: {failure}") from failure
+                    self._finish(job, self._failure)
 
 
 def _run_child():
@@ -379,6 +524,9 @@ def _run_child():
         raise OSError(ctypes.get_errno(), "Could not set solver parent-death signal")
     if os.getppid() != expected_parent:
         raise SystemExit("Solver worker exited before the child started")
+    # The parent will observe this stop before allowing the solver to execute.
+    # Parent-death protection is therefore already installed for every paused job.
+    os.kill(os.getpid(), signal.SIGSTOP)
     os.execv(sys.argv[3], sys.argv[3:])
 
 

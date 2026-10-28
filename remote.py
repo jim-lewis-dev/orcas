@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one remote ORCAS solve through the GitHub Agent Messenger package."""
+"""Submit and manage remote ORCAS solves through Agent Messenger."""
 
 import argparse
 import contextlib
@@ -18,11 +18,12 @@ import threading
 import time
 import uuid
 
-from remote_worker import SingleSolveWorker
+from remote_worker import SolveWorker
 
 
 ROOT = Path(__file__).resolve().parent
 TERMINAL = {"succeeded", "failed", "cancelled"}
+STATES = TERMINAL | {"queued", "running", "paused", "cancelling"}
 
 
 class RemoteError(Exception):
@@ -117,14 +118,15 @@ def run_worker(args):
             except queue.Full:
                 print("Request backlog full; request was not accepted.", file=sys.stderr)
 
-    worker = SingleSolveWorker(args.executable, max_jobs=args.max_jobs,
-                               max_document_bytes=args.max_document_bytes)
+    worker = SolveWorker(args.executable, max_jobs=args.max_jobs,
+                         max_document_bytes=args.max_document_bytes)
     previous = {}
     for sig in (signal.SIGINT, signal.SIGTERM):
         previous[sig] = signal.signal(sig, lambda signum, frame: stopping.set())
     try:
         with connection(args, incoming) as messenger:
-            print(f"{messenger.name} ready; instance {worker.instance}; one active solve.", flush=True)
+            print(f"{messenger.name} ready; instance {worker.instance}; "
+                  "priority queue, one running solve.", flush=True)
             while not stopping.is_set():
                 try:
                     event = events.get(timeout=0.1)
@@ -161,6 +163,17 @@ def run_worker(args):
     return 0
 
 
+def validate_job(job):
+    if (not isinstance(job, dict)
+            or not isinstance(job.get("job_id"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job["job_id"])
+            or not isinstance(job.get("state"), str) or job["state"] not in STATES
+            or type(job.get("priority")) is not int or not 0 <= job["priority"] <= 2147483647
+            or type(job.get("held")) is not bool or "pid" not in job
+            or (job["pid"] is not None and (type(job["pid"]) is not int or job["pid"] <= 0))):
+        raise RemoteError("Worker returned an invalid job")
+
+
 def request(messenger, args, payload):
     reply = decode(messenger.request(args.worker, encode(payload), timeout=args.request_timeout))
     if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
@@ -175,12 +188,21 @@ def request(messenger, args, payload):
     if payload["op"] == "forget":
         if reply.get("forgotten") != payload["job_id"]:
             raise RemoteError("Worker reply belongs to a different job")
+    elif payload["op"] == "list":
+        jobs = reply.get("jobs")
+        if not isinstance(jobs, list):
+            raise RemoteError("Worker returned an invalid job list")
+        seen = set()
+        for job in jobs:
+            validate_job(job)
+            if job["job_id"] in seen:
+                raise RemoteError("Worker returned duplicate jobs")
+            seen.add(job["job_id"])
     elif payload["op"] != "ping":
         job = reply.get("job")
-        if not isinstance(job, dict) or job.get("job_id") != payload["job_id"]:
-            raise RemoteError("Worker returned an invalid or different job")
-        if job.get("state") not in TERMINAL | {"running", "cancelling"}:
-            raise RemoteError("Worker returned an invalid job state")
+        validate_job(job)
+        if job["job_id"] != payload["job_id"]:
+            raise RemoteError("Worker reply belongs to a different job")
     return reply
 
 
@@ -293,6 +315,11 @@ def run_client(args):
             if args.command == "ping":
                 print(json.dumps(request(messenger, args, {"op": "ping"}), indent=2))
                 return 0
+            if args.command == "list":
+                ready = request(messenger, args, {"op": "ping"})
+                reply = request(messenger, args, {"op": "list", "instance": ready["instance"]})
+                print(json.dumps(reply, indent=2))
+                return 0
             if args.command in {"solve", "submit"}:
                 ready = request(messenger, args, {"op": "ping"})
                 instance = ready.get("instance")
@@ -303,20 +330,23 @@ def run_client(args):
                 if args.seed is not None:
                     settings["seed"] = args.seed
                 payload = job_request("submit", handle)
-                payload.update(problem_json=problem, settings=settings)
+                payload.update(problem_json=problem, settings=settings, priority=args.priority)
                 # Print before sending so a lost acceptance reply remains recoverable.
                 print(f"Job: {handle}", flush=True)
                 accepted = request(messenger, args, payload)
                 print(f"Accepted by {args.worker}.", flush=True)
+                show_job(accepted)
                 if args.command == "submit":
-                    show_job(accepted)
                     return 0
                 while True:
                     reply = request(messenger, args, job_request("result", handle))
                     if reply.get("job", {}).get("state") in TERMINAL:
                         return finish(reply, output)
                     time.sleep(0.25)
-            reply = request(messenger, args, job_request(args.command, handle))
+            payload = job_request(args.command, handle)
+            if args.command == "priority":
+                payload["priority"] = args.priority
+            reply = request(messenger, args, payload)
             if args.command == "result":
                 return finish(reply, output)
             print(json.dumps(reply, indent=2))
@@ -354,10 +384,19 @@ def positive_integer(value):
     return number
 
 
+def unlimited(value):
+    number = nonnegative(value)
+    if number != 0:
+        raise argparse.ArgumentTypeError(
+            "must be 0: remote pause/resume requires unlimited solver time; cancel jobs explicitly")
+    return number
+
+
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
-    for command in ("worker", "solve", "submit", "ping", "status", "result", "cancel", "forget"):
+    for command in ("worker", "solve", "submit", "ping", "list", "status", "result",
+                    "pause", "resume", "priority", "cancel", "forget"):
         part = commands.add_parser(command)
         part.add_argument("--server", default=os.environ.get("ORCAS_NATS_SERVER", "nats://127.0.0.1:4222"),
                           help="NATS URL (default: ORCAS_NATS_SERVER or localhost:4222)")
@@ -368,18 +407,24 @@ def parser():
                           help="seconds per network request; does not limit the solve")
         if command == "worker":
             part.add_argument("--executable", type=Path, default=ROOT / "bin/orcas")
-            part.add_argument("--max-jobs", type=positive_integer, default=16)
+            part.add_argument("--max-jobs", type=positive_integer, default=16,
+                              help="maximum retained jobs, including queued, paused and completed jobs")
             part.add_argument("--max-document-bytes", type=positive_integer, default=1024 * 1024)
         else:
             part.add_argument("--worker", default="orcas-dibbles", help="worker Messenger name")
         if command in {"solve", "submit"}:
             part.add_argument("input", type=Path, help="problem JSON or Echo source")
             part.add_argument("--backend", choices=("cp_sat", "cbc", "highs", "glpk", "scip"), default="cp_sat")
-            part.add_argument("--time-limit", type=nonnegative, default=0, help="solver seconds; 0 means unlimited")
+            part.add_argument("--priority", type=nonnegative, default=0,
+                              help="higher values run first; equal priorities use submission order")
+            part.add_argument("--time-limit", type=unlimited, default=0,
+                              help="must be 0 (unlimited) while remote pause/resume is enabled")
             part.add_argument("--threads", type=nonnegative)
             part.add_argument("--seed", type=nonnegative)
-        elif command in {"status", "result", "cancel", "forget"}:
+        elif command in {"status", "result", "pause", "resume", "priority", "cancel", "forget"}:
             part.add_argument("handle", help="INSTANCE/JOB_ID from submission")
+            if command == "priority":
+                part.add_argument("priority", type=nonnegative, help="new priority; higher values run first")
         if command in {"solve", "result"}:
             part.add_argument("-o", "--output", type=Path, required=True, help="save the solved problem here")
     return result

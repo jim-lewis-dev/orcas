@@ -48,7 +48,8 @@ class RemoteClientTests(unittest.TestCase):
     def reply(request, state="succeeded", text=None):
         reply = {"ok": True, "instance": INSTANCE}
         if request["op"] != "ping":
-            reply["job"] = {"job_id": request["job_id"], "state": state, "backend": "cp_sat"}
+            reply["job"] = {"job_id": request["job_id"], "state": state, "backend": "cp_sat",
+                            "priority": request.get("priority", 0), "held": False, "pid": None}
         if text is not None:
             reply["problem_json"] = text
         return reply
@@ -81,7 +82,78 @@ class RemoteClientTests(unittest.TestCase):
         self.assertEqual(code, 0, self.stderr.getvalue())
         self.assertEqual([r["op"] for r in messenger.requests], ["ping", "submit"])
         self.assertEqual(messenger.requests[1]["problem_json"], original)
+        self.assertEqual(messenger.requests[1]["priority"], 0)
         self.assertEqual(self.source.read_text(), original)
+
+    def test_priority_submission_preserves_settings_and_reports_queued_acceptance(self):
+        code, messenger = self.run_client(
+            ["submit", str(self.source), "--priority", "10", "--seed", "7"],
+            lambda request: self.reply(request, state="queued"))
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        submitted = messenger.requests[-1]
+        self.assertEqual(submitted["priority"], 10)
+        self.assertEqual(submitted["settings"], {"backend": "cp_sat", "time_limit": 0, "seed": 7})
+        self.assertIn("Accepted by", self.stdout.getvalue())
+        self.assertIn("State: queued", self.stdout.getvalue())
+
+    def test_list_uses_current_worker_instance_without_a_job_handle(self):
+        jobs = [self.reply({"op": "status", "job_id": "urgent"}, "running")["job"],
+                self.reply({"op": "status", "job_id": "background"}, "paused")["job"]]
+
+        def respond(request):
+            if request["op"] == "ping":
+                return self.reply(request)
+            return {"ok": True, "instance": INSTANCE, "jobs": jobs}
+
+        code, messenger = self.run_client(["list"], respond)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertEqual(messenger.requests, [{"op": "ping"}, {"op": "list", "instance": INSTANCE}])
+        self.assertEqual(json.loads(self.stdout.getvalue())["jobs"], jobs)
+
+    def test_list_rejects_malformed_jobs_duplicates_and_restarted_worker(self):
+        valid = self.reply({"op": "status", "job_id": JOB_ID})["job"]
+        malformed = [None, {}, [None], [dict(valid, state="invented")],
+                     [dict(valid, priority=True)], [dict(valid, held=1)],
+                     [dict(valid, pid=False)], [dict(valid, pid=-1)],
+                     [dict(valid, job_id="bad/job")], [valid, valid]]
+        replies = [{"ok": True, "instance": INSTANCE, "jobs": jobs} for jobs in malformed]
+        replies.append({"ok": True, "instance": "b" * 32, "jobs": [valid]})
+        for reply in replies:
+            with self.subTest(reply=reply):
+                code, messenger = self.run_client(
+                    ["list"], lambda request: self.reply(request) if request["op"] == "ping" else reply)
+                self.assertEqual(code, 1)
+                self.assertEqual([request["op"] for request in messenger.requests], ["ping", "list"])
+                self.assertNotIn("Traceback", self.stderr.getvalue())
+
+    def test_pause_resume_and_priority_address_the_existing_job(self):
+        for command, state in (("pause", "paused"), ("resume", "queued"), ("priority", "running")):
+            args = [command, HANDLE] + (["20"] if command == "priority" else [])
+            with self.subTest(command=command):
+                code, messenger = self.run_client(args, lambda request: self.reply(request, state))
+                self.assertEqual(code, 0, self.stderr.getvalue())
+                expected = {"op": command, "instance": INSTANCE, "job_id": JOB_ID}
+                if command == "priority":
+                    expected["priority"] = 20
+                self.assertEqual(messenger.requests, [expected])
+
+    def test_solve_waits_through_queue_and_pause_without_resubmission(self):
+        states = iter(("queued", "paused", "running", "succeeded"))
+
+        def respond(request):
+            if request["op"] != "result":
+                return self.reply(request, state="queued")
+            state = next(states)
+            return self.reply(request, state=state, text=self.solved() if state == "succeeded" else None)
+
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(
+                ["solve", str(self.source), "--priority", "3", "-o", str(self.output)], respond)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertEqual([request["op"] for request in messenger.requests],
+                         ["ping", "submit", "result", "result", "result", "result"])
+        self.assertEqual(self.output.read_text(), self.solved())
+        self.assertIn("State: queued", self.stdout.getvalue())
 
     def test_failed_result_cannot_overwrite_output_with_inherited_solution(self):
         def respond(request):
@@ -95,12 +167,14 @@ class RemoteClientTests(unittest.TestCase):
         self.assertIn("Bad current requirements", self.stderr.getvalue())
         self.assertEqual([r["op"] for r in messenger.requests], ["result"])
 
-    def test_running_result_preserves_existing_output_and_returns_not_ready(self):
-        code, _ = self.run_client(
-            ["result", HANDLE, "-o", str(self.output)],
-            lambda request: self.reply(request, state="running"))
-        self.assertEqual(code, 2)
-        self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+    def test_unfinished_result_preserves_existing_output_and_returns_not_ready(self):
+        for state in ("queued", "running", "paused", "cancelling"):
+            with self.subTest(state=state):
+                code, _ = self.run_client(
+                    ["result", HANDLE, "-o", str(self.output)],
+                    lambda request: self.reply(request, state=state))
+                self.assertEqual(code, 2)
+                self.assertEqual(self.output.read_bytes(), b"previous answer\n")
 
     def test_malformed_job_or_solution_is_a_clean_error_without_output_change(self):
         malformed = [
@@ -196,7 +270,8 @@ class RemoteClientTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-S", str(PROGRAM), "--help"],
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("worker", result.stdout)
+        for command in ("worker", "list", "pause", "resume", "priority"):
+            self.assertIn(command, result.stdout)
         with patch.dict(sys.modules, {"agent_messenger": None}), \
                 contextlib.redirect_stderr(self.stderr):
             self.assertEqual(remote.main(["ping"]), 1)
@@ -205,7 +280,8 @@ class RemoteClientTests(unittest.TestCase):
 
     def test_invalid_numeric_options_fail_before_connecting(self):
         for option, values in (("--request-timeout", ["0", "-1", "nan", "inf"]),
-                               ("--time-limit", ["-1", "1.5", "2147483648"]),
+                               ("--time-limit", ["-1", "1", "1.5", "2147483648"]),
+                               ("--priority", ["-1", "1.5", "2147483648"]),
                                ("--threads", ["-1", "1.5", "2147483648"])):
             for value in values:
                 with self.subTest(option=option, value=value), \
@@ -215,6 +291,15 @@ class RemoteClientTests(unittest.TestCase):
                         remote.main(["submit", str(self.source), option, value])
                     self.assertEqual(error.exception.code, 2)
                     connection.assert_not_called()
+
+    def test_priority_change_rejects_invalid_values_before_connecting(self):
+        for value in ("-1", "1.5", "2147483648"):
+            with self.subTest(value=value), patch.object(remote, "connection") as connection, \
+                    contextlib.redirect_stderr(self.stderr):
+                with self.assertRaises(SystemExit) as error:
+                    remote.main(["priority", HANDLE, value])
+                self.assertEqual(error.exception.code, 2)
+                connection.assert_not_called()
 
 
 if __name__ == "__main__":
