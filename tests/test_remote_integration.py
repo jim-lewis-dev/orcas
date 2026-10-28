@@ -1,0 +1,381 @@
+"""Remote solves through the real GitHub Messenger package and a private NATS broker.
+
+Set REQUIRE_NATS_SERVER=1 to make missing integration prerequisites a failure.
+NATS_SERVER_BIN may point to a locally unpacked nats-server executable.
+"""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REMOTE = ROOT / "remote.py"
+CAMERA = ROOT / "docs/drafts/camera_mission_example.echo"
+TERMINAL = {"succeeded", "failed", "cancelled"}
+
+
+class RemoteIntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        missing = [name for name in ("agent_messenger", "nats_transport", "nats")
+                   if importlib.util.find_spec(name) is None]
+        cls.broker_binary = os.environ.get("NATS_SERVER_BIN") or shutil.which("nats-server")
+        if not cls.broker_binary or not os.access(cls.broker_binary, os.X_OK):
+            missing.append("nats-server (or NATS_SERVER_BIN)")
+        if missing:
+            message = "Remote integration prerequisites missing: " + ", ".join(missing)
+            if os.environ.get("REQUIRE_NATS_SERVER") == "1":
+                raise RuntimeError(message)
+            raise unittest.SkipTest(message)
+        from agent_messenger import AgentMessenger, AgentMessengerError
+        from nats_transport import NatsTransport
+        cls.messenger_type = AgentMessenger
+        cls.messenger_error = AgentMessengerError
+        cls.transport_type = NatsTransport
+        cls.class_directory = tempfile.TemporaryDirectory(prefix="orcas-network-fixture-")
+        cls.addClassCleanup(cls.class_directory.cleanup)
+        fixture = Path(cls.class_directory.name) / "camera.json"
+        compiled = subprocess.run([str(ROOT / "bin/echo"), str(CAMERA), "-o", str(fixture)],
+                                  capture_output=True, text=True, timeout=15)
+        if compiled.returncode:
+            raise RuntimeError(compiled.stdout + compiled.stderr)
+        cls.camera_text = fixture.read_text()
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="orcas-network-")
+        self.addCleanup(self.directory.cleanup)
+        self.folder = Path(self.directory.name)
+        self.prefix = "orcas-test-" + uuid.uuid4().hex
+        self.counter = 0
+        self.test_env = dict(os.environ)
+        for setting in ("NATS_TOKEN", "NATS_CREDS", "ORCAS_NATS_SERVER"):
+            self.test_env.pop(setting, None)
+
+    @staticmethod
+    def stop_process(process):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+    def start_broker(self, max_payload=None):
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        self.counter += 1
+        config = self.folder / f"broker-{self.counter}.conf"
+        config.write_text(f'host: "127.0.0.1"\nport: {port}\n' +
+                          (f"max_payload: {max_payload}\n" if max_payload else ""))
+        log = (self.folder / f"broker-{self.counter}.log").open("wb")
+        self.addCleanup(log.close)
+        process = subprocess.Popen([self.broker_binary, "-c", str(config)], stdout=log, stderr=log)
+        self.addCleanup(self.stop_process, process)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                self.fail("Private NATS broker exited during startup")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    return f"nats://127.0.0.1:{port}"
+            except OSError:
+                time.sleep(0.02)
+        self.fail("Private NATS broker did not start")
+
+    def client(self, server):
+        transport = self.transport_type(server, connect_timeout=2, operation_timeout=2,
+                                        close_timeout=2)
+        client = self.messenger_type("client-" + uuid.uuid4().hex, transport, prefix=self.prefix)
+        self.addCleanup(client.close)
+        return client
+
+    def request(self, worker, request, client=None, timeout=3):
+        client = client or worker["client"]
+        return json.loads(client.request(worker["name"], json.dumps(request), timeout=timeout))
+
+    def start_worker(self, server, executable=None, name=None):
+        self.counter += 1
+        name = name or "worker-" + uuid.uuid4().hex
+        log_path = self.folder / f"worker-{self.counter}.log"
+        log = log_path.open("wb")
+        self.addCleanup(log.close)
+        command = [sys.executable, str(REMOTE), "worker", "--server", server,
+                   "--name", name, "--prefix", self.prefix]
+        if executable is not None:
+            command += ["--executable", str(executable)]
+        process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=log, env=self.test_env)
+        self.addCleanup(self.stop_process, process)
+        worker = {"name": name, "server": server, "process": process,
+                  "client": self.client(server), "log": log_path}
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                self.fail("Worker startup failed:\n" + log_path.read_text(errors="replace"))
+            try:
+                response = self.request(worker, {"op": "ping"}, timeout=0.3)
+                if response.get("ok"):
+                    worker["instance"] = response["instance"]
+                    return worker
+            except self.messenger_error:
+                pass
+            time.sleep(0.03)
+        self.fail("Worker not ready:\n" + log_path.read_text(errors="replace"))
+
+    def job_request(self, worker, operation, job_id, **fields):
+        return {"op": operation, "instance": worker["instance"], "job_id": job_id, **fields}
+
+    def submit(self, worker, problem=None, backend="cp_sat", job_id=None, client=None):
+        job_id = job_id or uuid.uuid4().hex
+        request = self.job_request(worker, "submit", job_id,
+                                   problem_json=self.camera_text if problem is None else problem,
+                                   settings={"backend": backend, "time_limit": 10})
+        response = self.request(worker, request, client=client)
+        self.assertTrue(response.get("ok"), response)
+        return job_id, request, response
+
+    def result(self, worker, job_id, client=None):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            response = self.request(worker, self.job_request(worker, "result", job_id), client=client)
+            self.assertTrue(response.get("ok"), response)
+            if response["job"]["state"] in TERMINAL:
+                return response
+            time.sleep(0.04)
+        self.fail("Remote solve did not finish:\n" + worker["log"].read_text(errors="replace"))
+
+    def cli(self, worker, operation, *arguments, timeout=25):
+        return subprocess.run([sys.executable, str(REMOTE), operation, *map(str, arguments),
+                               "--server", worker["server"], "--worker", worker["name"],
+                               "--prefix", self.prefix, "--request-timeout", "2"],
+                              cwd=self.folder, capture_output=True, text=True, timeout=timeout,
+                              env=self.test_env)
+
+    def slow_executable(self, delay=1.0):
+        path = self.folder / "slow-orcas"
+        marker = self.folder / "child-pids.txt"
+        path.write_text(f"#!{sys.executable}\n"
+                        "import os, sys, time\n"
+                        f"with open({str(marker)!r}, 'a') as stream:\n"
+                        "    stream.write(str(os.getpid()) + '\\n')\n"
+                        "    stream.flush()\n"
+                        f"time.sleep({delay!r})\n"
+                        f"os.execv({str(ROOT / 'bin/orcas')!r}, [{str(ROOT / 'bin/orcas')!r}, *sys.argv[1:]])\n")
+        path.chmod(0o755)
+        return path, marker
+
+    def wait_for_pid(self, marker, count=1):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if marker.exists():
+                lines = marker.read_text().splitlines()
+                if len(lines) >= count:
+                    return int(lines[count - 1])
+            time.sleep(0.02)
+        self.fail("Controlled solver subprocess did not start")
+
+    def assert_process_stopped(self, pid):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                state = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[0]
+                if state == "Z":
+                    return  # An abruptly orphaned child can await the host's reaper.
+            except FileNotFoundError:
+                return
+            time.sleep(0.02)
+        self.fail(f"Solver subprocess {pid} remained alive")
+
+    def test_camera_all_backends_and_embedded_candidate_under_changed_requirements(self):
+        worker = self.start_worker(self.start_broker())
+        saved = None
+        for backend in ("cp_sat", "cbc", "highs", "glpk", "scip"):
+            with self.subTest(backend=backend):
+                job_id, _, _ = self.submit(worker, backend=backend)
+                response = self.result(worker, job_id)
+                self.assertEqual(response["job"]["state"], "succeeded", response)
+                saved = json.loads(response["problem_json"])
+                self.assertEqual(saved["solution"]["status"], "optimal")
+                self.assertEqual(saved["solution"]["objective"], 26)
+                self.assertEqual(saved["solution"]["backend"], backend)
+        saved["solution"]["objective"] = 999999
+        job_id, _, _ = self.submit(worker, json.dumps(saved))
+        reused = self.result(worker, job_id)
+        self.assertEqual(json.loads(reused["problem_json"])["solution"]["objective"], 26)
+        saved["initial_resource_levels"]["1"] = 19
+        job_id, _, _ = self.submit(worker, json.dumps(saved))
+        changed = self.result(worker, job_id)
+        self.assertEqual(json.loads(changed["problem_json"])["solution"]["objective"], 13)
+
+    def test_echo_cli_saves_result_and_failed_input_preserves_existing_output(self):
+        worker = self.start_worker(self.start_broker())
+        source = self.folder / "mission.echo"
+        source.write_bytes(CAMERA.read_bytes())
+        original = source.read_bytes()
+        output = self.folder / "answer.json"
+        solved = self.cli(worker, "solve", source, "-o", output)
+        self.assertEqual(solved.returncode, 0, solved.stdout + solved.stderr)
+        self.assertEqual(source.read_bytes(), original)
+        saved = json.loads(output.read_text())
+        self.assertEqual(saved["solution"]["objective"], 26)
+        self.assertEqual(saved["solution"]["status"], "optimal")
+        saved["simulation_duration"] = 0
+        invalid = self.folder / "invalid-with-old-result.json"
+        invalid.write_text(json.dumps(saved))
+        previous_output = output.read_bytes()
+        failed = self.cli(worker, "solve", invalid, "-o", output)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertEqual(output.read_bytes(), previous_output)
+        self.assertEqual(json.loads(invalid.read_text()), saved)
+        # Invalid numeric tokens and duplicate keys must reach C++ unchanged.
+        raw_problem = ('{"simulation_duration":2,"resource_dictionary":{"resources":[]},'
+                       '"event_dictionary":{"events":[{"id":1,"name":"Pulse",'
+                       '"duration":0,"utility":1e-900}]},"initial_resource_levels":{}}')
+        duplicate = raw_problem.replace('"utility":1e-900', '"utility":1').replace(
+            '"simulation_duration":2', '"simulation_duration":2,"simulation_duration":3')
+        for raw in (raw_problem, duplicate):
+            with self.subTest(raw=raw):
+                job_id, _, _ = self.submit(worker, raw)
+                response = self.result(worker, job_id)
+                self.assertEqual(response["job"]["state"], "failed", response)
+                self.assertNotIn("problem_json", response)
+
+    def test_busy_duplicate_conflict_and_client_disconnect_preserve_one_solve(self):
+        executable, marker = self.slow_executable(delay=1.2)
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        first_client = worker["client"]
+        job_id, request, accepted = self.submit(worker)
+        self.assertEqual(accepted["job"]["state"], "running")
+        repeated = self.request(worker, request)
+        self.assertTrue(repeated["ok"], repeated)
+        self.assertEqual(repeated["job"]["job_id"], job_id)
+        conflict = self.request(worker, {**request, "problem_json": request["problem_json"] + "\n"})
+        self.assertFalse(conflict["ok"], conflict)
+        self.assertEqual(conflict["error"], "conflict")
+        busy = self.request(worker, {**request, "job_id": uuid.uuid4().hex})
+        self.assertFalse(busy["ok"], busy)
+        self.assertEqual(busy["error"], "busy")
+        status = self.request(worker, self.job_request(worker, "status", job_id))
+        self.assertEqual(status["job"]["state"], "running")
+        first_client.close()
+        replacement = self.client(worker["server"])
+        result = self.result(worker, job_id, client=replacement)
+        self.assertEqual(result["job"]["state"], "succeeded", result)
+        self.assertEqual(json.loads(result["problem_json"])["solution"]["objective"], 26)
+        self.assertEqual(len(marker.read_text().splitlines()), 1)
+        retrieved = self.cli(worker, "result", worker["instance"] + "/" + job_id,
+                             "-o", self.folder / "reconnected.json")
+        self.assertEqual(retrieved.returncode, 0, retrieved.stdout + retrieved.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process ownership")
+    def test_cancel_shutdown_and_abrupt_worker_exit_stop_owned_children(self):
+        executable, marker = self.slow_executable(delay=30)
+        server = self.start_broker()
+        worker = self.start_worker(server, executable=executable)
+        job_id, _, _ = self.submit(worker)
+        pid = self.wait_for_pid(marker)
+        cancelled = self.request(worker, self.job_request(worker, "cancel", job_id))
+        self.assertTrue(cancelled["ok"], cancelled)
+        result = self.result(worker, job_id)
+        self.assertEqual(result["job"]["state"], "cancelled", result)
+        self.assertNotIn("problem_json", result)
+        self.assert_process_stopped(pid)
+        _, _, _ = self.submit(worker)
+        second_pid = self.wait_for_pid(marker, 2)
+        self.stop_process(worker["process"])
+        self.assertEqual(worker["process"].returncode, 0,
+                         worker["log"].read_text(errors="replace"))
+        self.assert_process_stopped(second_pid)
+        restarted = self.start_worker(server, executable=executable, name=worker["name"])
+        self.assertNotEqual(restarted["instance"], worker["instance"])
+        stale = self.request(restarted, self.job_request(worker, "status", job_id))
+        self.assertFalse(stale["ok"], stale)
+        self.assertEqual(stale["error"], "worker_restarted")
+        _, _, _ = self.submit(restarted)
+        third_pid = self.wait_for_pid(marker, 3)
+        restarted["process"].kill()
+        restarted["process"].wait(timeout=5)
+        self.assert_process_stopped(third_pid)
+
+    def test_interrupting_waiting_client_leaves_result_retrievable(self):
+        executable, marker = self.slow_executable(delay=1.2)
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        source = self.folder / "input.json"
+        source.write_text(self.camera_text)
+        output = self.folder / "not-yet-saved.json"
+        client = subprocess.Popen(
+            [sys.executable, str(REMOTE), "solve", str(source), "-o", str(output),
+             "--server", worker["server"], "--worker", worker["name"], "--prefix", self.prefix],
+            cwd=self.folder, env=self.test_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True)
+        self.addCleanup(self.stop_process, client)
+        self.wait_for_pid(marker)
+        client.send_signal(signal.SIGINT)
+        stdout, stderr = client.communicate(timeout=5)
+        self.assertEqual(client.returncode, 130, stdout + stderr)
+        handle = next(line[5:] for line in stdout.splitlines() if line.startswith("Job: "))
+        instance, job_id = handle.split("/", 1)
+        self.assertEqual(instance, worker["instance"])
+        self.assertFalse(output.exists())
+        result = self.result(worker, job_id)
+        self.assertEqual(result["job"]["state"], "succeeded", result)
+        self.assertEqual(json.loads(result["problem_json"])["solution"]["objective"], 26)
+
+    def test_oversize_request_reports_transport_limit_and_keeps_worker_usable(self):
+        worker = self.start_worker(self.start_broker(max_payload=4096))
+        source = self.folder / "oversized.json"
+        source.write_text(self.camera_text + " " * 10000)
+        output = self.folder / "keep.json"
+        output.write_text("existing result\n")
+        result = self.cli(worker, "solve", source, "-o", output)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertRegex((result.stdout + result.stderr).lower(), r"payload|too large|exceed|broker limit")
+        self.assertEqual(output.read_text(), "existing result\n")
+        self.assertTrue(self.request(worker, {"op": "ping"})["ok"])
+
+    def test_oversize_result_returns_small_error_without_discarding_the_job(self):
+        worker = self.start_worker(self.start_broker(max_payload=4096))
+        # Compact requirements expand into a large public event timeline.
+        problem = {"simulation_duration": 1024,
+                   "resource_dictionary": {"resources": []},
+                   "event_dictionary": {"events": [
+                       {"id": 1, "name": "Signal", "duration": 0, "utility": 1}]},
+                   "initial_resource_levels": {}, "event_maximum_occurrences": {"1": 1}}
+        job_id, _, _ = self.submit(worker, json.dumps(problem))
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            status = self.request(worker, self.job_request(worker, "status", job_id))
+            self.assertTrue(status["ok"], status)
+            if status["job"]["state"] in TERMINAL:
+                break
+            time.sleep(0.04)
+        else:
+            self.fail("Expanded-timeline solve did not finish")
+        self.assertEqual(status["job"]["state"], "succeeded", status)
+        reply = self.request(worker, self.job_request(worker, "result", job_id))
+        self.assertFalse(reply["ok"], reply)
+        self.assertEqual(reply["error"], "reply_too_large")
+        self.assertNotIn("problem_json", reply)
+        output = self.folder / "previous.json"
+        output.write_text("previous result\n")
+        fetched = self.cli(worker, "result", worker["instance"] + "/" + job_id, "-o", output)
+        self.assertEqual(fetched.returncode, 1, fetched.stdout + fetched.stderr)
+        self.assertEqual(output.read_text(), "previous result\n")
+        retained = self.request(worker, self.job_request(worker, "status", job_id))
+        self.assertEqual(retained["job"]["state"], "succeeded")
+
+
+if __name__ == "__main__":
+    unittest.main()

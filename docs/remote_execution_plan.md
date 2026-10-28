@@ -10,16 +10,20 @@ each dependency before adding the next feature; prepare GitHub in parallel.
 This is a dependency plan, not a mathematically proven optimal calendar:
 implementation durations and resource estimates have not been measured.
 
-Source export is included in this update. The remote features below are planned,
-not implemented.
+Source export is implemented. The Dibbles installation and washer optimum of
+200 have been confirmed. The single-solve worker and client are now implemented
+using the pinned GitHub Agent Messenger package; the remaining deployment check
+is the actual client-to-Dibbles round trip. See the
+[remote execution guide](remote_execution.md) for its commands.
+Waiting queues, priorities, pause/resume and live candidates are still planned.
 
 ## Implementation order
 
 | Step | Work | Depends on | Pass condition |
 |---|---|---|---|
-| 1 | Export complete source from the repository and document installation | Existing local solver | Export contains the installable source and executable scripts, excludes generated dependencies and builds, and passes archive tests. |
-| 2 | Install that export on the second computer | 1 | The installer and full tests pass; the washer example returns validated optimal utility 200. Record the actual installation result. |
-| 3 | Run one remote solve through Agent Messenger | 2 | A client submits a problem to Dibbles, promptly receives acceptance, and later retrieves this attempt's validated result. Client disconnection does not stop the solve. |
+| 1 — complete | Export complete source from the repository and document installation | Existing local solver | Export contains the installable source and executable scripts, excludes generated dependencies and builds, and passes archive tests. |
+| 2 — confirmed | Install that export on Dibbles | 1 | Installation builds successfully and the washer example returns optimal utility 200. |
+| 3 — implemented; deployment check next | Run one remote solve through Agent Messenger | 2 | The camera mission submitted from another computer returns validated optimal utility 26 from Dibbles. Client disconnection does not stop the solve. |
 | 4 | Manage an in-memory queue | 3 | Multiple accepted problems run one at a time; clients can inspect jobs, retrieve retained results, and cancel work. |
 | 5 | Add priority scheduling and process pause/resume | 4 | Higher-priority eligible work preempts; the same paused process later continues; manual pause remains held. CPU and RAM admission limits are enforced. |
 | 6 | Add live candidate checkpoints where needed | 5 | An adapter can report a feasible schedule during a solve; ORCAS independently validates it before exposing it as the latest candidate. Unsupported adapters are identified explicitly. |
@@ -31,10 +35,9 @@ second queue in the transport.
 
 ## First remote solve
 
-Before coding the transport adapter, inspect the actual Agent Messenger
-revision and its request, reply, discovery, and connection behavior. This plan
-does not prescribe unverified Messenger method names. Keep process management
-independent of the transport so it can be tested locally.
+The transport adapter uses the reviewed Agent Messenger revision pinned in
+`requirements-remote.txt`. `remote_worker.py` owns the solver process independently
+of messaging; `remote.py` supplies the Messenger interface and client commands.
 
 Submit the existing problem JSON, including its optional `solution`. Keep job
 identity and execution settings in the surrounding request, outside the model
@@ -74,12 +77,13 @@ status, rather than requiring identical event starts when several optima exist.
 it does not retain messages for disconnected subscribers. The worker's explicit
 acceptance reply establishes that a job entered its current in-memory session.
 
-Use a stable submission ID. Within one worker lifetime, retrying that ID with
+Use a stable submission ID. While its record is retained, retrying that ID with
 the same request returns the existing job instead of launching another solve.
-Reject reuse of the ID with different content. Give each worker start a new
-instance identity so clients can distinguish reconnecting to the same session
-from encountering a restarted worker. A restarted worker reports the former
-job as unavailable; the client can deliberately resubmit it.
+Reject reuse of the ID with different content. Explicitly forgetting a completed
+job deletes its record and ends this duplicate-submission protection. Give each
+worker start a new instance identity so clients can distinguish reconnecting to
+the same session from encountering a restarted worker. A restarted worker
+rejects the former handle; the client can deliberately submit a new job.
 
 Retain completed results in memory for the worker session, subject to an explicit
 result-count or memory limit. Allow clients to release results and report when

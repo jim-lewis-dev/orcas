@@ -11,6 +11,7 @@ processing, mission scheduling, logical prerequisites, and grid planning.
 |---|---|---|
 | Echo (`bin/echo`) | Readable `.echo` model | Validated ORCAS model JSON; also converts JSON back to Echo |
 | ORCAS (`bin/orcas`) | Model JSON, optionally containing a previous solution | A checked schedule saved into that JSON |
+| Remote ORCAS (`remote.py`) | Echo/JSON model sent through Agent Messenger | A checked schedule returned by another computer |
 | Sonar (`sonar.py`) | JSON containing a saved schedule | Event, resource and utility plots |
 | WAVE (`wave.py`) | Echo/JSON model and JSON study | Comparisons of explicitly supplied alternatives |
 | Wayfinder (`bin/wayfinder`) | Grid parameters | An ORCAS model for movement and rewards |
@@ -370,9 +371,37 @@ uncommitted source work but excludes build outputs, archives, and the OR-Tools
 tree. Native dependencies are installed separately; they are not part of a
 source update. Use `python3 export.py -o PATH` to choose another output.
 
-The [remote execution plan](docs/remote_execution_plan.md) describes the proposed
-order for adding remote solving, an in-memory queue, and priority-based pause/
-resume. These network features are not implemented yet.
+## Remote solving
+
+`remote.py` runs one solve at a time on another computer using the
+[GitHub Agent Messenger package](https://github.com/jim-lewis-dev/agent_messenger)
+and your existing NATS server. Install the pinned optional dependency on both
+computers with `.venv/bin/python -m pip install -r requirements-remote.txt`.
+
+On Dibbles, keep this worker running in its own terminal:
+
+```bash
+cd "$HOME/projects/orcas" &&
+.venv/bin/python remote.py worker --server nats://127.0.0.1:4222
+```
+
+From the other computer:
+
+```bash
+cd "$HOME/projects/orcas" &&
+.venv/bin/python remote.py solve docs/drafts/camera_mission_example.echo \
+  --server nats://dibbles:4222 -o build/remote-camera.json
+```
+
+Use the actual reachable broker address if `dibbles:4222` differs from your
+setup. The camera mission's optimum is **26**. Submission prints a job handle;
+closing the client leaves the remote solve running, and that handle retrieves
+its result later. A supplied JSON solution is automatically reused as a hint.
+
+The [remote execution guide](docs/remote_execution.md) covers updating an
+archive-based installation, retrieving results, cancellation and connection
+checks. Waiting queues, priorities, process pause/resume and live candidate
+checkpoints remain later steps in the [implementation plan](docs/remote_execution_plan.md).
 
 ## Echo: readable problem definitions
 
