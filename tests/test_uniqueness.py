@@ -19,7 +19,7 @@ class UniquenessCLI(unittest.TestCase):
         self.source = {
             "simulation_duration": 3,
             "resource_dictionary": {"resources": []},
-            "event_dictionary": {"events": [{"id": 1, "name": "Job",
+            "event_dictionary": {"events": [{"id": 1, "name": "Event 1",
                 "duration": 1, "utility": 10, "resource_use": {}}]},
             "initial_resource_levels": {},
             "event_maximum_occurrences": {"1": 1},
@@ -132,9 +132,9 @@ class UniquenessCLI(unittest.TestCase):
         self.assertIn("Uniqueness: unique (only the empty event schedule is possible)", result.stdout)
 
     def test_guided_solve_can_be_analyzed(self):
-        hint = self.path.parent / "hint.json"
-        hint.write_text('[{"event_id":1,"time":1}]')
-        result = self.run_solver(extra=("--hint", str(hint), "--uniqueness-time-limit", "2"))
+        self.source["solution"] = {"event_timeline": {
+            "simulation_duration": 3, "starts": [[], [1], [], []]}}
+        result = self.run_solver(extra=("--uniqueness-time-limit", "2"))
         solution = self.check_saved(result, "multiple")["solution"]
         self.assertEqual(solution["objective"], 10)
         self.assert_fixture_schedule(solution["uniqueness"]["alternative_event_timeline"], 10)
@@ -154,16 +154,15 @@ class UniquenessCLI(unittest.TestCase):
         original = self.check_saved(result, "multiple")
         original["solution"]["objective"] = 999
         original["solution"]["best_bound"] = 999
-        hint = self.path.parent / "saved-hint.json"
-        hint.write_text(json.dumps(original))
-        result = self.run_solver(extra=("--hint", str(hint), "--uniqueness-time-limit", "2"))
+        self.path.write_text(json.dumps(original))
+        result = self.run_saved(extra=("--uniqueness-time-limit", "2"))
         solution = self.check_saved(result, "multiple")["solution"]
         self.assertEqual(solution["objective"], 10)
         self.assert_fixture_schedule(solution["event_timeline"], 10)
         alternative = solution["uniqueness"]["alternative_event_timeline"]
         self.assert_fixture_schedule(alternative, 10)
         self.assertNotEqual(alternative, solution["event_timeline"])
-        self.assertIn("Hint completion: validated incumbent", result.stdout)
+        self.assertIn("Embedded solution: validated candidate, objective 10", result.stdout)
 
     def test_invalid_budgets_preserve_input(self):
         for arguments in (("--uniqueness-time-limit",), ("--uniqueness-time-limit", "0"),

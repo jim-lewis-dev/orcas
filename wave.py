@@ -180,22 +180,26 @@ def load_inputs(args, workspace):
     return model, prepared, generate_cases(model, prepared, max_cases=args.max_cases)
 
 
-def fitting_hint(solution, model):
-    """Newly solved baseline starts are suggestions; drop starts outside this horizon."""
+def fitting_solution(solution, model):
+    """Carry baseline starts as a candidate, without inheriting its result metadata."""
     if not solution:
-        return []
+        return None
     durations = {event["id"]: event["duration"]
                  for event in model["event_dictionary"]["events"]}
     horizon = model["simulation_duration"]
-    return [{"event_id": identifier, "time": tick}
-            for tick, identifiers in enumerate(solution["event_timeline"]["starts"])
-            for identifier in identifiers
-            if identifier in durations and tick + durations[identifier] <= horizon]
+    starts = [[] for _ in range(horizon + 1)]
+    for tick, identifiers in enumerate(solution["event_timeline"]["starts"]):
+        if tick > horizon:
+            break
+        starts[tick] = [identifier for identifier in identifiers
+                        if identifier in durations and tick + durations[identifier] <= horizon]
+    return {"event_timeline": {"simulation_duration": horizon, "starts": starts}}
 
 
 def read_solution(path):
     # These bytes are written by ORCAS after its exact-assignment and independent
-    # schedule checks. Fresh case files never contain an inherited solution.
+    # schedule checks. An embedded candidate has no status or objective, so it
+    # cannot be mistaken for a result when a solve fails or never starts.
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise ValueError("ORCAS output is not a model object")
@@ -225,7 +229,13 @@ def execute_case(case, args, workspace, deadline, baseline_solution):
         record["diagnostic"] = "total analysis budget exhausted before this case"
         return record, None
     path = workspace / (case["id"] + ".json")
-    path.write_text(dumps(case["model"]), encoding="utf-8")
+    model = copy.deepcopy(case["model"])
+    model.pop("solution", None)
+    scenario = copy.deepcopy(model)
+    candidate = fitting_solution(baseline_solution, model)
+    if candidate is not None:
+        scenario["solution"] = candidate
+    path.write_text(dumps(scenario), encoding="utf-8")
     checked = run_process([str(ECHO), "--from-json", "--check", str(path)], deadline)
     solution = None
     if checked is None or checked is NOT_STARTED:
@@ -244,11 +254,6 @@ def execute_case(case, args, workspace, deadline, baseline_solution):
             command += ["--threads", str(args.threads)]
         if args.seed is not None:
             command += ["--seed", str(args.seed)]
-        hints = fitting_hint(baseline_solution, case["model"])
-        if hints:
-            hint_path = workspace / "hint.json"
-            hint_path.write_text(dumps(hints), encoding="utf-8")
-            command += ["--hint", str(hint_path)]
         process = run_process(command, deadline)
         try:
             solution = read_solution(path)
@@ -278,7 +283,9 @@ def execute_case(case, args, workspace, deadline, baseline_solution):
         destination = args.save_scenarios / (case["id"] + ".json")
         # Exclusive creation avoids replacing a file that appeared mid-study.
         with destination.open("xb") as output:
-            output.write(path.read_bytes())
+            # Failed scenarios contain requirements only, not an unchecked
+            # baseline candidate or malformed output from a failed solve.
+            output.write(path.read_bytes() if solution is not None else dumps(model).encode("utf-8"))
         record["scenario_file"] = str(destination)
     return record, solution
 

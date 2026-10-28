@@ -15,6 +15,7 @@ bool corrupt_assignment = false;
 std::optional<std::filesystem::path> edit_during_solve;
 std::string edited_input;
 SolveStatus primary_status = SolveStatus::Feasible;
+std::optional<double> primary_bound;
 SolveStatus check_status = SolveStatus::Unknown;
 bool check_ok = true;
 bool throw_during_check = false;
@@ -52,6 +53,7 @@ public:
 		sol.var_values.assign(model.var_bounds.size(), 0);
 		sol.objective_value = 0;
 		sol.solver_version = "save-test backend";
+		if (!secondary) sol.best_bound = primary_bound;
 		if (secondary && sol.has_solution())
 			sol.var_values.at(model.maps.x_vars.at(0).at(0).idx) = corrupt_alternative ? 2 : 1;
 		if (!secondary && corrupt_assignment) sol.var_values.at(model.maps.x_vars.at(0).at(0).idx) = 2;
@@ -305,6 +307,71 @@ void guidance_checks() {
 				!solution.best_bound, "budget exhaustion retained a conditional proof or invented a result");
 	}
 }
+
+void embedded_candidate_checks(const std::filesystem::path &input) {
+    std::string parse_error;
+    auto object = Json::parse(fixture, parse_error).object_items();
+    require(parse_error.empty(), "invalid embedded candidate test fixture");
+    const Json timeline = Json::object{
+        {"simulation_duration", 1}, {"starts", Json::array{Json::array{1}, Json::array{}}}};
+    object["solution"] = Json::object{
+        {"event_timeline", timeline}, {"objective", 999}, {"best_bound", 999},
+        {"status", "optimal"}, {"solver_version", "old backend"},
+        {"settings", Json::object{{"threads", 99}, {"random_seed", 99}, {"time_limit_seconds", 99}}},
+        {"resource_timeline", "stale"}, {"uniqueness", Json::object{{"status", "unique"}}}};
+    const auto bytes = Json(object).dump();
+    primary_status = SolveStatus::Unknown;
+    for (const auto bound : std::vector<std::optional<double>>{std::nullopt, 2.0}) {
+        primary_bound = bound;
+        put(input, bytes);
+        const auto run = run_cli(input);
+        require(run.code == 0, "UNKNOWN solve lost the validated embedded schedule: " + run.error);
+        require(fault_backend_calls == 1, "feasible embedded schedule invoked a completion solve");
+        require(run.output.find("Embedded solution: validated candidate, objective 1") != std::string::npos &&
+                run.output.find("Hint completion:") == std::string::npos,
+                "embedded schedule was not validated directly");
+        const auto solution = saved_json(input)["solution"];
+        require(solution["status"].string_value() == "feasible" && solution["objective"].number_value() == 1,
+                "old objective or optimality claim was reused");
+        require(solution["best_bound"] == (bound ? Json(*bound) : Json(nullptr)),
+                "bound does not belong to the current attempt");
+        require(solution["solver_version"].string_value() == "save-test backend" &&
+                solution["settings"]["threads"].is_null() &&
+                solution["settings"]["random_seed"].is_null() &&
+                solution["settings"]["time_limit_seconds"].is_null(),
+                "old solver metadata or settings were imported");
+        require(solution["event_timeline"] == timeline &&
+                solution["resource_timeline"]["levels"]["1"] == Json::array{0, 0, 0},
+                "the retained schedule was not replayed from current resources");
+        require(!solution.object_items().count("uniqueness"), "old uniqueness claim was retained");
+    }
+    // A contradictory backend status or bound must not be disguised by a
+    // perfectly valid starting schedule.
+    for (bool contradictory_bound : {false, true}) {
+        primary_status = contradictory_bound ? SolveStatus::Unknown : SolveStatus::Infeasible;
+        primary_bound = contradictory_bound ? std::optional<double>{0} : std::nullopt;
+        put(input, bytes);
+        const auto run = run_cli(input);
+        require(run.code != 0 && get(input) == bytes && fault_backend_calls == 1,
+                "contradictory solve silently replaced the input with its starting schedule");
+        require(run.error.find("contradicts") != std::string::npos,
+                "contradictory backend status/bound was not reported");
+    }
+    // Removing solution is the only operation needed for a genuinely fresh
+    // solve; an UNKNOWN response must not invent a candidate from prior runs.
+    object.erase("solution");
+    const auto fresh = Json(object).dump();
+    primary_status = SolveStatus::Unknown;
+    primary_bound.reset();
+    put(input, fresh);
+    const auto run = run_cli(input);
+    require(run.code != 0 && get(input) == fresh && fault_backend_calls == 1,
+            "a fresh solve reused a candidate from outside its problem document");
+    require(run.output.find("Embedded solution") == std::string::npos &&
+            run.output.find("Hints:") == std::string::npos,
+            "a problem without solution received implicit guidance");
+    primary_status = SolveStatus::Feasible;
+}
 } // namespace
 
 std::unique_ptr<ISolverBackend> make_solver(SolverBackend) {
@@ -323,6 +390,7 @@ int main() {
 	try {
 		guidance_checks();
 		const auto input = folder / "problem with spaces.json";
+        embedded_candidate_checks(input);
 		put(input, fixture);
 		corrupt_assignment = true;
 		const auto rejected = run_cli(input);

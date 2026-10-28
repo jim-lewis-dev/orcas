@@ -47,7 +47,7 @@ inline bool append(Guidance &out, std::set<std::pair<int, int>> &seen, int event
 }
 inline bool horizon_matches(const Guidance &guidance, int horizon, std::string &err) {
 	if (guidance.complete && guidance.horizon != horizon)
-		return error(err, "saved event timeline horizon differs from the current problem; use a sparse start list to adapt it");
+		return error(err, "saved event timeline horizon differs from the current problem");
 	return true;
 }
 } // namespace detail

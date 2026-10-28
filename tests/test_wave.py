@@ -444,6 +444,87 @@ class WaveCLI(unittest.TestCase):
         self.assertIsNone(record["objective"])
         self.assertIsNone(solution)
 
+    def test_baseline_candidate_is_embedded_without_old_result_metadata_or_hint_file(self):
+        module = self.load_wave_module()
+        workspace = self.folder / "workspace"
+        workspace.mkdir()
+        exports = self.folder / "exports"
+        exports.mkdir()
+        args = module.parser().parse_args([str(self.model), str(self.study),
+                                           "--save-scenarios", str(exports)])
+        model = complementary_resources()
+        before = json.dumps(model, sort_keys=True)
+        case = {"id": "case-001", "changes": {}, "model": model}
+        baseline = {"status": "optimal", "objective": 999, "best_bound": 999,
+                    "event_timeline": {"simulation_duration": 4,
+                                       "starts": [[1], [404], [1], [], [1]]}}
+        sent = []
+
+        def run(command, deadline):
+            document = json.loads((workspace / "case-001.json").read_text())
+            sent.append((command, document))
+            if command[0] == str(module.ECHO):
+                return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+            return None
+
+        with patch.object(module, "run_process", side_effect=run):
+            record, solution = module.execute_case(case, args, workspace,
+                                                   module.time.monotonic() + 30, baseline)
+        expected = {"event_timeline": {"simulation_duration": 2,
+                                        "starts": [[1], [], []]}}
+        self.assertEqual(sent[1][1]["solution"], expected)
+        self.assertNotIn("--hint", sent[1][0])
+        self.assertEqual({path.name for path in workspace.iterdir()}, {"case-001.json"})
+        self.assertEqual(json.dumps(model, sort_keys=True), before)
+        self.assertEqual(baseline["objective"], 999)
+        self.assertEqual(record["status"], "unknown")
+        self.assertIsNone(record["objective"])
+        self.assertIsNone(solution)
+        exported = json.loads((exports / "case-001.json").read_text())
+        self.assertNotIn("solution", exported)
+
+    def test_unchanged_embedded_candidate_never_counts_as_a_case_result(self):
+        module = self.load_wave_module()
+        workspace = self.folder / "workspace"
+        workspace.mkdir()
+        args = module.parser().parse_args([str(self.model), str(self.study)])
+        case = {"id": "case-001", "changes": {}, "model": complementary_resources()}
+        baseline = {"status": "optimal", "objective": 999,
+                    "event_timeline": {"simulation_duration": 2, "starts": [[1], [], []]}}
+        valid = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        failed = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"Status: unknown\n")
+        for result, expected in ((None, "unknown"), (module.NOT_STARTED, "not_run"),
+                                 (failed, "unknown"), (valid, "error")):
+            with self.subTest(expected=expected), \
+                    patch.object(module, "run_process", side_effect=[valid, result]):
+                record, solution = module.execute_case(case, args, workspace,
+                                                       module.time.monotonic() + 30, baseline)
+            self.assertEqual(record["status"], expected)
+            self.assertIsNone(record["objective"])
+            self.assertIsNone(record["best_bound"])
+            self.assertIsNone(solution)
+
+    def test_case_without_baseline_solution_starts_without_a_solution(self):
+        module = self.load_wave_module()
+        workspace = self.folder / "workspace"
+        workspace.mkdir()
+        args = module.parser().parse_args([str(self.model), str(self.study)])
+        case = {"id": "baseline", "changes": {}, "model": complementary_resources()}
+        sent = []
+
+        def run(command, deadline):
+            sent.append(json.loads((workspace / "baseline.json").read_text()))
+            if command[0] == str(module.ECHO):
+                return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+            return None
+
+        with patch.object(module, "run_process", side_effect=run):
+            record, solution = module.execute_case(case, args, workspace,
+                                                   module.time.monotonic() + 30, None)
+        self.assertTrue(all("solution" not in document for document in sent))
+        self.assertEqual(record["status"], "unknown")
+        self.assertIsNone(solution)
+
     def test_malformed_native_output_raises_value_error_instead_of_attribute_error(self):
         module = self.load_wave_module()
         path = self.folder / "native.json"

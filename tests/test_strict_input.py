@@ -179,7 +179,7 @@ class StrictInputTests(unittest.TestCase):
             with self.subTest(weight=weight, cost=cost):
                 self.reject_parameters(encoded(params))
 
-    def test_invalid_hint_and_lock_files_preserve_saved_problem(self):
+    def test_invalid_lock_files_preserve_saved_problem(self):
         inputs = (b'[{"event_id":1,"time":0,"tiem":0}]',
                   b'[{"event_id":1.0000000000000000001,"time":0}]',
                   b'[{"event_id":1,"time":-1e-999}]',
@@ -189,17 +189,16 @@ class StrictInputTests(unittest.TestCase):
             model = Path(directory) / "model.json"
             guidance = Path(directory) / "starts.json"
             before = encoded(self.problem())
-            for option in ("--hint", "--lock"):
-                for data in inputs:
-                    model.write_bytes(before)
-                    guidance.write_bytes(data)
-                    with self.subTest(option=option, data=data):
-                        result = subprocess.run([str(ROOT / "bin/orcas"), str(model), option, str(guidance)],
-                                                cwd=ROOT, capture_output=True, timeout=10)
-                        self.assertGreater(result.returncode, 0, result.stdout + result.stderr)
-                        self.assertTrue(result.stderr.strip())
-                        self.assertEqual(model.read_bytes(), before)
-                        self.assertEqual(guidance.read_bytes(), data)
+            for data in inputs:
+                model.write_bytes(before)
+                guidance.write_bytes(data)
+                with self.subTest(data=data):
+                    result = subprocess.run([str(ROOT / "bin/orcas"), str(model), "--lock", str(guidance)],
+                                            cwd=ROOT, capture_output=True, timeout=10)
+                    self.assertGreater(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertTrue(result.stderr.strip())
+                    self.assertEqual(model.read_bytes(), before)
+                    self.assertEqual(guidance.read_bytes(), data)
 
     def test_exact_integer_spellings_and_generated_models_remain_accepted(self):
         for number in (b"1.0", b"10e-1", b"0e999"):

@@ -152,17 +152,31 @@ static bool validate_solution(const ProblemStatement &problem, const NeutralMode
     return true;
 }
 
-// A short completion attempt makes hints useful even for adapters without a
-// native warm-start API. Only a validated incumbent may restrict the objective;
-// provisional hint equalities never enter the main optimization model.
+// A public schedule can be validated directly, without reconstructing or
+// inventing the solver's internal assignment (including auxiliary variables).
+struct ScheduleCandidate {
+    EventTimeline events;
+    long long objective = 0;
+};
+
+// Feasible embedded schedules are retained immediately. A short completion
+// attempt is useful only when the embedded schedule itself is not feasible.
+// Provisional hint equalities never enter the main optimization model.
 static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &model,
                                 const SolveOptions &options, ISolverBackend &backend,
-                                Solution &solution, std::string &err) {
+                                Solution &solution, std::string &err,
+                                const ScheduleCandidate *saved_candidate = nullptr,
+                                bool *used_saved_candidate = nullptr) {
     const auto started = Clock::now();
     solution = Solution{};
+    if (used_saved_candidate) *used_saved_candidate = false;
     err.clear();
     Solution incumbent;
-    if (!model.solution_hint.empty()) {
+    if (saved_candidate) {
+        if (!model.objective.empty())
+            model.constraints.push_back({model.objective, saved_candidate->objective,
+                                         model.maximize ? '>' : '<'});
+    } else if (!model.solution_hint.empty()) {
         NeutralModel seed_model = model;
         for (const auto &[variable, value] : model.solution_hint)
             seed_model.constraints.push_back({{{variable, 1}}, value, '='});
@@ -196,10 +210,24 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
         }
     }
 
+    auto retain_saved = [&] {
+        // Keep only metadata from the current solve. The old result's proof,
+        // bound, settings and internal state have never been imported.
+        solution.status = SolveStatus::Feasible;
+        solution.objective_value = static_cast<double>(saved_candidate->objective);
+        solution.var_values.clear();
+        if (used_saved_candidate) *used_saved_candidate = true;
+        err.clear();
+    };
+
     SolveOptions remaining = options;
     if (options.time_limit_seconds > 0) {
         remaining.time_limit_seconds = options.time_limit_seconds - seconds_since(started);
         if (remaining.time_limit_seconds <= 0) {
+            if (saved_candidate) {
+                retain_saved();
+                return true;
+            }
             if (incumbent.has_solution()) {
                 solution = std::move(incumbent);
                 return true;
@@ -211,12 +239,25 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
     }
     const bool solved = backend.Solve(model, remaining, solution, err);
     if (!solved) return false;
-    if (!solution.has_solution() && incumbent.has_solution()) {
+    if (saved_candidate && solution.best_bound &&
+        (!std::isfinite(*solution.best_bound) ||
+         (model.maximize ? *solution.best_bound + 0.000001L < saved_candidate->objective
+                         : *solution.best_bound - 0.000001L > saved_candidate->objective))) {
+        err = "Backend bound contradicts the validated embedded solution";
+        solution.status = SolveStatus::Error;
+        return false;
+    }
+    if (!solution.has_solution() && (saved_candidate || incumbent.has_solution())) {
         if (solution.status == SolveStatus::Unknown) {
-            incumbent.best_bound = solution.best_bound;
-            solution = std::move(incumbent);
-            err.clear();
-            std::cout << "Main solve inconclusive; retaining the validated hint incumbent\n";
+            if (saved_candidate) {
+                retain_saved();
+                std::cout << "Main solve inconclusive; retaining the validated embedded solution\n";
+            } else {
+                incumbent.best_bound = solution.best_bound;
+                solution = std::move(incumbent);
+                err.clear();
+                std::cout << "Main solve inconclusive; retaining the validated hint incumbent\n";
+            }
         } else {
             err = "Backend result contradicts the validated incumbent: " +
                 std::string(solve_status_name(solution.status)) + (err.empty() ? "" : ": " + err);
@@ -346,7 +387,8 @@ static void print_usage(const char *prog) {
 		<< "  --backend cp_sat|cbc|highs|glpk|scip     Select solver backend (default: cp_sat)\n"
 		<< "  --threads N                              Override solver threads (0 = default, not supported by CBC or GLPK)\n"
 		<< "  --time-limit S                           Time limit in seconds (0 = unlimited)\n"
-		<< "  --hint FILE                              Guide search from a saved schedule or event/time list\n"
+		<< "  An embedded solution.event_timeline is used automatically as a starting schedule.\n"
+		<< "  Omit solution to solve from scratch.\n"
 		<< "  --lock FILE                              Require listed starts; save these model constraints\n"
 		<< "  --uniqueness-time-limit S                 Optional uniqueness check with its own positive time budget\n"
 		<< "  --seed N                                 CP-SAT random seed (default: 1)\n"
@@ -389,7 +431,7 @@ int main(int argc, char** argv) {
 	}
 
 	SolveOptions opts; // defaults to CP_SAT
-	std::filesystem::path input_path, hint_path, lock_path;
+	std::filesystem::path input_path, lock_path;
 	bool input_set = false;
     int uniqueness_time_limit = 0;
 
@@ -403,11 +445,14 @@ int main(int argc, char** argv) {
 			return 0;
 		}
 
-        if (a == "--hint" || a.rfind("--hint=", 0) == 0 ||
-            a == "--lock" || a.rfind("--lock=", 0) == 0) {
-            const bool hint = a.rfind("--hint", 0) == 0;
-            const std::string flag = hint ? "--hint" : "--lock";
-            auto &path = hint ? hint_path : lock_path;
+        if (a == "--hint" || a.rfind("--hint=", 0) == 0) {
+            std::cerr << "Error: --hint has been removed; put the starting schedule in "
+                         "solution.event_timeline in the problem JSON.\n";
+            return 2;
+        }
+        if (a == "--lock" || a.rfind("--lock=", 0) == 0) {
+            const std::string flag = "--lock";
+            auto &path = lock_path;
             if (!path.empty()) {
                 std::cerr << "Error: " << flag << " may be given only once\n";
                 return 2;
@@ -612,7 +657,6 @@ int main(int argc, char** argv) {
 		std::cerr << "Status: invalid_model\n" << err << "\n";
 		return 1;
 	}
-    schedule_guidance::Guidance hints;
     auto load_guidance = [&](const std::filesystem::path &path,
                              schedule_guidance::Guidance &guidance) {
         std::string contents;
@@ -630,12 +674,6 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (!hint_path.empty() && !load_guidance(hint_path, hints)) {
-        std::cerr << "Error: invalid hint input: " << err << "\nNo solution saved.\n";
-        return 2;
-    }
-
-
 	const auto build_start = Clock::now();
 	ProblemStatement expanded;
 	if (!init.make_batch_expansions(expanded, err)) {
@@ -647,31 +685,53 @@ int main(int argc, char** argv) {
 		std::cerr << "Status: invalid_model\n" << err << "\n";
 		return 1;
 	}
-    if (!hint_path.empty()) {
+    std::optional<ScheduleCandidate> saved_candidate;
+    if (root.object_items().count("solution")) {
+        const auto &saved = root["solution"];
+        const auto &timeline = saved["event_timeline"];
+        schedule_guidance::Guidance hints;
         std::vector<std::pair<int, std::int64_t>> values;
         size_t ignored = 0;
-        if (!schedule_guidance::make_hints(hints, model, values, ignored, err)) {
-            std::cerr << "Error: invalid hint input: " << err << "\nNo solution saved.\n";
-            return 2;
+        std::string hint_error;
+        bool compatible = false;
+        EventTimeline saved_events;
+        if (!saved.object_items().count("event_timeline")) {
+            hint_error = "no event_timeline";
+        } else if (EventTimeline::from_json(timeline, saved_events, hint_error) &&
+                   schedule_guidance::parse(timeline, hints, hint_error)) {
+            compatible = schedule_guidance::make_hints(hints, model, values, ignored, hint_error);
         }
-        // Mandatory starts take precedence over conflicting soft guidance.
-        std::unordered_set<int> locked_indices;
-        for (size_t e = 0; e < model.maps.evt_ids.size(); ++e) {
-            const auto found = init.event_start_locks.find(model.maps.evt_ids[e]);
-            if (found == init.event_start_locks.end()) continue;
-            for (int t : found->second) locked_indices.insert(model.maps.x_vars[e][t].idx);
+        if (!compatible) {
+            std::cout << "Embedded solution ignored: " << hint_error << "\n";
+        } else {
+            // Mandatory starts take precedence over conflicting soft guidance.
+            std::unordered_set<int> locked_indices;
+            for (size_t e = 0; e < model.maps.evt_ids.size(); ++e) {
+                const auto found = init.event_start_locks.find(model.maps.evt_ids[e]);
+                if (found == init.event_start_locks.end()) continue;
+                for (int t : found->second) locked_indices.insert(model.maps.x_vars[e][t].idx);
+            }
+            size_t overridden = 0;
+            for (const auto &[index, value] : values) {
+                if (value == 0 && locked_indices.count(index)) ++overridden;
+                else model.solution_hint.push_back({VarId{index}, value});
+            }
+            std::cout << "Hints: " << model.solution_hint.size() << " decisions";
+            if (ignored) std::cout << ", " << ignored << " impossible starts ignored";
+            if (overridden) std::cout << ", " << overridden << " superseded by locks";
+            std::cout << "\n";
+
+            ScheduleCandidate candidate;
+            candidate.events = std::move(saved_events);
+            ResourceTimeline resources;
+            if (ScheduleValidator::validate(init, candidate.events, resources, candidate.objective, hint_error)) {
+                std::cout << "Embedded solution: validated candidate, objective " << candidate.objective << "\n";
+                saved_candidate = std::move(candidate);
+            } else {
+                std::cout << "Embedded solution: schedule is not feasible; using starts as guidance ("
+                          << hint_error << ")\n";
+            }
         }
-        size_t overridden = 0;
-        for (const auto &[index, value] : values) {
-            if (value == 0 && locked_indices.count(index)) ++overridden;
-            else model.solution_hint.push_back({VarId{index}, value});
-        }
-        std::cout << "Hints: " << model.solution_hint.size() << " decisions";
-        if (ignored) std::cout << ", " << ignored << " impossible starts ignored";
-        if (overridden) std::cout << ", " << overridden << " superseded by locks";
-        std::cout << "\n";
-        if (!backend_supports_solution_hint(opts.backend))
-            std::cout << "Hint mode: bounded completion and incumbent objective bound\n";
     }
 	const double build_seconds = seconds_since(build_start);
 
@@ -720,7 +780,10 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	const auto solve_start = Clock::now();
-	const bool solved = solve_with_guidance(init, model, opts, *backend, sol, err);
+    bool used_saved_candidate = false;
+	const bool solved = solve_with_guidance(init, model, opts, *backend, sol, err,
+                                           saved_candidate ? &*saved_candidate : nullptr,
+                                           &used_saved_candidate);
 	const double solve_seconds = seconds_since(solve_start);
 	if (!solved || !sol.has_solution()) {
 		std::cerr << "Status: " << solve_status_name(sol.status) << "\n";
@@ -733,7 +796,18 @@ int main(int argc, char** argv) {
     long long schedule_objective = 0;
     EventTimeline et;
     ResourceTimeline rt;
-    if (!validate_solution(init, model, sol, et, rt, schedule_objective, err)) {
+    bool checked = false;
+    if (used_saved_candidate) {
+        et = saved_candidate->events;
+        checked = ScheduleValidator::validate(init, et, rt, schedule_objective, err);
+        if (checked && schedule_objective != saved_candidate->objective) {
+            err = "retained schedule utility changed during validation";
+            checked = false;
+        }
+    } else {
+        checked = validate_solution(init, model, sol, et, rt, schedule_objective, err);
+    }
+    if (!checked) {
         std::cerr << "Status: error\n" << err << "\nNo solution saved.\n";
         return 1;
     }

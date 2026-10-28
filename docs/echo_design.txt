@@ -111,13 +111,21 @@ event_start_locks: {"1": [0, 6]}. An otherwise valid lock that conflicts with
 a window, resource, or another rule makes the scheduling problem infeasible.
 It is never silently moved or discarded. The solver must resolve feasibility.
 
-For a suggested start that ORCAS may change, supply a hint to the solver:
+For a starting schedule that ORCAS may change, retain the solution in the
+problem JSON and run the solver on that same document:
 
-  bin/orcas build/washer.json --hint previous_result.json
+  bin/orcas build/washer.json
 
-The --hint and --lock CLI options can read saved schedules or sparse start
-lists; see the README's schedule-improvement section. Hints are runtime
-search suggestions, so Echo does not store them as hard model constraints.
+ORCAS automatically uses solution.event_timeline as guidance. A problem
+without a solution starts from scratch. No separate hint file or switch is
+needed. The schedule is checked against the current requirements, and its
+utility and resources are recomputed; old status and solver settings do not
+configure the new run. An unusable optional schedule is skipped with a
+diagnostic. See echo_examples.md for a runnable demonstration.
+
+Echo writes problem requirements, not saved solutions. Compiling an Echo
+model therefore produces a problem without a starting schedule. A saved
+solution is never automatically converted into mandatory starts.
 
 FORBID RUNNING DURING AN INTERVAL
 
@@ -200,8 +208,9 @@ separate events and constrain their shared resources.
 Echo has no variables, arithmetic expressions, loops, imports, nested logical
 prerequisite expressions, durations selected freely within a solve,
 interrupted events, or nonlinear effects. Those would need explicit
-modeling/compiler support. An existing solution
-is used as a hint only when explicitly passed with --hint. A saved schedule
-does not prove optimality for an edited model. Locking listed starts does not
-freeze all past decisions or reconstruct an in-progress event. See
+modeling/compiler support. ORCAS automatically uses an existing solution's
+event timeline as a hint. A saved schedule does not prove optimality for an
+edited model, restore internal search state, or provide live checkpoints.
+Locking listed starts does not freeze all past decisions or reconstruct an
+in-progress event. See
 echo_examples.md for runnable models and their purpose.

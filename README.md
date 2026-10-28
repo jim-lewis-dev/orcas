@@ -10,7 +10,7 @@ processing, mission scheduling, logical prerequisites, and grid planning.
 | Tool | Input | Result |
 |---|---|---|
 | Echo (`bin/echo`) | Readable `.echo` model | Validated ORCAS model JSON; also converts JSON back to Echo |
-| ORCAS (`bin/orcas`) | Model JSON, optional hints and locks | A checked schedule saved into that JSON |
+| ORCAS (`bin/orcas`) | Model JSON, optionally containing a previous solution | A checked schedule saved into that JSON |
 | Sonar (`sonar.py`) | JSON containing a saved schedule | Event, resource and utility plots |
 | WAVE (`wave.py`) | Echo/JSON model and JSON study | Comparisons of explicitly supplied alternatives |
 | Wayfinder (`bin/wayfinder`) | Grid parameters | An ORCAS model for movement and rewards |
@@ -107,9 +107,11 @@ The supplied GLPK wrapper reports some infeasible models as `ABNORMAL`; ORCAS
 reports those as `error`, since the wrapper has not supplied an infeasibility
 proof. CP-SAT, CBC, HiGHS, and SCIP distinguished the infeasible test cases.
 
-Only validated feasible or optimal schedules are saved. ORCAS checks every
-integer model row, independently checks the schedule's rules and utility, and
-replays its resources. Failure exits nonzero and retains the input file,
+Only validated feasible or optimal schedules are saved. ORCAS checks each new
+solver assignment against every integer model row, independently checks the
+schedule's rules and utility, and replays its resources. An embedded schedule
+is independently checked against the current problem before it can be retained.
+Failure exits nonzero and retains the input file,
 including any previous solution. A successful save replaces the file atomically
 after checking that its contents have not changed during the solve.
 
@@ -137,64 +139,58 @@ absolute gap stops to zero. Build time covers the neutral model; solve time
 includes backend translation. There are no model hashes, duplicate raw statuses,
 validation stamps, or application version fields.
 
-## Improve a schedule or keep committed starts
+## Solve from scratch or reuse a solution
 
-Use `--hint FILE` to suggest a starting schedule. Use `--lock FILE` when the
-listed event starts are commitments the solver must preserve. Both are
-explicit: an embedded `solution` is never reused automatically.
+Send one problem JSON to ORCAS:
 
 ```bash
-bin/echo problems/replanning/problem_statement.echo -o build/replan.json
-bin/orcas build/replan.json --hint problems/replanning/starts.json --threads 1
-
-bin/echo problems/replanning/problem_statement.echo -o build/committed.json
-bin/orcas build/committed.json --lock problems/replanning/starts.json --threads 1
+bin/orcas build/replan.json --threads 1
 ```
 
-In this example, the suggested routine check at time 1 earns 4 and blocks a
-more valuable job. A hint allows ORCAS to move it and fit both jobs for **14**.
-A lock keeps it at 1, so the best possible score is **4**.
+- **No `solution`:** start a fresh search.
+- **With `solution.event_timeline`:** automatically use that event schedule as
+  a hint. No separate hint file or switch is needed.
 
-Each option accepts a full saved problem with `solution`, a saved solution
-object, a bare `event_timeline`, or a sparse list such as:
+A solved JSON is the original problem with a `solution` member added. Running
+ORCAS on that file again reuses its schedule. To start from scratch, remove
+`solution` or compile the Echo model again. Echo JSON import/export preserves
+the requirements, not the saved answer.
 
-```json
-[{"event_id": 1, "time": 1}]
-```
+For all five backends, ORCAS directly checks an embedded schedule against the
+current requirements and recomputes its resource levels and utility. If valid,
+it retains that candidate and searches for an equally valuable or better answer.
+An inconclusive search can therefore return the retained candidate as `feasible`.
+The old objective, bound, optimality claim, uniqueness report, and solver settings
+are not trusted or reused as instructions for the new run.
 
-A full timeline hints both listed starts and absent starts. A sparse list
-hints only its entries; omissions remain unspecified. Locks always require
-only the listed starts: they allow extra occurrences unless the model's
-other constraints forbid them. You can supply one hint file and one lock
-file together. Referenced event IDs and times must fit the current model.
-Complete timelines must have the current model's horizon; sparse lists are
-useful when adapting selected starts to a different horizon.
+An embedded schedule that conflicts with changed requirements remains a soft
+suggestion; ORCAS can move, remove, or add event starts. Malformed or incompatible
+timelines are skipped with a diagnostic, and the valid problem is solved without
+them. Referenced event IDs must exist, starts must fit their event durations,
+and the saved timeline must have the current horizon. Keep event IDs associated
+with the same events when reusing a schedule.
 
-Committed starts are model constraints. They are saved as
-`event_start_locks`, survive JSON/Echo conversion, and remain active on later
-runs. Echo can declare them directly:
+CP-SAT and SCIP additionally receive native solver hints. The portable path
+uses a validated candidate's objective bound on every backend. A suggested
+schedule is never automatically turned into mandatory starts. Hints do not
+guarantee faster solving or a particular answer. They start a new search; they
+do not restore a previous search's internal state or provide live checkpoints.
+
+If an event start is a requirement, declare it in the model:
 
 ```text
 lock "Routine check" at 1
 ```
 
-For all five backends, ORCAS first attempts to complete the hint into a valid
-schedule. It allocates at most one second or 10% of the requested time limit,
-whichever is smaller; an unlimited run gives it one second. If it finds a
-validated schedule, its score becomes a lower bound for the full solve and
-that schedule is retained if the main solve is inconclusive. Both stages
-share the original time budget; setup and solver stopping granularity can
-add elapsed time. An optimum for the restricted completion
-attempt is never reported as proof of a global optimum.
+This becomes `event_start_locks` in JSON and remains an ordinary model constraint
+on later runs. It requires the listed start and permits other occurrences unless
+other requirements forbid them. Locks are never relaxed. The optional `--lock`
+importer still accepts a saved schedule or start list, but is unnecessary when
+the requirements are already in the problem.
 
-CP-SAT and SCIP additionally receive native hints during the full solve and
-may repair infeasible suggestions. CBC, GLPK, and HiGHS use the portable
-completion and objective-bound approach. The HiGHS adapter uses the portable path with the supported OR-Tools build.
-
-Hints do not guarantee faster solving or a particular schedule. Locks can
-make the problem infeasible; they are never relaxed.
-This does not freeze the entire past, resume solver search state, or model an
-event already partly executed.
+The [replanning walkthrough](docs/echo_examples.md#reuse-a-solution-or-require-a-start)
+shows an embedded schedule worth **4** improving to **14**, while making its
+start mandatory leaves the optimum at **4**.
 
 ## Optional uniqueness check
 
@@ -309,10 +305,12 @@ it makes the scheduling problem infeasible; its duration alone is not a malforme
 model. Repeated IDs in sequences retain the existing end/start equality semantics,
 including a zero-duration event sequenced with itself.
 
-Saved `solution` objects are output metadata, not requirements. A normal solve
-recomputes and validates its result. Importing a saved schedule with `--hint` or
-`--lock` separately validates the relevant event timeline against the current
-problem. Invalid input never authorizes overwriting the previous result.
+Saved `solution` metadata is not a model requirement. ORCAS automatically checks
+its `event_timeline` for use as a starting schedule, and recomputes and validates
+the new result. An unusable optional schedule is skipped; invalid problem
+requirements still stop the solve. Explicit `--lock` imports are validated as
+mandatory constraints. Invalid model input never authorizes overwriting the
+previous result.
 
 ## Updates and source exports
 
