@@ -13,6 +13,7 @@
 /native_runtime/
 /ORCAS.zip
 /ORCAS-snapshot.zip
+/ORCAS-source.tar.gz
 __pycache__/
 .pytest_cache/
 /.venv/

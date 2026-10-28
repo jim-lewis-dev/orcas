@@ -5,11 +5,38 @@ with Python 3.12. Ubuntu 22.04 with Python 3.10 is also an intended target, but
 needs a separate fresh-computer verification. Keep the project in a path
 without spaces, such as `~/projects/orcas`.
 
-## New computer: copy and paste this
+## Create the source archive
 
-Download the **complete `ORCAS-source.tar.gz`** into `~/Downloads`. With Python 3
-available (standard on Ubuntu), paste this entire block into a terminal. You can
-start in any directory; `~/projects/orcas` does not need to exist:
+Run this in your existing Git checkout:
+
+```bash
+cd "$HOME/projects/orcas" &&
+python3 export.py --source
+```
+
+The result is `ORCAS-source.tar.gz` in the checkout. It contains the current
+working contents of Git-tracked source files, including local edits and newly
+staged files. It omits unrelated untracked files. If you authored a new source
+file, add that specific file to Git before exporting it. The exporter itself
+never stages or commits files.
+
+Stage intended deletions before exporting. A tracked file missing from the
+working tree stops the export; so does an included symlink or Git submodule.
+An unsuccessful export leaves the previous archive intact.
+
+The archive has one top-level `orcas/` directory and preserves executable
+permissions. It excludes Git history, snapshot metadata, build outputs, Python
+environments, archives, and the downloaded OR-Tools tree. Use
+`python3 export.py --source -o PATH.tar.gz` for a different output location.
+Export from the main Git checkout; an extracted source archive alone is not a
+Git repository.
+
+## Install on another computer
+
+Copy the **complete `ORCAS-source.tar.gz`** into `~/Downloads` on the other
+computer. With Python 3 available (standard on Ubuntu), paste this entire block
+into a terminal there. You can start in any directory; `~/projects/orcas` does
+not need to exist:
 
 ```bash
 mkdir -p "$HOME/projects" &&
@@ -33,6 +60,26 @@ This same block repairs a newly created directory that contains only a few
 partially extracted installer files. It does not require deleting that directory.
 For an existing checkout with local source edits, use the update procedure in
 the README instead of extracting over it.
+
+## Install from Git after publication
+
+Once the repository is published, use its actual clone URL in place of
+`REPOSITORY_URL` below. The URL has not been set in these instructions yet.
+This replaces source export, transfer and extraction:
+
+```bash
+mkdir -p "$HOME/projects" &&
+git clone REPOSITORY_URL "$HOME/projects/orcas" &&
+cd "$HOME/projects/orcas" &&
+./install.py
+```
+
+Git must be installed before running `git clone`. The destination directory must
+be new or empty. Keep an existing source-archive installation until any authored
+models and results have been copied to the new checkout. A clone includes Git
+history and supports the existing update procedure; a source archive does not.
+Both installation methods use the same installer and need internet access for
+dependencies on a fresh computer.
 
 ## What the installer does
 
@@ -77,9 +124,9 @@ computer.
 
 | File | Purpose |
 |---|---|
-| `ORCAS-source.tar.gz` | Complete source for a new installation. Extract the entire archive using the block above. |
+| `ORCAS-source.tar.gz` | Created by `python3 export.py --source` for a new installation. Extract the entire archive using the block above. |
 | `ORCAS.zip` | Changed files for an existing Git checkout, applied by `update.py`. It is not a complete installation. |
-| `ORCAS-snapshot.zip` | Project export for review, including source and project context. It is not the installer update package. |
+| `ORCAS-snapshot.zip` | Created by `python3 export.py` for review, including source and Git/environment context. It is not the installer update package. |
 
 The source archive does not include Git history. `update.py` requires an existing
 Git repository; extracting a source archive does not create one.

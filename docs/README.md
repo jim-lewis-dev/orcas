@@ -6,6 +6,7 @@ validation, results, hints, locks, uniqueness, and the event/resource model.
 | Guide | Contents |
 |---|---|
 | [Installation](install.md) | One-command setup, pinned dependencies, build options and troubleshooting |
+| [Remote execution plan](remote_execution_plan.md) | Proposed milestones for remote solves, priorities, pause/resume and live results |
 | [Echo language reference](echo_design.txt) | Every supported authoring statement and its scheduling semantics |
 | [Echo example catalog](echo_examples.md) | Runnable examples and what each demonstrates |
 | [WAVE guide](wave_design.md) | Independent experiments, combinations, event alternatives, study fields and result interpretation |

@@ -17,9 +17,16 @@ processing, mission scheduling, logical prerequisites, and grid planning.
 
 ## Install and run
 
-On Ubuntu 24.04 on an Intel/AMD 64-bit computer, download the **complete
-`ORCAS-source.tar.gz`** to `~/Downloads`. Then copy this entire block into a
-terminal, from any directory:
+To install on another Ubuntu 24.04 Intel/AMD 64-bit computer, create the source
+archive from your existing Git checkout:
+
+```bash
+cd "$HOME/projects/orcas" &&
+python3 export.py --source
+```
+
+This creates `ORCAS-source.tar.gz` in that checkout. Copy it to `~/Downloads`
+on the other computer, then run this entire block there from any directory:
 
 ```bash
 mkdir -p "$HOME/projects" &&
@@ -33,6 +40,10 @@ The archive contains an `orcas/` directory, so extraction creates
 or a few named files. This block also repairs a directory containing only those
 partially extracted installer files. Do not use it to overwrite an existing
 checkout with local source edits; use the update procedure below for that.
+
+Once a GitHub repository is published, cloning it will replace the export/copy/
+extract steps; the same `./install.py` command will build and test the checkout.
+See [installation from Git](docs/install.md#install-from-git-after-publication).
 
 If you already have the complete source tree and are retrying an interrupted
 installation, run `cd ~/projects/orcas && ./install.py`. There is no need to
@@ -319,6 +330,21 @@ previous result.
 complete installation. A source-archive installation does not include Git
 history; the updater requires an existing Git repository.
 
+Create the installation archive yourself from the main checkout:
+
+```bash
+python3 export.py --source
+```
+
+It exports current contents of Git-tracked source files, including local edits
+and newly staged files. Untracked files are omitted; deliberately add any new
+source files you want included before exporting. The command does not stage or
+commit anything. It preserves executable permissions and excludes Git history,
+review metadata, build outputs, native dependencies, environments and other
+archives. Use `python3 export.py --source -o PATH.tar.gz` to choose its location.
+The destination computer downloads and builds its own dependencies through
+`install.py`; copying an existing native build is unnecessary.
+
 An update ZIP includes changed source and documentation. Download it as
 `~/Downloads/ORCAS.zip`, then run from your Git checkout:
 
@@ -343,6 +369,10 @@ examples, and Git/environment context in `project-state.json`. It includes
 uncommitted source work but excludes build outputs, archives, and the OR-Tools
 tree. Native dependencies are installed separately; they are not part of a
 source update. Use `python3 export.py -o PATH` to choose another output.
+
+The [remote execution plan](docs/remote_execution_plan.md) describes the proposed
+order for adding remote solving, an in-memory queue, and priority-based pause/
+resume. These network features are not implemented yet.
 
 ## Echo: readable problem definitions
 
