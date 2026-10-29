@@ -10,24 +10,26 @@ library is bundled into ORCAS.
 
 ## Prepare both computers
 
-Both need the updated ORCAS source and a working installation. Apply `ORCAS.zip`
+Update both the client on Custard and the worker on Dibbles: the new client
+requires the updated worker's progress fields. Both need a working ORCAS
+installation. Apply `ORCAS.zip`
 with `python3 update.py` in the main Git checkout. If Dibbles was installed from
 a source archive, it has no Git history and cannot use that updater directly.
 Create a new archive with `python3 export.py --source` in the updated checkout,
 then copy it to `~/Downloads` on Dibbles. Stop the old worker before updating.
-This update changes the native executable, so rebuild after extraction:
+This update changes Python code and documentation; an existing current
+installation needs no native rebuild or dependency reinstall. Extract it:
 
 ```bash
-tar -xzf "$HOME/Downloads/ORCAS-source.tar.gz" -C "$HOME/projects" &&
-cd "$HOME/projects/orcas" &&
-make -j2
+tar -xzf "$HOME/Downloads/ORCAS-source.tar.gz" -C "$HOME/projects"
 ```
 
-This reuses the existing native dependencies. Preserve local source edits before
-extracting over an installation. For a fresh computer, follow the
+Restart the worker with the updated source using the command below. Preserve
+local source edits before extracting over an installation. For a fresh computer, follow the
 [source installation instructions](install.md) instead.
 
-Install the optional messaging dependency in each ORCAS environment:
+For a first remote setup, install the optional messaging dependency in each
+ORCAS environment:
 
 ```bash
 cd "$HOME/projects/orcas" &&
@@ -65,13 +67,19 @@ acceptance, then waits for the result. Expect `optimal: utility 26` and a saved
 .venv/bin/python sonar.py build/remote-camera.json
 ```
 
+While waiting, the client prints state changes it observes, such as `queued`,
+`running` and `succeeded`. It also prints `Phase: Solving` or
+`Phase: Checking uniqueness` when those phases are observed. A short job can
+finish between polls; the client does not invent a `running` message afterward.
+`status` and `list` also show the current phase and primary-answer availability.
+
 This mission schedules preparation, cooling, capture and downlink events under
 battery, camera and image-buffer constraints. At most two capture/downlink
 pairs fit its occurrence limits, and each pair is worth 13. A feasible two-pair
 schedule attains 26. Different optimal event starts are valid.
 
 The client input stays unchanged when a separate output path is used. Only a
-successful, checked result replaces the output, atomically; an output edited
+checked result replaces the output, atomically; an output edited
 while waiting is preserved. Raw JSON input is forwarded without re-encoding
 its numeric tokens or discarding duplicate keys before ORCAS validates it.
 
@@ -105,6 +113,10 @@ same utility. The camera example returns optimal utility **26** and
 `solution.uniqueness.alternative_event_timeline` contains another checked
 schedule worth 26.
 
+The check fixes the proven utility and excludes the primary event/start
+assignment. It clears solver hints because that assignment is excluded;
+forwarding it has no demonstrated speed benefit.
+
 | Result | Meaning |
 |---|---|
 | `unique` | ORCAS proved that no different event schedule attains the optimum. |
@@ -113,11 +125,20 @@ schedule worth 26.
 | `not_checked` | The primary solve did not prove optimality, so uniqueness was not checked. |
 | `error` | The analysis failed; this does not invalidate the saved primary schedule. |
 
-The uniqueness check has no time limit and can be paused with its job. The remote
-result becomes available after the check finishes. This does not expose a live
-candidate while solving or paused. The local executable also accepts
+The uniqueness check has no time limit and can be paused with its job. `solve`
+waits for its completed report. A separate `result --primary` request can retrieve
+the completed, validated primary answer while the check runs or is paused;
+see below. No improving candidates are exposed during the main search.
+The local executable also accepts
 `--uniqueness`; local `--uniqueness-time-limit S` remains available for a bounded
 check. Choose one of those local options.
+
+Open the completed JSON with the same Sonar command. For `multiple`, it compares
+the event schedules in aligned primary and alternative panels: shared starts
+are gray, primary-only starts orange, and alternative-only starts teal. The
+utility plot overlays both schedules and checks that both recomputed totals
+equal the saved optimum. The resource plot is explicitly primary-only.
+Other uniqueness outcomes keep the existing plots.
 
 ## Retrieve a result later
 
@@ -143,11 +164,40 @@ number, with or without leading zeros. For job 1:
 `status camera_mission_example-00001` addresses that same job. If other jobs were
 submitted first, use the number shown by `list` instead of 1.
 
-`result` exits 2 while work is queued, running, paused or cancelling and leaves
-the output unchanged.
-After successful completion it exits 0 and saves the answer. A failed or
-cancelled solve exits 1 and does not save an answer. Failed attempts never
-return an old embedded solution as if this run succeeded.
+Ordinary `result` retrieves only a completed result. It exits 2 while work is
+queued, running, paused or cancelling and leaves the output unchanged. After
+successful completion it exits 0 and saves the answer. A failed or cancelled
+solve exits 1 and does not save an answer.
+
+To reattach and wait for that complete result, including requested uniqueness:
+
+```bash
+.venv/bin/python remote.py result 1 --wait \
+  --server nats://dibbles.local:4222 -o build/remote-camera.json
+```
+
+This prints observed state and phase changes just like `solve`. Ctrl-C stops
+waiting without cancelling the job.
+
+To save the completed primary answer before uniqueness finishes:
+
+```bash
+.venv/bin/python remote.py result 1 --primary \
+  --server nats://dibbles.local:4222 -o build/camera-primary.json
+```
+
+Add `--wait` to that command to wait until the primary is available. Without
+`--wait`, an unfinished job with no primary yet exits 2 and leaves the output
+unchanged. The primary is the answer saved after the main search and independent
+validation, not a snapshot of a search still improving its answer. It can be
+retrieved after uniqueness is paused, cancelled or fails; the client still
+reports the actual job state. Successfully saving it exits 0. If the job ends
+without a validated primary, the request exits 1.
+
+When the complete result is already available, `--primary` returns that result
+with its uniqueness report. A primary saved before the report is available has
+no uniqueness claim; retrieve the complete result later to obtain the report.
+Neither retrieval mode returns an old embedded solution as this run's answer.
 
 `cancel 1` cancels job 1, including a queued or paused job.
 `forget 1` releases its terminal record and result; cancel or finish
@@ -178,6 +228,8 @@ For job 1, these commands control its progress:
 | `remote.py priority 1 20` | Change its priority to 20 and reconsider which eligible job should run. |
 | `remote.py cancel 1` | Cancel it, including a queued or paused job. |
 | `remote.py result 1 -o build/answer.json` | Retrieve its successful final result. |
+| `remote.py result 1 --wait -o build/answer.json` | Reattach and wait for the final result. |
+| `remote.py result 1 --primary -o build/primary.json` | Retrieve its completed primary answer; add `--wait` to wait for it. |
 | `remote.py forget 1` | Release its terminal record and retained result. |
 
 Run each command with `.venv/bin/python`. `list` shows all retained jobs in a
@@ -193,9 +245,10 @@ work finishes, is paused, is cancelled, or loses priority.
 
 A waiting job has no solver process until first selected. Once started, pausing
 keeps that same process and its internal search state in RAM. Resume continues
-that search. It does not create a saved candidate or checkpoint, and `result`
-does not provide a partial answer while a job is paused. Submitting an embedded
-solution starts a new search with that candidate; it is a separate operation.
+that search. Pausing does not create a saved candidate or checkpoint. If the
+primary solve already finished, `result --primary` can retrieve that answer
+while uniqueness remains paused. Submitting an embedded solution starts a new
+search with that candidate; it is a separate operation.
 
 The worker retains at most 16 jobs by default (`--max-jobs` changes this).
 Queued, running, paused and terminal jobs all count toward this limit. When
@@ -240,8 +293,9 @@ session, so check `list` after a restart. The client detects a restart between
 connecting and acting rather than applying that request to the new session.
 
 Closing a client leaves accepted jobs running. Stopping the worker loses
-unfinished searches and retained results. Current adapters return answers
-after solving; this interface does not expose live candidates.
+unfinished searches and retained results, including completed primary answers
+not yet retrieved. This interface does not expose improving candidates during
+the main search.
 
 ## Connection checks and limits
 

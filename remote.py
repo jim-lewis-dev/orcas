@@ -212,6 +212,20 @@ def validate_job(job):
     settings = job.get("settings", {})
     if not isinstance(settings, dict) or ("uniqueness" in settings and type(settings["uniqueness"]) is not bool):
         raise RemoteError("Worker returned invalid job settings")
+    if ("phase" not in job or job["phase"] not in (None, "solving", "uniqueness")
+            or type(job.get("primary_available")) is not bool):
+        raise RemoteError("Worker returned invalid progress metadata; update both client and worker")
+    if (job["state"] in TERMINAL and job["phase"] is not None
+            or job["state"] == "succeeded" and not job["primary_available"]
+            or job["phase"] == "uniqueness" and (
+                not job["primary_available"] or not settings.get("uniqueness", False)
+                or job.get("outcome") != "optimal")
+            or job["primary_available"] and (
+                type(job.get("objective")) is not int
+                or job.get("outcome") not in ("optimal", "feasible")
+                or job["phase"] == "solving")
+            or "uniqueness" in job and not job["primary_available"]):
+        raise RemoteError("Worker returned inconsistent progress metadata")
 
 
 def matches_selector(job, selector):
@@ -326,14 +340,59 @@ def state_label(job):
     return job["state"]
 
 
+def phase_label(job):
+    if job["phase"] == "uniqueness" and "uniqueness" in job:
+        return "Uniqueness report ready"
+    return {"solving": "Solving", "uniqueness": "Checking uniqueness"}.get(job["phase"])
+
+
+class Progress:
+    """Print observed changes without inventing states between polls."""
+
+    def __init__(self):
+        self.name = None
+        self.state = None
+        self.phase = None
+
+    def show(self, reply):
+        job = reply["job"]
+        if self.name is None:
+            self.name = job["name"]
+            print(f"Job: {self.name}", flush=True)
+        label = state_label(job)
+        if label != self.state:
+            print(f"State: {label}", flush=True)
+            self.state = label
+        label = phase_label(job)
+        if label != self.phase:
+            if label is not None:
+                print(f"Phase: {label}", flush=True)
+            self.phase = label
+
+
+def show_failure(job):
+    if job["state"] == "failed":
+        print(str(job.get("message") or "Solve failed").strip(), file=sys.stderr)
+        diagnostics = job.get("stderr") or job.get("stdout")
+        if diagnostics:
+            print(str(diagnostics).strip(), file=sys.stderr)
+
+
+def show_timing(job):
+    values = [f"{label}: {job[field]:.3f} s" for field, label in
+              (("active_seconds", "Active"), ("elapsed_seconds", "Elapsed")) if field in job]
+    if values:
+        print("; ".join(values))
+
+
 def show_job(reply, details=False):
     job = reply["job"]
-    print(f"Job: {job['name']}", flush=True)
-    print(f"State: {state_label(job)}", flush=True)
+    Progress().show(reply)
     if details:
         print(f"Number: {job['number']:05d}")
         print(f"Priority: {job['priority']}")
         print(f"Backend: {job['backend']}")
+        print("Primary: " + ("available" if job["primary_available"] else "not available"))
         for field, label in (("active_seconds", "Active"), ("elapsed_seconds", "Elapsed")):
             if field in job:
                 print(f"{label}: {job[field]:.3f} s")
@@ -343,19 +402,17 @@ def show_job(reply, details=False):
             print(f"Utility: {job['objective']}")
         if "uniqueness" in job:
             print(f"Uniqueness: {job['uniqueness']}")
-    if job["state"] == "failed":
-        print(str(job.get("message") or "Solve failed").strip(), file=sys.stderr)
-        diagnostics = job.get("stderr") or job.get("stdout")
-        if diagnostics:
-            print(str(diagnostics).strip(), file=sys.stderr)
+    show_failure(job)
 
 
 def show_list(jobs):
     if not jobs:
         print("No jobs.")
         return
-    rows = [("ID", "JOB", "STATE", "PRIORITY", "UTILITY", "UNIQUENESS")]
-    rows += [(f"{job['number']:05d}", job["name"], state_label(job), str(job["priority"]),
+    rows = [("ID", "JOB", "STATE", "PRIORITY", "PRIMARY", "UTILITY", "UNIQUENESS")]
+    rows += [(f"{job['number']:05d}", job["name"],
+              state_label(job) + (f" / {job['phase']}" if job["phase"] else ""),
+              str(job["priority"]), "yes" if job["primary_available"] else "-",
               str(job.get("objective", "-")), job.get("uniqueness", "-")) for job in jobs]
     widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))]
     for row in rows:
@@ -381,33 +438,88 @@ def show_control(command, reply):
             print(f"{name}: {job['state']}.")
 
 
-def finish(reply, output, require_uniqueness=False):
-    show_job(reply)
-    state = reply.get("job", {}).get("state")
-    if state == "succeeded":
-        text = reply.get("problem_json")
-        if not isinstance(text, str):
+def result_kind(reply, primary=False):
+    job = reply["job"]
+    has_result = "problem_json" in reply
+    kind = reply.get("result_kind")
+    if not has_result:
+        if "result_kind" in reply:
+            raise RemoteError("Worker returned a result kind without the solved problem")
+        if job["state"] == "succeeded" or primary and job["primary_available"]:
             raise RemoteError("Worker omitted the solved problem")
+        return None
+    if (not isinstance(reply["problem_json"], str)
+            or kind not in ("primary", "final")
+            or not job["primary_available"]
+            or kind == "final" and job["state"] != "succeeded"
+            or kind == "primary" and (
+                not primary or job["state"] == "succeeded"
+                or not job.get("settings", {}).get("uniqueness", False)
+                or job["outcome"] != "optimal")):
+        raise RemoteError("Worker returned an invalid result kind for the requested stage")
+    return kind
+
+
+def finish(reply, output, require_uniqueness=False, primary=False, progress=None):
+    (progress or Progress()).show(reply)
+    job = reply["job"]
+    state = job["state"]
+    show_failure(job)
+    kind = result_kind(reply, primary)
+    if kind is not None:
+        text = reply["problem_json"]
         result = decode(text)
         solution = result.get("solution", {}) if isinstance(result, dict) else {}
         if (not isinstance(solution, dict)
                 or solution.get("status") not in {"optimal", "feasible"}
-                or type(solution.get("objective")) is not int):
+                or type(solution.get("objective")) is not int
+                or solution["objective"] != job["objective"]
+                or solution["status"] != job["outcome"]):
             raise RemoteError("Worker returned invalid solution metadata")
         uniqueness = solution.get("uniqueness")
-        if ("uniqueness" in solution or require_uniqueness or "uniqueness" in reply["job"]
-                or reply["job"].get("settings", {}).get("uniqueness", False)):
+        if ("uniqueness" in solution or "uniqueness" in job
+                or kind == "final" and (require_uniqueness or job.get("settings", {}).get("uniqueness", False))):
             if (not isinstance(uniqueness, dict) or not isinstance(uniqueness.get("status"), str)
                     or uniqueness["status"] not in UNIQUENESS
-                    or "uniqueness" in reply["job"] and uniqueness["status"] != reply["job"]["uniqueness"]):
+                    or "uniqueness" in job and uniqueness["status"] != job["uniqueness"]):
                 raise RemoteError("Worker returned invalid or missing uniqueness metadata")
         output.save(text)
+        if kind == "primary":
+            print("Result: completed primary answer")
         print(f"{solution['status']}: utility {solution['objective']}")
         if uniqueness is not None:
             print(f"Uniqueness: {uniqueness['status']}")
+        elif kind == "primary":
+            if job["phase"] == "uniqueness":
+                print("Uniqueness: pending")
+            elif state in {"cancelled", "failed"} and job.get("settings", {}).get("uniqueness", False):
+                print("Uniqueness: unfinished")
+        show_timing(job)
         print(f"Saved: {output.path}")
         return 0
+    if job["primary_available"]:
+        print("Completed primary answer retained. Retrieve it with "
+              f"remote.py result {job['number']} --primary -o FILE (with the same connection options).")
+    show_timing(job)
     return 1 if state in TERMINAL else 2
+
+
+def wait_for_result(messenger, args, instance, job_id, output, progress, initial=None,
+                    primary=False, require_uniqueness=False):
+    payload = {"op": "result", "instance": instance, "job_id": job_id}
+    if primary:
+        payload["primary"] = True
+    reply = initial
+    while True:
+        if reply is None:
+            reply = request(messenger, args, payload)
+        progress.show(reply)
+        kind = result_kind(reply, primary)
+        if reply["job"]["state"] in TERMINAL or kind is not None:
+            return finish(reply, output, require_uniqueness=require_uniqueness,
+                          primary=primary, progress=progress)
+        time.sleep(0.25)
+        reply = None
 
 
 def run_client(args):
@@ -457,21 +569,27 @@ def run_client(args):
                     raise
                 pending_submission = False
                 accepted_name = accepted["job"]["name"]
-                show_job(accepted)
+                progress = Progress()
+                progress.show(accepted)
                 print(f"Accepted by {args.worker}.", flush=True)
                 if args.command == "submit":
                     return 0
-                while True:
-                    reply = request(messenger, args, {"op": "result", "instance": instance, "job_id": job_id})
-                    if reply.get("job", {}).get("state") in TERMINAL:
-                        return finish(reply, output, require_uniqueness=args.uniqueness)
-                    time.sleep(0.25)
+                return wait_for_result(messenger, args, instance, job_id, output, progress,
+                                       require_uniqueness=args.uniqueness)
             payload = {"op": args.command, "instance": instance, "job": selector}
             if args.command == "priority":
                 payload["priority"] = args.priority
+            if args.command == "result" and args.primary:
+                payload["primary"] = True
             reply = request(messenger, args, payload)
             if args.command == "result":
-                return finish(reply, output)
+                accepted_name = reply["job"]["name"]
+                if args.wait:
+                    # Resolve the public selector once. Internal identity and the
+                    # worker instance keep later polls tied to this exact job.
+                    return wait_for_result(messenger, args, instance, reply["job"]["job_id"],
+                                           output, Progress(), initial=reply, primary=args.primary)
+                return finish(reply, output, primary=args.primary)
             if args.command == "status":
                 show_job(reply, details=True)
             else:
@@ -563,6 +681,11 @@ def parser():
                 part.add_argument("priority", type=nonnegative, help="new priority; higher values run first")
         if command in {"solve", "result"}:
             part.add_argument("-o", "--output", type=Path, required=True, help="save the solved problem here")
+        if command == "result":
+            part.add_argument("--wait", action="store_true",
+                              help="wait for this existing job; does not submit another solve")
+            part.add_argument("--primary", action="store_true",
+                              help="retrieve the completed primary answer before uniqueness finishes")
     return result
 
 

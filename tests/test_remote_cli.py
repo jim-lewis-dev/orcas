@@ -52,16 +52,28 @@ class RemoteClientTests(unittest.TestCase):
             reply["job"] = {"job_id": request.get("job_id", JOB_ID), "state": state, "backend": "cp_sat",
                             "name": f"{Path(filename).stem}-00001", "number": 1, "filename": filename,
                             "priority": request.get("priority", 0), "held": False, "pid": None,
+                            "phase": "solving" if state in {"running", "paused", "cancelling"} else None,
+                            "primary_available": state == "succeeded",
                             "active_seconds": 0.125, "elapsed_seconds": 0.5}
+            if state == "succeeded":
+                reply["job"].update(outcome="optimal", objective=26)
         else:
             reply.update(retained_jobs=1, max_jobs=16, active_job=JOB_ID)
         if text is not None:
             reply["problem_json"] = text
+            reply["result_kind"] = "final" if state == "succeeded" else "primary"
         return reply
 
     @staticmethod
     def solved():
         return '{"simulation_duration":2,"solution":{"status":"optimal","objective":26}}\n'
+
+    @classmethod
+    def primary_reply(cls, request, state="running", text=None, include_result=True):
+        reply = cls.reply(request, state, text=(text or cls.solved()) if include_result else None)
+        reply["job"].update(primary_available=True, phase=None if state in remote.TERMINAL else "uniqueness",
+                            settings={"uniqueness": True}, outcome="optimal", objective=26)
+        return reply
 
     def run_client(self, args, respond, auto_ping=True):
         def responder(request):
@@ -198,8 +210,8 @@ class RemoteClientTests(unittest.TestCase):
         self.assertEqual(code, 0, self.stderr.getvalue())
         self.assertEqual(messenger.requests, [{"op": "ping"}, {"op": "list", "instance": INSTANCE}])
         output = self.stdout.getvalue()
-        self.assertRegex(output, r"ID\s+JOB\s+STATE\s+PRIORITY\s+UTILITY\s+UNIQUENESS")
-        self.assertRegex(output, r"00001\s+source-00001\s+succeeded\s+0\s+26\s+multiple")
+        self.assertRegex(output, r"ID\s+JOB\s+STATE\s+PRIORITY\s+PRIMARY\s+UTILITY\s+UNIQUENESS")
+        self.assertRegex(output, r"00001\s+source-00001\s+succeeded\s+0\s+yes\s+26\s+multiple")
         self.assertIn("paused (held)", output)
         self.assertNotIn(INSTANCE, output)
         self.assertNotIn(JOB_ID, output)
@@ -258,6 +270,302 @@ class RemoteClientTests(unittest.TestCase):
                          ["ping", "submit", "result", "result", "result", "result"])
         self.assertEqual(self.output.read_text(), self.solved())
         self.assertIn("State: queued", self.stdout.getvalue())
+
+    def test_progress_shows_only_observed_state_held_and_phase_changes(self):
+        stages = iter((
+            ("queued", False, False), ("running", False, False), ("running", False, False),
+            ("running", True, False), ("running", True, False),
+            ("paused", True, False), ("paused", True, False),
+            ("paused", False, False), ("running", False, False),
+            ("running", False, True), ("running", False, True),
+            ("paused", True, True), ("running", False, True), ("succeeded", False, True)))
+        saved = json.loads(self.solved())
+        saved["solution"]["uniqueness"] = {"status": "multiple"}
+
+        def respond(request):
+            if request["op"] == "submit":
+                return self.reply(request, "queued")
+            state, held, primary = next(stages)
+            reply = (self.primary_reply(request, state, include_result=state == "succeeded",
+                                        text=json.dumps(saved)) if primary else self.reply(request, state))
+            reply["job"]["held"] = held
+            return reply
+
+        with patch.object(remote.time, "sleep"):
+            code, _ = self.run_client(["solve", str(self.source), "--uniqueness", "-o", str(self.output)], respond)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        lines = self.stdout.getvalue().splitlines()
+        self.assertEqual(lines.count("Job: source-00001"), 1)
+        self.assertEqual([line for line in lines if line.startswith("State:")], [
+            "State: queued", "State: running", "State: pausing", "State: paused (held)",
+            "State: paused", "State: running", "State: paused (held)", "State: running", "State: succeeded"])
+        self.assertEqual([line for line in lines if line.startswith("Phase:")],
+                         ["Phase: Solving", "Phase: Checking uniqueness"])
+        self.assertIn("Active: 0.125 s; Elapsed: 0.500 s", lines)
+
+    def test_fast_solve_does_not_invent_running_or_uniqueness_progress(self):
+        code, _ = self.run_client(
+            ["solve", str(self.source), "-o", str(self.output)],
+            lambda request: self.reply(request, "queued" if request["op"] == "submit" else "succeeded",
+                                       self.solved() if request["op"] == "result" else None))
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        lines = self.stdout.getvalue().splitlines()
+        self.assertEqual(lines.count("Job: source-00001"), 1)
+        self.assertEqual([line for line in lines if line.startswith("State:")],
+                         ["State: queued", "State: succeeded"])
+        self.assertNotIn("Phase:", self.stdout.getvalue())
+
+    def test_result_wait_resolves_selector_once_and_binds_internal_identity(self):
+        states = iter(("queued", "running", "succeeded"))
+
+        def respond(request):
+            state = next(states)
+            return self.reply(request, state, self.solved() if state == "succeeded" else None)
+
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(["result", "00001", "--wait", "-o", str(self.output)], respond)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertEqual(messenger.requests, [{"op": "ping"},
+            {"op": "result", "instance": INSTANCE, "job": "00001"},
+            {"op": "result", "instance": INSTANCE, "job_id": JOB_ID},
+            {"op": "result", "instance": INSTANCE, "job_id": JOB_ID}])
+        self.assertEqual(self.stdout.getvalue().count("Job: source-00001"), 1)
+        self.assertEqual(self.output.read_text(), self.solved())
+
+    def test_result_wait_already_finished_uses_one_result_request(self):
+        code, messenger = self.run_client(
+            ["result", JOB, "--wait", "-o", str(self.output)],
+            lambda request: self.reply(request, text=self.solved()))
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertEqual([request["op"] for request in messenger.requests], ["ping", "result"])
+
+    def test_default_result_waits_for_uniqueness_and_primary_wait_stops_at_primary(self):
+        saved = json.loads(self.solved())
+        saved["solution"]["uniqueness"] = {"status": "multiple"}
+        for primary in (False, True):
+            stages = iter(("solving", "uniqueness", "final"))
+
+            def respond(request):
+                stage = next(stages)
+                if stage == "solving":
+                    return self.reply(request, "running")
+                if stage == "uniqueness":
+                    return self.primary_reply(request, include_result=primary)
+                return self.primary_reply(request, "succeeded", json.dumps(saved))
+
+            self.stdout.seek(0)
+            self.stdout.truncate()
+            self.output.write_bytes(b"previous answer\n")
+            with self.subTest(primary=primary), patch.object(remote.time, "sleep"):
+                code, messenger = self.run_client(
+                    ["result", "1", "--wait", "-o", str(self.output)] + (["--primary"] if primary else []), respond)
+                self.assertEqual(code, 0, self.stderr.getvalue())
+                self.assertEqual(len(messenger.requests), 3 if primary else 4)
+                self.assertEqual(messenger.requests[1]["job"], "1")
+                for request in messenger.requests[1:]:
+                    self.assertEqual(request.get("primary", False), primary)
+                    self.assertEqual(request["op"], "result")
+                self.assertIn("Uniqueness: pending" if primary else "Uniqueness: multiple", self.stdout.getvalue())
+                self.assertEqual(json.loads(self.output.read_text()), json.loads(self.solved()) if primary else saved)
+
+    def test_primary_retrieval_preserves_original_json_and_reports_pending_analysis(self):
+        text = self.solved().replace('"simulation_duration":2', '"simulation_duration":2,"exact":1.00000000000000000001')
+        for state in ("running", "paused", "cancelling"):
+            self.stdout.seek(0)
+            self.stdout.truncate()
+            with self.subTest(state=state):
+                code, messenger = self.run_client(
+                    ["result", "1", "--primary", "-o", str(self.output)],
+                    lambda request: self.primary_reply(request, state, text))
+                self.assertEqual(code, 0, self.stderr.getvalue())
+                self.assertIs(messenger.requests[-1]["primary"], True)
+                self.assertEqual(self.output.read_text(), text)
+                self.assertIn(f"State: {state}", self.stdout.getvalue())
+                self.assertIn("Result: completed primary answer", self.stdout.getvalue())
+                self.assertIn("Uniqueness: pending", self.stdout.getvalue())
+                self.assertNotIn("State: succeeded", self.stdout.getvalue())
+                self.assertNotIn("uniqueness", json.loads(self.output.read_text())["solution"])
+
+    def test_primary_survives_cancelled_or_failed_analysis_without_claiming_completion(self):
+        for state in ("cancelled", "failed"):
+            self.stdout.seek(0)
+            self.stdout.truncate()
+            with self.subTest(state=state):
+                code, _ = self.run_client(
+                    ["result", JOB, "--primary", "-o", str(self.output)],
+                    lambda request: self.primary_reply(request, state))
+                self.assertEqual(code, 0, self.stderr.getvalue())
+                self.assertEqual(self.output.read_text(), self.solved())
+                self.assertIn(f"State: {state}", self.stdout.getvalue())
+                self.assertIn("Uniqueness: unfinished", self.stdout.getvalue())
+                self.assertNotIn("pending", self.stdout.getvalue())
+                self.assertNotIn("State: succeeded", self.stdout.getvalue())
+
+    def test_default_result_never_saves_retained_primary_from_unfinished_or_failed_job(self):
+        for state in ("running", "paused", "cancelled", "failed"):
+            with self.subTest(state=state):
+                code, _ = self.run_client(
+                    ["result", JOB, "-o", str(self.output)],
+                    lambda request: self.primary_reply(request, state, include_result=False))
+                self.assertEqual(code, 1 if state in remote.TERMINAL else 2)
+                self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+                self.assertIn("Completed primary answer retained", self.stdout.getvalue())
+                self.assertIn("remote.py result 1 --primary", self.stdout.getvalue())
+
+    def test_primary_request_uses_completed_uniqueness_report_if_already_available(self):
+        saved = json.loads(self.solved())
+        saved["solution"]["uniqueness"] = {"status": "unique"}
+        for state in ("running", "succeeded"):
+            self.stdout.seek(0)
+            self.stdout.truncate()
+
+            def respond(request):
+                reply = self.primary_reply(request, state, json.dumps(saved))
+                reply["job"]["uniqueness"] = "unique"
+                return reply
+
+            with self.subTest(state=state):
+                code, _ = self.run_client(["result", JOB, "--primary", "-o", str(self.output)], respond)
+                self.assertEqual(code, 0, self.stderr.getvalue())
+                self.assertIn("Uniqueness: unique", self.stdout.getvalue())
+                self.assertNotIn("pending", self.stdout.getvalue())
+                self.assertNotIn("Checking uniqueness", self.stdout.getvalue())
+                self.assertEqual(json.loads(self.output.read_text()), saved)
+                if state == "succeeded":
+                    self.assertNotIn("completed primary answer", self.stdout.getvalue())
+                else:
+                    self.assertIn("Phase: Uniqueness report ready", self.stdout.getvalue())
+
+    def test_wait_reports_completed_analysis_when_publication_precedes_process_exit(self):
+        report = json.loads(self.solved())
+        report["solution"]["uniqueness"] = {"status": "multiple"}
+        states = iter(("pending", "ready", "ready", "succeeded"))
+
+        def respond(request):
+            state = next(states)
+            reply = self.primary_reply(request, "succeeded" if state == "succeeded" else "running",
+                                       json.dumps(report), include_result=state == "succeeded")
+            if state != "pending":
+                reply["job"]["uniqueness"] = "multiple"
+            return reply
+
+        with patch.object(remote.time, "sleep"):
+            code, _ = self.run_client(["result", "1", "--wait", "-o", str(self.output)], respond)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertEqual([line for line in self.stdout.getvalue().splitlines() if line.startswith("Phase:")],
+                         ["Phase: Checking uniqueness", "Phase: Uniqueness report ready"])
+
+    def test_missing_or_wrong_result_stage_and_metadata_preserve_output(self):
+        request = {"op": "result"}
+        invalid = []
+        for changes in ({"result_kind": None}, {"result_kind": "invented"}, {"result_kind": "final"},
+                        {"problem_json": None}):
+            invalid.append(dict(self.primary_reply(request), **changes))
+        missing = self.primary_reply(request)
+        del missing["result_kind"]
+        invalid.append(missing)
+        missing = self.primary_reply(request, include_result=False)
+        invalid.append(missing)
+        invalid.append(dict(missing, result_kind="primary"))
+        invalid.append(dict(self.reply(request, text=self.solved()), result_kind="primary"))
+        invalid.append(self.reply(request))
+        for metadata in ({"objective": 27}, {"outcome": "feasible"}, {"settings": {}}, {"uniqueness": "multiple"}):
+            reply = self.primary_reply(request)
+            reply["job"].update(metadata)
+            invalid.append(reply)
+        for reply in invalid:
+            with self.subTest(reply=reply):
+                code, _ = self.run_client(["result", JOB, "--primary", "-o", str(self.output)], lambda _: reply)
+                self.assertEqual(code, 1)
+                self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+                self.assertNotIn("Traceback", self.stderr.getvalue())
+        code, _ = self.run_client(["result", JOB, "-o", str(self.output)], self.primary_reply)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+
+    def test_primary_request_after_success_still_requires_requested_uniqueness_report(self):
+        code, _ = self.run_client(
+            ["result", JOB, "--primary", "-o", str(self.output)],
+            lambda request: self.primary_reply(request, "succeeded"))
+        self.assertEqual(code, 1)
+        self.assertIn("missing uniqueness metadata", self.stderr.getvalue())
+        self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+
+    def test_final_feasible_answer_is_still_a_valid_completed_result(self):
+        text = self.solved().replace('"optimal"', '"feasible"')
+
+        def respond(request):
+            reply = self.reply(request, text=text)
+            reply["job"]["outcome"] = "feasible"
+            return reply
+
+        code, _ = self.run_client(["result", JOB, "--primary", "-o", str(self.output)], respond)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertEqual(self.output.read_text(), text)
+        self.assertIn("feasible: utility 26", self.stdout.getvalue())
+        self.assertNotIn("Result: completed primary answer", self.stdout.getvalue())
+
+    def test_status_and_list_identify_pending_primary_and_phase(self):
+        reply = self.primary_reply({"op": "status"}, "paused", include_result=False)
+        reply["job"]["held"] = True
+        code, _ = self.run_client(["status", JOB], lambda _: reply)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertIn("Phase: Checking uniqueness", self.stdout.getvalue())
+        self.assertIn("Primary: available", self.stdout.getvalue())
+        self.assertIn("Utility: 26", self.stdout.getvalue())
+        code, _ = self.run_client(["list"], lambda _: {"ok": True, "instance": INSTANCE, "jobs": [reply["job"]]})
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertRegex(self.stdout.getvalue(), r"paused \(held\) / uniqueness\s+0\s+yes\s+26")
+
+    def test_missing_or_inconsistent_progress_metadata_is_a_clean_error(self):
+        valid = self.primary_reply({"op": "status"}, include_result=False)
+        invalid = []
+        for field in ("phase", "primary_available"):
+            reply = {**valid, "job": dict(valid["job"])}
+            del reply["job"][field]
+            invalid.append(reply)
+        for changes in ({"phase": []}, {"phase": "invented"}, {"primary_available": 1},
+                        {"primary_available": False}, {"objective": True}, {"outcome": "feasible"},
+                        {"settings": {"uniqueness": False}}, {"state": "cancelled"}):
+            invalid.append({**valid, "job": {**valid["job"], **changes}})
+        for reply in invalid:
+            with self.subTest(reply=reply):
+                code, _ = self.run_client(["status", JOB], lambda _: reply)
+                self.assertEqual(code, 1)
+                self.assertNotIn("Traceback", self.stderr.getvalue())
+
+    def test_wait_rejects_restarted_or_replaced_job_without_saving(self):
+        for field in ("instance", "job_id"):
+            calls = 0
+
+            def respond(request):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return self.reply(request, "running")
+                reply = self.reply(request, text=self.solved())
+                if field == "instance":
+                    reply["instance"] = "b" * 32
+                else:
+                    reply["job"]["job_id"] = "e" * 32
+                return reply
+
+            with self.subTest(field=field), patch.object(remote.time, "sleep"):
+                code, messenger = self.run_client(["result", "1", "--wait", "-o", str(self.output)], respond)
+                self.assertEqual(code, 1)
+                self.assertEqual(messenger.requests[-1]["job_id"], JOB_ID)
+                self.assertEqual(messenger.requests[-1]["instance"], INSTANCE)
+                self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+
+    def test_interrupting_reattached_wait_keeps_job_and_prints_known_name(self):
+        with patch.object(remote.time, "sleep", side_effect=KeyboardInterrupt):
+            code, messenger = self.run_client(
+                ["result", "1", "--wait", "-o", str(self.output)],
+                lambda request: self.reply(request, "running"))
+        self.assertEqual(code, 130)
+        self.assertIn("source-00001 was not cancelled", self.stderr.getvalue())
+        self.assertEqual([request["op"] for request in messenger.requests], ["ping", "result"])
+        self.assertEqual(self.output.read_bytes(), b"previous answer\n")
 
     def test_uniqueness_is_requested_saved_and_displayed_plainly(self):
         saved = json.loads(self.solved())

@@ -22,6 +22,7 @@ BACKENDS = {"cp_sat", "cbc", "highs", "glpk", "scip"}
 TERMINAL = {"succeeded", "failed", "cancelled"}
 UNIQUENESS = {"unique", "multiple", "undetermined", "not_checked", "error"}
 LOG_LIMIT = 8192
+PRIMARY_POLL_SECONDS = 0.1
 INT_MAX = 2147483647
 
 
@@ -59,6 +60,9 @@ class _Job:
     tails: list = field(default_factory=lambda: [bytearray(), bytearray()])
     pipe_eof: list = field(default_factory=lambda: [False, False])
     result: str | None = None
+    primary: str | None = None
+    phase: str | None = None
+    primary_check_at: float = 0.0
     exit_code: int | None = None
     stdout: str = ""
     stderr: str = ""
@@ -170,7 +174,7 @@ def _checked_output(original, saved, uniqueness=False):
             for row in levels.values()):
         raise ValueError("Saved resource timeline is malformed")
     uniqueness_status = None
-    if uniqueness:
+    if uniqueness or "uniqueness" in solution:
         report = solution.get("uniqueness")
         if (not isinstance(report, dict) or not isinstance(report.get("status"), str)
                 or report["status"] not in UNIQUENESS):
@@ -215,16 +219,19 @@ class SolveWorker:
             "elapsed_seconds": round(job.elapsed_seconds if job.elapsed_seconds is not None
                                      else now - job.submitted, 3),
             "active_seconds": round(active, 3),
+            "phase": job.phase,
+            "primary_available": job.primary is not None or job.result is not None,
         }
         if job.state in TERMINAL:
-            result.update(exit_code=job.exit_code, stdout=job.stdout, stderr=job.stderr,
-                          outcome=job.outcome)
+            result.update(exit_code=job.exit_code, stdout=job.stdout, stderr=job.stderr)
+            if job.message is not None:
+                result["message"] = job.message
+        if job.state in TERMINAL or job.primary is not None:
+            result["outcome"] = job.outcome
             if job.objective is not None:
                 result["objective"] = job.objective
             if job.uniqueness is not None:
                 result["uniqueness"] = job.uniqueness
-            if job.message is not None:
-                result["message"] = job.message
         return result
 
     def _reply(self, **fields):
@@ -251,6 +258,10 @@ class SolveWorker:
                     fields |= {"job_id", "job"}
                 if op == "priority":
                     fields.add("priority")
+                if op == "result":
+                    fields.add("primary")
+                    if "primary" in request and type(request["primary"]) is not bool:
+                        raise _RequestError("invalid_request", "primary must be a boolean")
                 if set(request) - fields:
                     raise _RequestError("invalid_request", "Request contains unsupported fields")
                 if op == "ping":
@@ -288,6 +299,10 @@ class SolveWorker:
                 reply = self._reply(job=self._snapshot(job))
                 if op == "result" and job.state == "succeeded":
                     reply["problem_json"] = job.result
+                    reply["result_kind"] = "final"
+                elif op == "result" and request.get("primary") and job.primary is not None:
+                    reply["problem_json"] = job.primary
+                    reply["result_kind"] = "primary"
                 return reply
         except _RequestError as error:
             return {"ok": False, "instance": self.instance, "error": error.code, "message": error.message}
@@ -417,9 +432,46 @@ class SolveWorker:
                 raise  # The scheduler's failure cleanup must stop an owned child.
             self._finish(job, str(error))
 
+    def _saved_output(self, job):
+        # Inspect the opened file, not a pathname stat that can race the solver's
+        # atomic replacements. The held original descriptor prevents inode reuse.
+        with job.model.open("rb") as stream:
+            identity = os.fstat(stream.fileno())
+            if job.original_identity == (identity.st_dev, identity.st_ino):
+                raise ValueError("ORCAS did not replace the input with a newly saved result")
+            if identity.st_size > self.max_document_bytes:
+                raise ValueError("Saved result exceeds the worker document limit")
+            data = stream.read(self.max_document_bytes + 1)
+            after = os.fstat(stream.fileno())
+        if len(data) > self.max_document_bytes:
+            raise ValueError("Saved result exceeds the worker document limit")
+        if (identity.st_size, identity.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError("Saved result changed while being read")
+        return data.decode("utf-8")
+
+    def _capture_primary(self, job):
+        if (job.primary is not None or not job.settings.get("uniqueness")
+                or job.model is None or job.original_identity is None):
+            return
+        try:
+            saved = self._saved_output(job)
+            outcome, objective, uniqueness = _checked_output(job.original, saved)
+            if outcome != "optimal":
+                return
+        except Exception:
+            # Missing, unchanged or incomplete files are not progress. Final
+            # validation still reports a bad output explicitly when the child exits.
+            return
+        # Native ORCAS publishes its completed, validated optimum before starting
+        # uniqueness. Cache that publication once; this is not an incumbent stream.
+        job.primary = saved
+        job.outcome, job.objective, job.uniqueness = outcome, objective, uniqueness
+        job.phase = "uniqueness"
+
     def _finish(self, job, error=None):
         cancelled = job.state == "cancelling"
         self._deactivate(job)
+        self._capture_primary(job)
         saved, outcome, objective, uniqueness = None, None, None, None
         job.exit_code = job.process.returncode if job.process is not None else None
         job.stdout, job.stderr = (tail.decode("utf-8", errors="replace") for tail in job.tails)
@@ -433,23 +485,20 @@ class SolveWorker:
                     outcome = match.group(1) if match else "error"
                     error = "ORCAS did not return a validated result"
                 else:
-                    identity = job.model.stat()
-                    if job.original_identity == (identity.st_dev, identity.st_ino):
-                        raise ValueError("ORCAS did not replace the input with a newly saved result")
-                    with job.model.open("rb") as stream:
-                        data = stream.read(self.max_document_bytes + 1)
-                    if len(data) > self.max_document_bytes:
-                        raise ValueError("Saved result exceeds the worker document limit")
-                    saved = data.decode("utf-8")
+                    saved = self._saved_output(job)
                     outcome, objective, uniqueness = _checked_output(
                         job.original, saved, job.settings.get("uniqueness", False))
             except Exception as failure:
                 saved, outcome, error = None, "error", str(failure)
         job.state = "cancelled" if cancelled else ("succeeded" if saved is not None and error is None else "failed")
+        job.phase = None
         job.result = saved if job.state == "succeeded" else None
-        job.outcome = outcome if not cancelled else None
-        job.objective = objective if job.state == "succeeded" else None
-        job.uniqueness = uniqueness if job.state == "succeeded" else None
+        if job.state == "succeeded" or job.primary is None:
+            job.outcome = outcome if not cancelled else None
+            job.objective = objective if job.state == "succeeded" else None
+            job.uniqueness = uniqueness if job.state == "succeeded" else None
+        if job.state == "succeeded":
+            job.primary = None  # The final result supersedes this extra copy.
         job.message = error
         job.elapsed_seconds = time.monotonic() - job.submitted
         if job.original_fd is not None:
@@ -471,6 +520,10 @@ class SolveWorker:
             if job.process is None:
                 continue
             self._drain(job)
+            if (job.settings.get("uniqueness") and job.primary is None
+                    and now >= job.primary_check_at):
+                job.primary_check_at = now + PRIMARY_POLL_SECONDS
+                self._capture_primary(job)
             if job.process.poll() is not None:
                 self._deactivate(job)
                 if job.exit_seen is None:
@@ -518,6 +571,8 @@ class SolveWorker:
         elif candidate.ready and candidate.process.returncode is None:
             self._signal(candidate, signal.SIGCONT)
             candidate.state = "running"
+            if candidate.phase is None:
+                candidate.phase = "solving"
             candidate.active_since = time.monotonic()
             self._active = candidate.job_id
 

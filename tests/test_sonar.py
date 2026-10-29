@@ -1,6 +1,7 @@
 """Headless regression checks for Sonar's real plots and utility accounting."""
 
 import json
+from copy import deepcopy
 from pathlib import Path
 import sys
 import tempfile
@@ -41,6 +42,22 @@ def problem():
             }},
         },
     }
+
+
+def multiple_problem():
+    data = problem()
+    data["solution"].update({
+        "status": "optimal",
+        "best_bound": 29,
+        "uniqueness": {
+            "status": "multiple",
+            "alternative_event_timeline": {
+                "simulation_duration": 4,
+                "starts": [[2], [1,2], [2,3], [2,4], [2]],
+            },
+        },
+    })
+    return data
 
 
 class SonarTests(unittest.TestCase):
@@ -144,6 +161,124 @@ class SonarTests(unittest.TestCase):
         data["solution"]["event_timeline"]["starts"].pop()
         with self.assertRaisesRegex(ValueError, "simulation_duration\\+1 slots"):
             sonar.objective_series(data)
+
+    def test_multiple_renders_three_figures_with_correct_series_and_shared_rows(self):
+        self.write(multiple_problem())
+        figures = [sonar.plot_resources(self.path, None), sonar.plot_events(self.path, None),
+                   sonar.plot_objective(self.path)]
+        self.assertEqual([len(fig.axes) for fig in figures], [1, 2, 1])
+        self.assertIn("primary solution only", figures[0].axes[0].get_title())
+        for figure in figures:
+            output = self.directory / ("multiple-%d.png" % figure.number)
+            figure.savefig(output)
+            self.assertGreater(output.stat().st_size, 1000)
+        top, bottom = figures[1].axes
+        self.assertEqual([tick.get_text() for tick in top.get_yticklabels()],
+                         [tick.get_text() for tick in bottom.get_yticklabels()])
+        self.assertTrue(top.get_shared_x_axes().joined(top, bottom))
+        self.assertIn("5 shared, 3 only here", top.get_title())
+        self.assertIn("5 shared, 3 only here", bottom.get_title())
+        primary, _open_primary, alternative, _open_alternative = figures[2].axes[0].collections
+        self.assertEqual(primary.get_offsets()[:, 1].tolist(), [17,24,24,24,29])
+        self.assertEqual(alternative.get_offsets()[:, 1].tolist(), [10,27,24,29,29])
+        self.assertEqual(primary.get_offsets()[-1].tolist(), alternative.get_offsets()[-1].tolist())
+
+    def test_comparison_filter_preserves_order_counts_and_terminal_instants(self):
+        self.write(multiple_problem())
+        figure = sonar.plot_events(self.path, [4, 2])
+        self.assertEqual([tick.get_text() for tick in figure.axes[0].get_yticklabels()],
+                         ["4: terminal instant", "2: capped instant"])
+        for ax, terminal in zip(figure.axes, (4, 3)):
+            markers = [collection for collection in ax.collections if isinstance(collection, PathCollection)]
+            offsets = [point.tolist() for marker in markers for point in marker.get_offsets()]
+            self.assertIn([terminal, 0], offsets)
+            self.assertEqual(sorted(point[0] for point in offsets if point[1] == 1), [0,1,2,3,4])
+            self.assertTrue(all(not marker.get_clip_on() for marker in markers))
+            self.assertIn("6 starts — 5 shared, 1 only here", ax.get_title())
+
+    def test_alternative_only_event_is_selectable(self):
+        data = multiple_problem()
+        data["event_dictionary"]["events"].append({"id": 5, "name": "extra instant", "duration": 0, "utility": 0})
+        data["solution"]["uniqueness"]["alternative_event_timeline"]["starts"][-1].append(5)
+        self.write(data)
+        figure = sonar.plot_events(self.path, [5])
+        self.assertEqual(len(figure.axes[0].collections), 0)
+        self.assertEqual(figure.axes[1].collections[0].get_offsets().tolist(), [[4, 0]])
+        self.assertEqual(figure.axes[0].get_yticklabels()[0].get_text(), "5: extra instant")
+
+    def test_comparison_no_matching_events_creates_no_figure(self):
+        self.write(multiple_problem())
+        before = plt.get_fignums()
+        with patch("builtins.print") as output:
+            self.assertIsNone(sonar.plot_events(self.path, [999]))
+        output.assert_called_once_with("No matching events to plot.")
+        self.assertEqual(plt.get_fignums(), before)
+
+    def test_comparison_wraps_long_event_labels_inside_figure(self):
+        data = multiple_problem()
+        data["event_dictionary"]["events"][0]["name"] = (
+            "Capture a long exposure of the mountain range using the panoramic observation resource")
+        self.write(data)
+        figure = sonar.plot_events(self.path, [1, 4])
+        figure.canvas.draw()
+        for ax in figure.axes:
+            for label in ax.get_yticklabels():
+                bounds = label.get_window_extent(figure.canvas.get_renderer())
+                self.assertGreaterEqual(bounds.x0, figure.bbox.x0)
+                self.assertGreaterEqual(bounds.y0, figure.bbox.y0)
+                self.assertLessEqual(bounds.y1, figure.bbox.y1)
+
+    def test_unique_and_inconclusive_reports_keep_single_plot_behavior(self):
+        for status in ("unique", "undetermined", "not_checked", "error"):
+            with self.subTest(status=status):
+                data = problem()
+                data["solution"]["uniqueness"] = {"status": status}
+                self.write(data)
+                events = sonar.plot_events(self.path, None)
+                objective = sonar.plot_objective(self.path)
+                self.assertEqual(len(events.axes), 1)
+                self.assertIn("Event Timeline\n", events.axes[0].get_title())
+                self.assertEqual(objective.axes[0].collections[0].get_offsets()[:, 1].tolist(),
+                                 [17,24,24,24,29])
+                self.assertIsNone(objective.axes[0].get_legend())
+                plt.close(events)
+                plt.close(objective)
+
+    def test_malformed_multiple_is_diagnostic_before_any_plot(self):
+        mutations = [
+            ("saved optimal", lambda data: data["solution"].update(status="feasible")),
+            ("no alternative", lambda data: data["solution"]["uniqueness"].pop("alternative_event_timeline")),
+            ("horizon differs", lambda data: data["solution"]["uniqueness"]["alternative_event_timeline"].update(simulation_duration=3)),
+            ("horizon differs", lambda data: data["solution"]["event_timeline"].update(simulation_duration=3)),
+            ("invalid simulation_duration", lambda data: data.update(simulation_duration=True)),
+            ("same event starts", lambda data: data["solution"]["uniqueness"].update(
+                alternative_event_timeline=deepcopy(data["solution"]["event_timeline"]))),
+            ("unknown or invalid event", lambda data: data["solution"]["uniqueness"]["alternative_event_timeline"]["starts"][0].append(999)),
+            ("starts twice", lambda data: data["solution"]["uniqueness"]["alternative_event_timeline"]["starts"][0].append(2)),
+            ("extends beyond", lambda data: data["solution"]["uniqueness"]["alternative_event_timeline"]["starts"][-1].append(1)),
+            ("differs from saved objective", lambda data: data["solution"]["uniqueness"]["alternative_event_timeline"]["starts"][3].remove(4)),
+            ("simulation_duration\\+1 slots", lambda data: data["solution"]["uniqueness"]["alternative_event_timeline"]["starts"].pop()),
+            ("duplicate event id", lambda data: data["event_dictionary"]["events"].append(deepcopy(data["event_dictionary"]["events"][0]))),
+            ("must be integers", lambda data: data["event_dictionary"]["events"][0].update(duration=True)),
+            ("array of event objects", lambda data: data["event_dictionary"].update(events=[None])),
+        ]
+        for message, mutate in mutations:
+            data = multiple_problem()
+            mutate(data)
+            self.write(data)
+            for plot, args in ((sonar.plot_resources, (None,)), (sonar.plot_events, (None,)),
+                               (sonar.plot_objective, ())):
+                with self.subTest(message=message, plot=plot.__name__):
+                    before = plt.get_fignums()
+                    with self.assertRaisesRegex(SystemExit, "Cannot compare multiple solutions: .*" + message):
+                        plot(self.path, *args)
+                    self.assertEqual(plt.get_fignums(), before)
+
+    def test_cli_defaults_to_primary_resources_and_two_comparisons(self):
+        self.write(multiple_problem())
+        with patch.object(sys, "argv", ["sonar.py", str(self.path)]):
+            sonar.main()
+        self.assertEqual([len(plt.figure(number).axes) for number in plt.get_fignums()], [1,2,1])
 
 
 if __name__ == "__main__":

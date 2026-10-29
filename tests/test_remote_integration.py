@@ -51,6 +51,23 @@ class RemoteIntegrationTests(unittest.TestCase):
         if compiled.returncode:
             raise RuntimeError(compiled.stdout + compiled.stderr)
         cls.camera_text = fixture.read_text()
+        solved = subprocess.run(
+            [str(ROOT / "bin/orcas"), str(fixture), "--backend", "cp_sat",
+             "--threads", "1", "--time-limit", "0", "--uniqueness"],
+            capture_output=True, text=True, timeout=15)
+        if solved.returncode:
+            raise RuntimeError(solved.stdout + solved.stderr)
+        cls.final_text = fixture.read_text()
+        primary = json.loads(cls.final_text)
+        solution = primary["solution"]
+        if solution["status"] != "optimal" or solution["objective"] != 26:
+            raise RuntimeError("Native camera fixture did not reach optimal utility 26")
+        if solution["uniqueness"]["status"] != "multiple":
+            raise RuntimeError("Native camera fixture did not find another optimum")
+        # Native analysis appends this report to the already validated primary
+        # answer. Remove only the report to reproduce that earlier publication.
+        del solution["uniqueness"]
+        cls.primary_text = json.dumps(primary, indent=2) + "\n"
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="orcas-network-")
@@ -177,6 +194,63 @@ class RemoteIntegrationTests(unittest.TestCase):
                         f"os.execv({str(ROOT / 'bin/orcas')!r}, [{str(ROOT / 'bin/orcas')!r}, *sys.argv[1:]])\n")
         path.chmod(0o755)
         return path, marker
+
+    def staged_executable(self):
+        """Publish real checked answers at controlled points in one owned process."""
+        self.counter += 1
+        folder = self.folder / f"stages-{self.counter}"
+        folder.mkdir()
+        (folder / "primary.json").write_text(self.primary_text)
+        (folder / "final.json").write_text(self.final_text)
+        executable = folder / "staged-orcas"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, time\nfrom pathlib import Path\n"
+            f"folder = Path({str(folder)!r})\n"
+            "model = Path(sys.argv[1])\n"
+            "(folder / 'pid').write_text(str(os.getpid()))\n"
+            "for gate, document in [('publish-primary', 'primary.json'), ('finish', 'final.json')]:\n"
+            "    while not (folder / gate).exists(): time.sleep(0.01)\n"
+            "    temporary = model.with_suffix('.replacement')\n"
+            "    temporary.write_bytes((folder / document).read_bytes())\n"
+            "    os.replace(temporary, model)\n")
+        executable.chmod(0o755)
+        return executable, folder
+
+    def start_cli(self, worker, operation, *arguments):
+        self.counter += 1
+        log_path = self.folder / f"client-{self.counter}.log"
+        log = log_path.open("wb")
+        self.addCleanup(log.close)
+        process = subprocess.Popen(
+            [sys.executable, str(REMOTE), operation, *map(str, arguments),
+             "--server", worker["server"], "--worker", worker["name"],
+             "--prefix", self.prefix, "--request-timeout", "2"],
+            cwd=self.folder, stdout=log, stderr=log, env=self.test_env)
+        self.addCleanup(self.stop_process, process)
+        return process, log_path
+
+    def wait_log(self, process, path, text):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            log = path.read_text(errors="replace")
+            if text in log:
+                return log
+            if process.poll() is not None:
+                self.fail(f"Client exited before {text!r}:\n{log}")
+            time.sleep(0.02)
+        self.fail(f"Client did not print {text!r}:\n{log}")
+
+    def wait_phase(self, worker, job_id, phase, primary_available):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            reply = self.request(worker, self.job_request(worker, "status", job_id))
+            self.assertTrue(reply.get("ok"), reply)
+            job = reply["job"]
+            if job["phase"] == phase and job["primary_available"] is primary_available:
+                return job
+            time.sleep(0.02)
+        self.fail(f"Job did not reach phase {phase} with primary={primary_available}: {reply}")
 
     def wait_for_pid(self, marker, count=1):
         deadline = time.monotonic() + 5
@@ -339,6 +413,164 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertIn("Single event-00006", unique.stdout)
         self.assertIn("Uniqueness: unique", unique.stdout)
         self.assertEqual(json.loads(output.read_text())["solution"]["uniqueness"]["status"], "unique")
+
+    def test_primary_uniqueness_pause_resume_and_reattach_final(self):
+        executable, stages = self.staged_executable()
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        # The submitted answer is merely an input candidate. Even its completed
+        # old uniqueness report must not become this attempt's primary result.
+        job_id, _, accepted = self.submit(worker, self.final_text, uniqueness=True)
+        name = accepted["job"]["name"]
+        pid = self.wait_for_pid(stages / "pid")
+        solving = self.wait_phase(worker, job_id, "solving", False)
+        self.assertEqual(solving["pid"], pid)
+        for fields in ({}, {"primary": True}):
+            reply = self.request(worker, self.job_request(worker, "result", job_id, **fields))
+            self.assertNotIn("problem_json", reply)
+            self.assertNotIn("result_kind", reply)
+        output = self.folder / "primary.json"
+        output.write_text("previous answer\n")
+        unavailable = self.cli(worker, "result", "1", "--primary", "-o", output)
+        self.assertEqual(unavailable.returncode, 2, unavailable.stdout + unavailable.stderr)
+        self.assertEqual(output.read_text(), "previous answer\n")
+
+        waiting_primary, primary_log = self.start_cli(
+            worker, "result", "1", "--wait", "--primary", "-o", output)
+        self.wait_log(waiting_primary, primary_log, "Phase: Solving")
+        (stages / "publish-primary").touch()
+        primary_job = self.wait_phase(worker, job_id, "uniqueness", True)
+        self.assertEqual(primary_job["pid"], pid)
+        self.assertEqual(primary_job["objective"], 26)
+        self.assertEqual(primary_job["outcome"], "optimal")
+        self.assertEqual(waiting_primary.wait(timeout=5), 0, primary_log.read_text())
+        primary_stdout = primary_log.read_text()
+        self.assertEqual(primary_stdout.count("Job: " + name), 1)
+        self.assertEqual(primary_stdout.count("State: running"), 1)
+        self.assertIn("Phase: Checking uniqueness", primary_stdout)
+        self.assertIn("Result: completed primary answer", primary_stdout)
+        self.assertIn("Uniqueness: pending", primary_stdout)
+        self.assertEqual(output.read_text(), self.primary_text)
+        self.assertNotIn("uniqueness", json.loads(output.read_text())["solution"])
+
+        pending = self.request(worker, self.job_request(worker, "result", job_id))
+        self.assertEqual(pending["job"]["state"], "running")
+        self.assertNotIn("problem_json", pending)
+        self.assertNotIn("result_kind", pending)
+        final_output = self.folder / "final.json"
+        final_output.write_text("keep final output\n")
+        unfinished = self.cli(worker, "result", name, "-o", final_output)
+        self.assertEqual(unfinished.returncode, 2, unfinished.stdout + unfinished.stderr)
+        self.assertEqual(final_output.read_text(), "keep final output\n")
+
+        paused = self.cli(worker, "pause", "1")
+        self.assertEqual(paused.returncode, 0, paused.stdout + paused.stderr)
+        held = self.wait_state(worker, job_id, "paused")
+        self.assertEqual(held["phase"], "uniqueness")
+        self.assertTrue(held["primary_available"])
+        self.assertEqual(held["pid"], pid)
+        paused_primary = self.cli(worker, "result", name, "--primary", "-o", output)
+        self.assertEqual(paused_primary.returncode, 0,
+                         paused_primary.stdout + paused_primary.stderr)
+        self.assertIn("State: paused", paused_primary.stdout)
+        self.assertIn("Uniqueness: pending", paused_primary.stdout)
+        self.assertEqual(output.read_text(), self.primary_text)
+
+        waiting_final, final_log = self.start_cli(
+            worker, "result", "1", "--wait", "-o", final_output)
+        self.wait_log(waiting_final, final_log, "Phase: Checking uniqueness")
+        resumed = self.cli(worker, "resume", name)
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertEqual(self.wait_state(worker, job_id, "running")["pid"], pid)
+        self.wait_log(waiting_final, final_log, "State: running")
+        (stages / "finish").touch()
+        self.assertEqual(waiting_final.wait(timeout=5), 0, final_log.read_text())
+        final_stdout = final_log.read_text()
+        self.assertEqual(final_stdout.count("Job: " + name), 1)
+        for state in ("paused", "running", "succeeded"):
+            self.assertEqual(final_stdout.count("State: " + state), 1, final_stdout)
+        self.assertIn("Uniqueness: multiple", final_stdout)
+        self.assertNotIn("Accepted by", final_stdout)
+        self.assertEqual(final_output.read_text(), self.final_text)
+        self.assertEqual(json.loads(final_output.read_text())["solution"]["event_timeline"],
+                         json.loads(output.read_text())["solution"]["event_timeline"])
+        final = self.request(worker, self.job_request(worker, "result", job_id, primary=True))
+        self.assertEqual(final["result_kind"], "final")
+        self.assertEqual(final["problem_json"], self.final_text)
+        self.assertIsNone(final["job"]["phase"])
+        jobs = self.request(worker, {"op": "list", "instance": worker["instance"]})["jobs"]
+        self.assertEqual([job["job_id"] for job in jobs], [job_id])
+
+    def test_cancelled_uniqueness_retains_only_explicit_primary_result(self):
+        executable, stages = self.staged_executable()
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        job_id, _, _ = self.submit(worker, uniqueness=True)
+        pid = self.wait_for_pid(stages / "pid")
+        (stages / "publish-primary").touch()
+        self.wait_phase(worker, job_id, "uniqueness", True)
+        cancelled = self.cli(worker, "cancel", "1")
+        self.assertEqual(cancelled.returncode, 0, cancelled.stdout + cancelled.stderr)
+        result = self.result(worker, job_id)
+        self.assertEqual(result["job"]["state"], "cancelled")
+        self.assertIsNone(result["job"]["phase"])
+        self.assertTrue(result["job"]["primary_available"])
+        self.assertEqual(result["job"]["objective"], 26)
+        self.assertEqual(result["job"]["outcome"], "optimal")
+        self.assertNotIn("problem_json", result)
+        self.assertNotIn("result_kind", result)
+        self.assert_process_stopped(pid)
+        output = self.folder / "retained.json"
+        output.write_text("previous answer\n")
+        ordinary = self.cli(worker, "result", "1", "--wait", "-o", output)
+        self.assertEqual(ordinary.returncode, 1, ordinary.stdout + ordinary.stderr)
+        self.assertIn("State: cancelled", ordinary.stdout)
+        self.assertEqual(output.read_text(), "previous answer\n")
+        primary = self.request(worker, self.job_request(worker, "result", job_id, primary=True))
+        self.assertEqual(primary["result_kind"], "primary")
+        self.assertEqual(primary["problem_json"], self.primary_text)
+        retained = self.cli(worker, "result", "1", "--wait", "--primary", "-o", output)
+        self.assertEqual(retained.returncode, 0, retained.stdout + retained.stderr)
+        self.assertIn("State: cancelled", retained.stdout)
+        self.assertIn("Result: completed primary answer", retained.stdout)
+        self.assertIn("Uniqueness: unfinished", retained.stdout)
+        self.assertNotIn("State: succeeded", retained.stdout)
+        self.assertEqual(output.read_text(), self.primary_text)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process signals")
+    def test_reattached_wait_pins_worker_and_job_identity_across_restart(self):
+        executable, stages = self.staged_executable()
+        server = self.start_broker()
+        worker = self.start_worker(server, executable=executable)
+        job_id, _, _ = self.submit(worker, uniqueness=True)
+        pid = self.wait_for_pid(stages / "pid")
+        output = self.folder / "keep.json"
+        output.write_text("previous answer\n")
+        waiting, log = self.start_cli(worker, "result", "00001", "--wait", "-o", output)
+        self.wait_log(waiting, log, "Phase: Solving")
+        # Freeze only the test-owned waiting client after selector resolution;
+        # the new worker can then reuse number 1 before its next result poll.
+        waiting.send_signal(signal.SIGSTOP)
+        try:
+            self.stop_process(worker["process"])
+            self.assert_process_stopped(pid)
+            replacement_executable, replacement_stages = self.staged_executable()
+            replacement = self.start_worker(server, executable=replacement_executable,
+                                            name=worker["name"])
+            new_id, _, accepted = self.submit(replacement, filename="replacement.json")
+            self.wait_for_pid(replacement_stages / "pid")
+            self.assertEqual(accepted["job"]["number"], 1)
+            self.assertNotEqual(new_id, job_id)
+            self.assertNotEqual(replacement["instance"], worker["instance"])
+        finally:
+            if waiting.poll() is None:
+                waiting.send_signal(signal.SIGCONT)
+        self.assertEqual(waiting.wait(timeout=5), 1, log.read_text())
+        stdout = log.read_text()
+        self.assertIn("worker_restarted", stdout)
+        self.assertNotIn("replacement-00001", stdout)
+        self.assertEqual(output.read_text(), "previous answer\n")
+        jobs = self.request(replacement, {"op": "list", "instance": replacement["instance"]})["jobs"]
+        self.assertEqual([job["job_id"] for job in jobs], [new_id])
+        self.assertEqual(jobs[0]["state"], "running")
 
     def test_queue_duplicate_conflict_and_client_disconnect_preserve_solves(self):
         executable, marker = self.slow_executable(delay=1.2)

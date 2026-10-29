@@ -35,9 +35,12 @@ from itertools import cycle
 import json
 import math
 from pathlib import Path
+import textwrap
 
 import matplotlib.pyplot as plt
 from matplotlib.font_manager import FontProperties
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 from matplotlib.ticker import MaxNLocator
 
 # ---------------------------------------------------------------------
@@ -208,12 +211,71 @@ def objective_series(problem_statement):
         raise ValueError("recomputed utility %s differs from saved objective %r" % (score, saved))
     return cumulative
 
+
+def comparison_data(problem_statement):
+    """Check a saved multiple-solution report before drawing any comparison.
+
+    This verifies timeline structure and utility, not all scheduling constraints.
+    The alternative has event starts only; its resource levels are not saved.
+    """
+    solution = problem_statement.get("solution", {})
+    report = solution.get("uniqueness", {}) if isinstance(solution, dict) else {}
+    if not isinstance(report, dict) or report.get("status") != "multiple":
+        return None
+
+    try:
+        if solution.get("status") != "optimal":
+            raise ValueError("multiple solutions require a saved optimal primary solution")
+        horizon = problem_statement.get("simulation_duration")
+        if not isinstance(horizon, int) or isinstance(horizon, bool) or horizon < 0:
+            raise ValueError("problem has an invalid simulation_duration")
+        primary = solution.get("event_timeline")
+        alternative = report.get("alternative_event_timeline")
+        for label, timeline in (("primary", primary), ("alternative", alternative)):
+            if not isinstance(timeline, dict):
+                raise ValueError("no %s event timeline found" % label)
+            duration = timeline.get("simulation_duration")
+            if (not isinstance(duration, int) or isinstance(duration, bool) or
+                    duration != horizon):
+                raise ValueError("%s timeline horizon differs from the problem" % label)
+        dictionary = problem_statement.get("event_dictionary")
+        events = dictionary.get("events") if isinstance(dictionary, dict) else None
+        if not isinstance(events, list) or any(not isinstance(event, dict) for event in events):
+            raise ValueError("event_dictionary.events must be an array of event objects")
+
+        primary_series = objective_series(problem_statement)
+        alternative_series = objective_series({
+            **problem_statement,
+            "solution": {**solution, "event_timeline": alternative},
+        })
+        primary_starts = {(eid, time) for time, ids in enumerate(primary["starts"]) for eid in ids}
+        alternative_starts = {(eid, time) for time, ids in enumerate(alternative["starts"]) for eid in ids}
+        if primary_starts == alternative_starts:
+            raise ValueError("alternative has the same event starts as the primary solution")
+    except ValueError as error:
+        raise SystemExit("Cannot compare multiple solutions: %s" % error) from error
+
+    return {
+        "horizon": horizon,
+        "primary_starts": primary_starts,
+        "alternative_starts": alternative_starts,
+        "primary_series": primary_series,
+        "alternative_series": alternative_series,
+    }
+
+
+# Consistent across the event comparison and objective overlay.
+COMMON_COLOR = "#9aa0a6"
+PRIMARY_COLOR = "#c66b2b"
+ALTERNATIVE_COLOR = "#13877e"
+
 # ---------------------------------------------------------------------
 # Resource plotting (right-continuous step)
 # ---------------------------------------------------------------------
 
 def plot_resources(problem_dir, resource_ids):
     ic = load_problem_statement(problem_dir)
+    comparison = comparison_data(ic)
     rt = load_resource_timeline(problem_dir)
 
     T = int(rt.get("simulation_duration", 0))
@@ -291,7 +353,7 @@ def plot_resources(problem_dir, resource_ids):
     ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.set_xlabel("time step")
     ax.set_ylabel("resource level")
-    set_plot_title(ax, "Resource Timeline", ic)
+    set_plot_title(ax, "Resource Timeline (primary solution only)" if comparison else "Resource Timeline", ic)
 
     ax.grid(True, axis="x", linestyle=":", linewidth=0.5)
     ax.grid(True, axis="y", linestyle=":", linewidth=0.5)
@@ -306,8 +368,78 @@ def plot_resources(problem_dir, resource_ids):
 # Event plotting (Gantt-style, with per-event filtering)
 # ---------------------------------------------------------------------
 
+def plot_event_comparison(problem_statement, comparison, event_ids):
+    names, durations, _utilities = build_event_metadata(problem_statement)
+    primary = comparison["primary_starts"]
+    alternative = comparison["alternative_starts"]
+    available = {eid for eid, _time in primary | alternative}
+    selected = ([eid for eid in dict.fromkeys(event_ids) if eid in available]
+                if event_ids else sorted(available))
+    if not selected:
+        print("No matching events to plot.")
+        return
+
+    primary = {start for start in primary if start[0] in selected}
+    alternative = {start for start in alternative if start[0] in selected}
+    common = primary & alternative
+    labels = [textwrap.fill(names[eid], width=40, break_on_hyphens=False) for eid in selected]
+    line_count = max(label.count("\n") + 1 for label in labels)
+    height = max(6, len(selected) * max(0.6, 0.4 * line_count) + 2.4)
+    fig, axes = plt.subplots(2, 1, figsize=(11, height), sharex=True, sharey=True)
+    title = "Event Timeline — Multiple Optimal Schedules"
+    if event_ids:
+        title += " (selected events)"
+    fig.suptitle(title, fontsize=12, y=0.975)
+    fig.legend(handles=[
+        Patch(facecolor=COMMON_COLOR, label="Same event and start in both"),
+        Patch(facecolor=PRIMARY_COLOR, label="Primary only"),
+        Patch(facecolor=ALTERNATIVE_COLOR, label="Alternative only"),
+        Line2D([], [], color="black", marker="D", linestyle="none", markersize=5,
+               label="Zero duration"),
+    ], loc="upper center", bbox_to_anchor=(0.5, 0.935), ncol=4, frameon=False, fontsize=9)
+
+    for ax, starts, color, label in zip(
+            axes, (primary, alternative), (PRIMARY_COLOR, ALTERNATIVE_COLOR), ("Primary", "Alternative")):
+        for y, eid in enumerate(selected):
+            for group, facecolor in ((common, COMMON_COLOR), (starts - common, color)):
+                times = sorted(time for event, time in group if event == eid)
+                if not times:
+                    continue
+                if durations[eid] > 0:
+                    ax.broken_barh([(time, durations[eid]) for time in times], (y - 0.35, 0.7),
+                                   facecolors=facecolor, edgecolors="black", linewidth=0.3)
+                else:
+                    ax.scatter(times, [y] * len(times), marker="D", s=40,
+                               color=facecolor, edgecolors="black", linewidths=0.3,
+                               zorder=3, clip_on=False)
+        ax.set_yticks(range(len(selected)))
+        ax.set_yticklabels(labels)
+        ax.set_ylim(-0.5, len(selected) - 0.5)
+        ax.set_ylabel("events", labelpad=12)
+        ax.set_title("%s: %d starts — %d shared, %d only here" %
+                     (label, len(starts), len(common), len(starts - common)), fontsize=10)
+        ax.set_axisbelow(True)
+        ax.grid(True, axis="x", linestyle=":", linewidth=0.5)
+    horizon = comparison["horizon"]
+    axes[-1].set_xlim(0, horizon) if horizon else axes[-1].set_xlim(-0.25, 0.25)
+    axes[-1].xaxis.set_major_locator(MaxNLocator(integer=True))
+    axes[-1].set_xlabel("time step")
+
+    renderer = fig.canvas.get_renderer()
+    font = FontProperties(size=plt.rcParams["ytick.labelsize"])
+    width = max(renderer.get_text_width_height_descent(line, font, False)[0]
+                for label in labels for line in label.splitlines())
+    fig.subplots_adjust(left=max(0.10, (width + 36 * fig.dpi / 72) / fig.bbox.width),
+                        right=0.98, bottom=0.10, top=0.81, hspace=0.40)
+    plt.show()
+    return fig
+
+
 def plot_events(problem_dir, event_ids):
     ic = load_problem_statement(problem_dir)
+    comparison = comparison_data(ic)
+    if comparison:
+        return plot_event_comparison(ic, comparison, event_ids)
     et = load_event_timeline(problem_dir)
 
     T = int(et.get("simulation_duration", 0))
@@ -384,8 +516,37 @@ def plot_events(problem_dir, event_ids):
 # Objective-score plotting (utility credited at each start)
 # ---------------------------------------------------------------------
 
+def plot_objective_comparison(problem_statement, comparison):
+    fig, ax = plt.subplots(figsize=(10, 4))
+    horizon = comparison["horizon"]
+    handles = []
+    for cumulative, label, color, style, marker, size in (
+            (comparison["primary_series"], "Primary", PRIMARY_COLOR, "-", "o", 32),
+            (comparison["alternative_series"], "Alternative", ALTERNATIVE_COLOR, "--", "D", 18)):
+        for time in range(horizon):
+            ax.plot([time, time + 1], [cumulative[time]] * 2, color=color, linestyle=style)
+        ax.scatter(range(horizon + 1), cumulative, color=color, marker=marker, s=size, clip_on=False)
+        ax.scatter(range(1, horizon + 1), cumulative[:-1], facecolors="none", edgecolors=color,
+                   marker=marker, s=size, clip_on=False)
+        handles.append(Line2D([], [], color=color, linestyle=style, marker=marker, label=label))
+    ax.set_xlim(0, horizon) if horizon else ax.set_xlim(-0.25, 0.25)
+    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+    ax.set_xlabel("time step")
+    ax.set_ylabel("objective score")
+    set_plot_title(ax, "Objective Score vs Time — Multiple Optimal Schedules (credited at start)",
+                   problem_statement)
+    ax.grid(True, axis="both", linestyle=":", linewidth=0.5)
+    ax.legend(handles=handles, loc="best", fontsize="small")
+    adjust_plot_margins(fig, problem_statement)
+    plt.show()
+    return fig
+
+
 def plot_objective(problem_dir):
     ic = load_problem_statement(problem_dir)
+    comparison = comparison_data(ic)
+    if comparison:
+        return plot_objective_comparison(ic, comparison)
     try:
         cumulative = objective_series(ic)
     except ValueError as error:

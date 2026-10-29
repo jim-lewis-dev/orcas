@@ -28,6 +28,10 @@ if "raw_file" in problem:
     Path(problem["raw_file"]).write_text(raw)
 if "args_file" in problem:
     Path(problem["args_file"]).write_text(json.dumps(sys.argv[2:]))
+if "primary_start" in problem:
+    Path(problem["before_file"]).touch()
+    while not Path(problem["primary_start"]).exists():
+        time.sleep(0.005)
 if mode == "gated":
     counter = 0
     heartbeat = Path(problem["heartbeat"])
@@ -66,14 +70,40 @@ if "--uniqueness" in sys.argv and mode != "missing_uniqueness":
     problem["solution"]["uniqueness"] = {"status": problem.get("uniqueness_status", "multiple"),
                                           "elapsed_seconds": 0.01}
 replacement = path.with_suffix(".new")
-if mode == "double_replace":
+if mode in ("double_replace", "primary_gate"):
     primary = dict(problem, solution=dict(problem["solution"]))
     primary["solution"].pop("uniqueness", None)
-    replacement.write_text(json.dumps(primary))
-    replacement.replace(path)
-    Path(problem["between_file"]).write_text(str(path.stat().st_ino))
+    fault = problem.get("primary_fault")
+    if fault == "alter":
+        primary["simulation_duration"] += 1
+    if fault == "feasible":
+        primary["solution"]["status"] = "feasible"
+    if fault == "oversize":
+        primary["solution"]["huge"] = "x" * 100000
+    if fault == "badreport":
+        primary["solution"]["uniqueness"] = {"status": "pending"}
+    if fault == "finalreport":
+        primary["solution"]["uniqueness"] = problem["solution"]["uniqueness"]
+    primary_raw = json.dumps(primary, indent=2) + "\\n"
+    if fault == "malformed":
+        primary_raw = "{"
+    if fault == "missing":
+        path.unlink()
+    elif fault != "unchanged":
+        replacement.write_text(primary_raw)
+        replacement.replace(path)
+    if "primary_file" in problem:
+        Path(problem["primary_file"]).write_text(primary_raw)
+    Path(problem["between_file"]).write_text(str(path.stat().st_ino) if path.exists() else "missing")
     while not Path(problem["release"]).exists():
         time.sleep(0.005)
+    if problem.get("final_mode") == "fail":
+        print("Status: error", file=sys.stderr)
+        sys.exit(1)
+    if problem.get("final_mode") == "malformed":
+        replacement.write_text("{")
+        replacement.replace(path)
+        sys.exit(0)
 replacement.write_text(json.dumps(problem))
 replacement.replace(path)
 '''
@@ -153,6 +183,25 @@ class RemoteWorkerTests(unittest.TestCase):
             time.sleep(0.01)
         self.fail(f"Child did not write {path}")
 
+    def wait_primary(self, job_id="test", timeout=4):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            reply = self.request("result", job_id, primary=True)
+            if reply.get("result_kind") == "primary":
+                return reply
+            time.sleep(0.01)
+        self.fail(f"Completed primary was not made available: {reply}")
+
+    def primary_gated(self, job_id="test", **extra):
+        between = self.folder / (job_id + "-between")
+        release = self.folder / (job_id + "-release")
+        primary_file = self.folder / (job_id + "-primary")
+        reply = self.submit("primary_gate", job_id, settings={"uniqueness": True},
+                            between_file=str(between), release=str(release),
+                            primary_file=str(primary_file), **extra)
+        self.assertTrue(reply["ok"], reply)
+        return between, release, primary_file
+
     def test_success_returns_fresh_result_and_preserves_raw_submission(self):
         raw_file, args_file = self.folder / "raw", self.folder / "args"
         original = '{"simulation_duration":2,"raw_file":' + json.dumps(str(raw_file)) + ',"args_file":' + json.dumps(str(args_file)) + ',"precise":1e-300}'
@@ -225,6 +274,182 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertIsNone(job.original_fd)
         with self.assertRaises(OSError):
             os.fstat(descriptor)
+
+    def test_completed_primary_is_explicit_and_final_result_supersedes_it(self):
+        between, release, primary_file = self.primary_gated()
+        self.wait_file(between)
+        early = self.wait_primary()
+        self.assertEqual(early["job"]["state"], "running")
+        self.assertEqual(early["job"]["phase"], "uniqueness")
+        self.assertTrue(early["job"]["primary_available"])
+        self.assertEqual(early["job"]["objective"], 26)
+        self.assertEqual(early["job"]["outcome"], "optimal")
+        self.assertNotIn("uniqueness", early["job"])
+        self.assertEqual(early["problem_json"], primary_file.read_text())
+        for fields in ({}, {"primary": False}):
+            default = self.request("result", **fields)
+            self.assertNotIn("problem_json", default)
+            self.assertNotIn("result_kind", default)
+        # The first completed publication is cached, not polled as an improving
+        # solution stream. The final result will still be checked separately.
+        with mock.patch.object(self.worker, "_saved_output", wraps=self.worker._saved_output) as read:
+            time.sleep(0.25)
+            self.assertEqual(read.call_count, 0)
+        release.touch()
+        final = self.done()
+        self.assertEqual(final["job"]["state"], "succeeded")
+        self.assertEqual(final["result_kind"], "final")
+        self.assertEqual(final["job"]["uniqueness"], "multiple")
+        self.assertTrue(final["job"]["primary_available"])
+        self.assertIsNone(final["job"]["phase"])
+        self.assertNotEqual(final["problem_json"], early["problem_json"])
+        self.assertEqual(self.request("result", primary=True), final)
+        self.assertIsNone(self.worker._jobs["test"].primary)
+
+    def test_saved_output_reads_opened_publication_when_path_is_replaced(self):
+        between, release, primary_file = self.primary_gated()
+        self.wait_file(between)
+        self.wait_primary()
+        original_open = Path.open
+        with self.worker._condition:
+            job = self.worker._jobs["test"]
+            replacement = job.model.with_suffix(".race")
+            later = json.loads(primary_file.read_text())
+            later["solution"]["uniqueness"] = {"status": "unique"}
+            replacement.write_text(json.dumps(later))
+
+            def replace_after_open(path, *args, **kwargs):
+                stream = original_open(path, *args, **kwargs)
+                if path == job.model:
+                    replacement.replace(job.model)
+                return stream
+
+            with mock.patch.object(Path, "open", replace_after_open):
+                saved = self.worker._saved_output(job)
+            self.assertEqual(saved, primary_file.read_text())
+            self.assertEqual(json.loads(job.model.read_text())["solution"]["uniqueness"]["status"], "unique")
+        release.touch()
+        self.assertEqual(self.done()["job"]["uniqueness"], "multiple")
+
+    def test_no_primary_before_first_publication_and_cancel_never_reuses_input_solution(self):
+        start, before = self.folder / "start", self.folder / "before"
+        old = {"status": "optimal", "objective": 999,
+               "event_timeline": {"simulation_duration": 2, "starts": [[], [], []]},
+               "resource_timeline": {"simulation_duration": 2, "levels": {}}}
+        self.primary_gated(primary_start=str(start), before_file=str(before), solution=old)
+        self.wait_file(before)
+        time.sleep(0.2)
+        reply = self.request("result", primary=True)
+        self.assertEqual(reply["job"]["state"], "running")
+        self.assertEqual(reply["job"]["phase"], "solving")
+        self.assertFalse(reply["job"]["primary_available"])
+        self.assertNotIn("objective", reply["job"])
+        self.assertNotIn("problem_json", reply)
+        self.request("cancel")
+        self.done()
+        cancelled = self.request("result", primary=True)
+        self.assertEqual(cancelled["job"]["state"], "cancelled")
+        self.assertFalse(cancelled["job"]["primary_available"])
+        self.assertIsNone(cancelled["job"]["phase"])
+        self.assertNotIn("problem_json", cancelled)
+
+    def test_primary_survives_pause_resume_and_cancel_during_uniqueness(self):
+        between, _, _ = self.primary_gated()
+        self.wait_file(between)
+        early = self.wait_primary()
+        pid = early["job"]["pid"]
+        self.request("pause")
+        paused = self.wait_state("paused")
+        self.assertEqual(paused["phase"], "uniqueness")
+        self.assertEqual(self.request("result", primary=True)["problem_json"], early["problem_json"])
+        self.request("resume")
+        self.assertEqual(self.wait_state("running")["pid"], pid)
+        self.request("pause")
+        self.wait_state("paused")
+        self.request("cancel")
+        final = self.done()
+        self.assertEqual(final["job"]["state"], "cancelled")
+        self.assertNotIn("problem_json", final)
+        retained = self.request("result", primary=True)
+        self.assertEqual(retained["result_kind"], "primary")
+        self.assertEqual(retained["problem_json"], early["problem_json"])
+        self.assertEqual(retained["job"]["objective"], 26)
+        self.assertEqual(retained["job"]["outcome"], "optimal")
+        self.assertIsNone(retained["job"]["phase"])
+
+    def test_primary_is_retained_when_later_uniqueness_fails(self):
+        for final_mode in ("fail", "malformed"):
+            with self.subTest(final_mode=final_mode):
+                between, release, _ = self.primary_gated(final_mode, final_mode=final_mode)
+                self.wait_file(between)
+                early = self.wait_primary(final_mode)
+                release.touch()
+                failed = self.done(final_mode)
+                self.assertEqual(failed["job"]["state"], "failed")
+                self.assertNotIn("problem_json", failed)
+                self.assertTrue(failed["job"]["message"])
+                retained = self.request("result", final_mode, primary=True)
+                self.assertEqual(retained["result_kind"], "primary")
+                self.assertEqual(retained["problem_json"], early["problem_json"])
+                self.assertEqual(retained["job"]["outcome"], "optimal")
+
+    def test_bad_publications_never_signal_uniqueness_or_break_scheduler(self):
+        self.worker.close()
+        self.worker = SolveWorker(self.executable, max_document_bytes=2048)
+        self.addCleanup(self.worker.close)
+        for fault in ("missing", "unchanged", "alter", "malformed", "oversize", "badreport", "feasible"):
+            with self.subTest(fault=fault):
+                between, release, _ = self.primary_gated(fault, primary_fault=fault)
+                self.wait_file(between)
+                time.sleep(0.2)
+                reply = self.request("result", fault, primary=True)
+                self.assertTrue(reply["ok"], reply)
+                self.assertEqual(reply["job"]["phase"], "solving")
+                self.assertFalse(reply["job"]["primary_available"])
+                self.assertNotIn("problem_json", reply)
+                release.touch()
+                self.assertEqual(self.done(fault)["job"]["state"], "succeeded")
+
+    def test_final_publication_seen_before_exit_keeps_completed_report(self):
+        between, release, _ = self.primary_gated(primary_fault="finalreport")
+        self.wait_file(between)
+        early = self.wait_primary()
+        self.assertEqual(early["result_kind"], "primary")
+        self.assertEqual(early["job"]["uniqueness"], "multiple")
+        self.assertEqual(json.loads(early["problem_json"])["solution"]["uniqueness"]["status"], "multiple")
+        release.touch()
+        self.assertEqual(self.done()["result_kind"], "final")
+
+    def test_final_cleanup_captures_primary_even_before_next_poll(self):
+        with self.worker._condition:
+            self.submit("missing_uniqueness", settings={"uniqueness": True})
+            self.worker._jobs["test"].primary_check_at = time.monotonic() + 60
+        failed = self.done()
+        self.assertEqual(failed["job"]["state"], "failed")
+        self.assertNotIn("problem_json", failed)
+        retained = self.request("result", primary=True)
+        self.assertEqual(retained["result_kind"], "primary")
+        self.assertEqual(retained["job"]["objective"], 26)
+
+    def test_primary_flag_is_an_exact_boolean_only_on_result(self):
+        self.submit()
+        self.done()
+        for value in (None, 0, 1, "true", [], {}):
+            self.assertEqual(self.request("result", primary=value)["error"], "invalid_request")
+        for op in ("status", "cancel", "pause", "resume", "forget", "priority"):
+            self.assertEqual(self.request(op, primary=True)["error"], "invalid_request")
+        self.assertEqual(self.request("result", primary=False)["result_kind"], "final")
+
+    def test_phase_remains_unstarted_for_queued_and_held_jobs(self):
+        heartbeat, _ = self.gated("active")
+        self.wait_file(heartbeat)
+        queued = self.submit("slow", job_id="queued")["job"]
+        self.assertIsNone(queued["phase"])
+        self.assertFalse(queued["primary_available"])
+        held = self.request("pause", "queued")["job"]
+        self.assertEqual(held["state"], "paused")
+        self.assertIsNone(held["phase"])
+        self.assertEqual(self.state("active")["phase"], "solving")
 
     def test_original_descriptors_close_on_failure_cancellation_and_shutdown(self):
         opened = []

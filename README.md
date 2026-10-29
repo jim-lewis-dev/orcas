@@ -223,7 +223,8 @@ bin/orcas build/replan.json --time-limit 30 --uniqueness-time-limit 5
 The main solve keeps its own time limit. Choose one uniqueness option; the
 check runs only after the main optimum is proved and its validated result saved.
 It holds that score fixed and excludes the original event/start decisions.
-Existing locks remain in force.
+Existing locks remain in force. The check clears solver hints: the original
+assignment is excluded, and hinting it has no demonstrated speed benefit.
 
 - `unique`: the second model was proved infeasible; no other event schedule
   attains the optimum under these requirements.
@@ -410,6 +411,22 @@ from the input filename and a worker-assigned number, such as
 `camera_mission_example-00001`. Commands accept that name or just `1`.
 A supplied JSON solution is automatically reused as a hint.
 
+The client prints observed state and phase changes while waiting, including
+`running` and `Checking uniqueness`. Fast jobs can finish between polls, so
+not every state will necessarily appear. To reconnect to job 1 and wait for
+its complete result:
+
+```bash
+.venv/bin/python remote.py result 1 --wait \
+  --server nats://dibbles.local:4222 -o build/remote-camera.json
+```
+
+Use `result 1 --primary -o build/camera-primary.json` with the same server option
+to retrieve the completed, validated primary answer while uniqueness continues.
+Add `--wait` to wait until that primary is available. This does not expose
+improving candidates during the main search. Ordinary `result` requires the
+complete report when uniqueness was requested; `solve` waits for it.
+
 Use `submit` to return after acceptance, and `list` to inspect the queue. Higher
 `--priority` values run first and preempt lower-priority work; the paused solver
 later resumes in the same process. For example, `remote.py pause 1` holds job 1
@@ -422,7 +439,7 @@ unlimited engine time so pausing does not exhaust a wall-clock limit.
 
 The [remote execution guide](docs/remote_execution.md) covers updating an
 archive-based installation, controlling jobs, retrieving results and checking
-connections. Live candidate checkpoints remain a separate future step in the
+connections. Improving-candidate snapshots remain deferred in the
 [implementation plan](docs/remote_execution_plan.md).
 
 ## Echo: readable problem definitions
@@ -624,6 +641,13 @@ timelines. Objective credit appears at event start, includes whole-occurrence
 utility caps and negative costs, and is checked against the saved objective.
 Instantaneous events have visible markers. Available status and bound metadata
 appear in plot titles; Sonar does not independently prove optimality.
+
+Use the same command for a result whose uniqueness is `multiple`. Sonar shows
+the primary and alternative event schedules in aligned panels: shared starts
+are gray, primary-only starts orange, and alternative-only starts teal. The
+utility plot overlays both schedules and checks their recomputed totals match
+the saved optimum. The resource figure shows the primary schedule only.
+Single-schedule results keep the existing plots.
 
 ```bash
 make test PYTHON=.venv/bin/python

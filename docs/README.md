@@ -6,8 +6,8 @@ validation, results, hints, locks, uniqueness, and the event/resource model.
 | Guide | Contents |
 |---|---|
 | [Installation](install.md) | One-command setup, pinned dependencies, build options and troubleshooting |
-| [Remote execution](remote_execution.md) | Agent Messenger setup, filename-based job names, priorities, pause/resume, uniqueness and result retrieval |
-| [Remote execution plan](remote_execution_plan.md) | Current progress and remaining resource-budget and live-result milestones |
+| [Remote execution](remote_execution.md) | Agent Messenger setup, job names, priorities, pause/resume, progress, reattachment and primary/final results |
+| [Remote execution plan](remote_execution_plan.md) | Implemented workflow and deferred resource budgets and improving-candidate snapshots |
 | [Echo language reference](echo_design.txt) | Every supported authoring statement and its scheduling semantics |
 | [Echo example catalog](echo_examples.md) | Runnable examples and what each demonstrates |
 | [WAVE guide](wave_design.md) | Independent experiments, combinations, event alternatives, study fields and result interpretation |

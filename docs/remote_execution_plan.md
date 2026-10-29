@@ -14,8 +14,10 @@ Source export and installation on Dibbles are complete; the washer example's
 optimum of 200 has been confirmed. Custard has also completed a remote camera
 mission through Agent Messenger using `nats://dibbles.local:4222`, returning
 optimal utility 26. The current worker has an in-memory priority queue,
-live process pause/resume, filename-based job names and optional uniqueness
-analysis. See the [remote execution guide](remote_execution.md)
+live process pause/resume, filename-based job names, optional uniqueness
+analysis, observed progress and reattachment. A completed primary answer can be
+retrieved while uniqueness continues, and Sonar compares saved alternatives.
+See the [remote execution guide](remote_execution.md)
 for commands and an end-to-end preemption check.
 
 ## Implementation order
@@ -27,7 +29,9 @@ for commands and an end-to-end preemption check.
 | 3 — confirmed | Run one remote solve through Agent Messenger | 2 | The camera mission submitted from Custard returns validated optimal utility 26 from Dibbles. |
 | 4 — implemented | Manage an in-memory queue | 3 | Multiple accepted problems run one at a time; clients can inspect jobs, retrieve retained results, and cancel work. |
 | 5 — implemented | Add priority scheduling and process pause/resume | 4 | Higher-priority eligible work preempts; the same paused process later continues; manual pause remains held; job count is bounded and stopped children are cleaned up. |
-| 6 — future, as needed | Add resource budgets and live candidates | 5 | A measured memory policy and pause-aware time allowance bound execution; supported adapters report independently checked feasible schedules during a solve. |
+| 6 — implemented | Show progress, reattach, and retrieve completed primary answers | 5 | Observed state and phase changes are shown; `result --wait` waits for the existing job; `result --primary` retrieves a validated primary while uniqueness continues. |
+| 7 — implemented | Compare alternate optima in Sonar | Uniqueness analysis | The existing Sonar command shows aligned event schedules and equal-utility curves when a saved alternative exists. |
+| Deferred | Resource budgets and improving-candidate snapshots | Measured need and an agreed policy | No memory budget or live main-search candidate interface is currently promised. |
 
 The queue lives in ORCAS. It does not require SQLite, JetStream, a distributed
 scheduler, or a second queue in the transport. A job-count limit bounds retained
@@ -54,14 +58,26 @@ solver finishes. Subsequent status and result requests inspect the job. The
 worker must remain responsive throughout the solve. Run it independently of
 the submitting terminal.
 
-The current CLI retains its original input on failure, including any supplied
-solution. Therefore, finding a `solution` member in the working file is not
-proof that the current attempt succeeded. Require successful completion of the
-current solve and valid output; return failures with their exit status and
-diagnostics. Optional `--uniqueness` analysis now runs after the primary optimum
-is proved. The remote result is returned after the analysis finishes, with its
-status in `solution.uniqueness`. Its unlimited time allowance permits live pause
-and resume without exhausting a wall-clock budget.
+The native CLI retains its original input on failure, including any supplied
+solution. Finding a `solution` member alone is therefore insufficient. The
+worker requires a new atomic save by the current process and checks the saved
+document against its submitted problem before exposing an answer. Keeping the
+original file descriptor open distinguishes that input from both later saves.
+
+Optional `--uniqueness` runs after the primary optimum is proved and saved. The
+default result remains complete-only and includes `solution.uniqueness` after
+analysis finishes. `result --wait` reattaches to that job and reports observed
+state and phase changes. Short jobs need not expose every phase between polls.
+`result --primary` explicitly retrieves the completed validated primary, with
+`--wait` optionally waiting until it exists. That answer remains retrievable if
+uniqueness is later cancelled or fails; the job's actual state is preserved.
+No improving main-search snapshots or engine callbacks are added.
+
+The uniqueness model fixes the proven utility and excludes the primary
+event/start assignment. Solver hints are cleared because that assignment is
+excluded and forwarding it has no demonstrated speed benefit. Its unlimited
+time allowance permits live pause and resume without exhausting a wall-clock
+budget.
 
 Check serialized request and result sizes, including their envelopes, against
 the actual NATS connection's payload limit. Report oversize messages explicitly.
@@ -70,7 +86,8 @@ use case requires one.
 
 Acceptance cases: a fresh problem, an embedded candidate, changed requirements,
 invalid input, a backend failure, unavailable worker, client reconnect, duplicate
-submission, and oversized request/result. Compare validated objective and
+submission, oversized request/result, and a primary retained after interrupted
+uniqueness. Compare validated objective and
 status, rather than requiring identical event starts when several optima exist.
 
 ## Queue lifetime and process ownership
@@ -91,8 +108,9 @@ protection. If an acceptance reply is lost, the client directs the user to
 `list` before submitting again. Instance checks reject a request if the worker
 restarts between lookup and action.
 
-The worker retains completed results in memory for its session. The current
-`--max-jobs` limit counts all retained jobs, including completed ones. Clients
+The worker retains completed primary and final results in memory for its
+session. The current `--max-jobs` limit counts all retained jobs, including
+completed ones. Clients
 explicitly `forget` terminal jobs to release their records and results; the
 worker rejects new work when full rather than silently discarding results.
 Neither queue entries nor retained results are promised to survive worker exit.
@@ -132,28 +150,22 @@ work while stopped, higher-priority execution, eventual resumption of preempted
 work, manual holds, cancellation of paused work, and explicit admission refusal
 when the configured retained-job capacity is reached.
 
-## Future budgets and live candidates
+## Deferred work
 
 Memory admission and active-time budgets remain future work. The current worker
 reports unpaused `active_seconds` separately from elapsed time, but does not
 enforce an active-time allowance. Implement that policy only when its stopping
 and result behavior are explicit.
 
-All five current ORCAS adapters expose a blocking solve call. None currently
-exports a live candidate through ORCAS. A result returned when a time-limited
-solve ends is not a live checkpoint interface.
+Improving-candidate snapshots are deliberately deferred. All five adapters expose
+a blocking solve call; none exports live candidates through ORCAS. Retrieving a
+completed primary while uniqueness runs does not change that interface. Any
+later callback work needs an adapter capability audit and independent candidate
+validation before promising coverage.
 
-Audit each adapter's actual callback or interruption capabilities before
-promising coverage. Add candidate reporting incrementally, validate each public
-schedule against the submitted problem, and retain the latest checked candidate
-in memory. Distinguish an intermediate feasible candidate from a final result
-and from a proof of optimality. No candidate can be reported before one is found.
-
-Resuming a live process continues its internal search. Starting a new process
-with a checked candidate starts a new search using the existing implicit hint
-behavior. Checkpoints can preserve a useful answer when a process is stopped
-permanently, but do not recreate its search state. Neither mechanism depends on
-mandatory event starts or a separate lock facility.
+Resuming a live process continues its internal search. Submitting a checked
+solution starts a new search using the existing implicit hint behavior. Neither
+operation depends on mandatory event starts or a separate lock facility.
 
 ## Prepare GitHub in parallel
 
