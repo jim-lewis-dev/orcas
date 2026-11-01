@@ -1,0 +1,40 @@
+name: Build and test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      REQUIRE_NATS_SERVER: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install test broker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nats-server
+
+      - name: Cache native dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/or-tools
+          key: ortools-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-${{ hashFiles('install.py') }}
+
+      # A cache hit reuses OR-Tools only. ORCAS and every product test still run.
+      - name: Install, build, test and solve the example
+        run: ./install.py --jobs 2

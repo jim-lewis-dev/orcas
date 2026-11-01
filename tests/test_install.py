@@ -199,6 +199,60 @@ class InstallTests(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(marker.read_text(), "keep")
 
+    def test_fresh_python_environment_installs_plotting_and_remote_tools_together(self):
+        commands = []
+        venv = self.root / ".venv"
+        python = venv / "bin/python"
+
+        def execute(command, **kwargs):
+            commands.append(command)
+            self.assertEqual(kwargs["cwd"], self.root)
+            if command[:3] == [sys.executable, "-m", "venv"]:
+                python.parent.mkdir(parents=True)
+                python.touch()
+                (venv / "pyvenv.cfg").write_text("home = test\n")
+
+        with patch.object(install, "run", side_effect=execute), \
+                patch.dict(os.environ, {"PATH": "/original/bin", "MPLBACKEND": "TkAgg"}):
+            actual_python, env = install.ensure_python(self.root)
+            self.assertEqual(os.environ["MPLBACKEND"], "TkAgg")
+        self.assertEqual(actual_python, python)
+        self.assertEqual(commands[0], [sys.executable, "-m", "venv", venv])
+        installs = [command for command in commands if command[1:4] == ["-m", "pip", "install"]]
+        self.assertEqual(len(installs), 1)
+        self.assertEqual(installs[0][-4:], ["-r", self.root / "requirements.txt",
+                                         "-r", self.root / "requirements-remote.txt"])
+        self.assertEqual(commands[-1][:2], [python, "-c"])
+        self.assertIn("import matplotlib", commands[-1][2])
+        self.assertIn("from agent_messenger import AgentMessenger", commands[-1][2])
+        self.assertIn("from nats_transport import NatsTransport", commands[-1][2])
+        self.assertEqual(env["PATH"], str(venv / "bin") + os.pathsep + "/original/bin")
+        self.assertEqual(env["MPLBACKEND"], "Agg")
+
+    def test_existing_python_environment_is_reused_for_remote_dependency_upgrade(self):
+        venv = self.root / ".venv"
+        python = venv / "bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text("existing interpreter")
+        (venv / "pyvenv.cfg").write_text("existing environment")
+        with patch.object(install, "run") as run:
+            actual_python, _env = install.ensure_python(self.root)
+        self.assertEqual(actual_python, python)
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(all(call.args[0][0] == python for call in run.call_args_list))
+        self.assertEqual(python.read_text(), "existing interpreter")
+        self.assertEqual((venv / "pyvenv.cfg").read_text(), "existing environment")
+
+    def test_source_preflight_requires_remote_files_before_installation(self):
+        actual_is_file = Path.is_file
+        for name in ("requirements-remote.txt", "remote.py", "remote_worker.py"):
+            with self.subTest(name=name), \
+                    patch.object(Path, "is_file", autospec=True,
+                                 side_effect=lambda path: path != install.ROOT / name and actual_is_file(path)):
+                with self.assertRaisesRegex(install.InstallError, "Missing required files") as error:
+                    install.require_source_tree(install.ROOT)
+                self.assertIn(name, str(error.exception))
+
     def test_failure_is_nonzero_and_never_reports_ready(self):
         with patch.object(install, "check_platform", side_effect=install.InstallError("stop")), \
                 contextlib.redirect_stdout(io.StringIO()) as out, \

@@ -210,7 +210,8 @@ def check_platform(root=ROOT):
 
 def require_source_tree(root):
     required = (
-        "Makefile", "requirements.txt", "source/main.cpp", "source/echo.cpp",
+        "Makefile", "requirements.txt", "requirements-remote.txt",
+        "remote.py", "remote_worker.py", "source/main.cpp", "source/echo.cpp",
         "source/wayfinder.cpp", "source/solver_factory.cpp",
         "include/problem_statement.hpp", "include/solver_api.hpp",
         "third_party/json11/json11.cpp", "third_party/json11/json11.hpp",
@@ -228,7 +229,8 @@ def require_source_tree(root):
     raise InstallError(
         f"Incomplete ORCAS source directory: {root}\n"
         "Missing required files:\n  " + "\n  ".join(missing) + "\n\n"
-        "install.py needs the whole project. ORCAS.zip is only an update package.\n"
+        "install.py needs the whole project. Restore missing files from your Git\n"
+        "checkout or the complete source archive. ORCAS.zip is only an update package.\n"
         + download + "\n"
         "Extract every file, not only install.py or the documentation. For the\n"
         "standard ~/projects/orcas location, run:\n\n"
@@ -283,9 +285,10 @@ def ensure_python(root=ROOT):
     if not python.is_file():
         raise InstallError(f"{venv} is incomplete. Repair or remove that environment, then rerun.")
     run([python, "-m", "pip", "install", "--disable-pip-version-check",
-         "-r", root / "requirements.txt"], cwd=root)
+         "-r", root / "requirements.txt", "-r", root / "requirements-remote.txt"], cwd=root)
     # Import works without a display; an actual window needs a desktop session.
-    run([python, "-c", "import tkinter; import matplotlib"], cwd=root)
+    run([python, "-c", "import tkinter; import matplotlib; "
+         "from agent_messenger import AgentMessenger; from nats_transport import NatsTransport"], cwd=root)
     env = os.environ.copy()
     env["PATH"] = str(venv / "bin") + os.pathsep + env.get("PATH", "")
     # The test suite renders figures without requiring a desktop session.
@@ -429,7 +432,7 @@ def main(argv=None):
         print(f"Build log: {log_path} (replaced on each installer run)", flush=True)
         with stage("1/5 System prerequisites"):
             ensure_prerequisites(args.no_system_packages)
-        with stage("2/5 Python environment and plotting dependencies"):
+        with stage("2/5 Python environment, plotting and messaging"):
             python, env = ensure_python()
         with stage("3/5 Download and build OR-Tools with all five solvers"):
             ensure_native(jobs, env, log_path=log_path, verbose=args.verbose)

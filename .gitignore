@@ -17,3 +17,15 @@
 __pycache__/
 .pytest_cache/
 /.venv/
+
+# Local maintenance helpers stay available without being published.
+/update.py
+/export.py
+/tests/test_update.py
+/tests/test_export.py
+
+# Local credentials and environment settings.
+.env
+.env.*
+!.env.example
+*.creds

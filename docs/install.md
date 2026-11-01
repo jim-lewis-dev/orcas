@@ -1,42 +1,133 @@
 # Install and run ORCAS
 
-The primary installation target is Ubuntu 24.04 on Intel/AMD 64-bit computers,
-with Python 3.12. Ubuntu 22.04 with Python 3.10 is also an intended target, but
-needs a separate fresh-computer verification. Keep the project in a path
-without spaces, such as `~/projects/orcas`.
+The tested installation target is **Ubuntu 24.04, x86_64, Python 3.12**.
+The installer requires Linux and Python 3.10 or newer; Ubuntu 22.04 has not yet
+had the same fresh-install verification. Use a project path without spaces,
+such as `~/projects/orcas`.
 
-## Create the source archive
+## Install from source
 
-Run this in your existing Git checkout:
+From a complete ORCAS checkout, run:
 
 ```bash
-cd "$HOME/projects/orcas" &&
-python3 export.py --source
+./install.py
 ```
 
-The result is `ORCAS-source.tar.gz` in the checkout. It contains the current
-working contents of Git-tracked source files, including local edits and newly
-staged files. It omits unrelated untracked files. If you authored a new source
-file, add that specific file to Git before exporting it. The exporter itself
-never stages or commits files.
+Run it as your normal user. The installer uses `sudo` only when Ubuntu system
+packages are missing. A fresh installation needs internet access to download
+Python packages and native dependencies. No Docker, virtual-environment
+activation, or manual OR-Tools setup is needed.
 
-Stage intended deletions before exporting. A tracked file missing from the
-working tree stops the export; so does an included symlink or Git submodule.
-An unsuccessful export leaves the previous archive intact.
+The first native build takes substantially longer than later runs. Progress
+appears in the terminal, and full build output is written to
+`build/install.log`. Rerunning the same command reuses a compatible dependency
+build and resumes an interrupted source build where possible.
 
-The archive has one top-level `orcas/` directory and preserves executable
-permissions. It excludes Git history, snapshot metadata, build outputs, Python
-environments, archives, and the downloaded OR-Tools tree. Use
-`python3 export.py --source -o PATH.tar.gz` for a different output location.
-Export from the main Git checkout; an extracted source archive alone is not a
-Git repository.
+When the GitHub repository is published, obtain the checkout with:
 
-## Install on another computer
+```bash
+mkdir -p "$HOME/projects" &&
+git clone https://github.com/jim-lewis-dev/orcas.git "$HOME/projects/orcas" &&
+cd "$HOME/projects/orcas" &&
+./install.py
+```
 
-Copy the **complete `ORCAS-source.tar.gz`** into `~/Downloads` on the other
-computer. With Python 3 available (standard on Ubuntu), paste this entire block
-into a terminal there. You can start in any directory; `~/projects/orcas` does
-not need to exist:
+Git and Python 3 must already be available for this block. The clone destination
+must be new or empty. A complete [source archive](#install-from-a-source-archive)
+uses the same installer.
+
+## What gets installed
+
+The installer performs five stages:
+
+1. Install missing Ubuntu build tools and Python/Tk prerequisites.
+2. Create `.venv` and install plotting and remote-messaging dependencies.
+3. Reuse a compatible OR-Tools 9.14 build, or build its pinned source with
+   CP-SAT, CBC, HiGHS, GLPK and SCIP enabled.
+4. Build ORCAS, Echo and Wayfinder, then run the project tests.
+5. Compile and solve the washer example, checking its proven optimum of **200**.
+
+Python imports are checked before the native build. The installer reports
+success only after the tests and demonstration pass. Its tests render plots
+without a desktop; the remote integration tests also need a `nats-server`
+executable and otherwise report a skip. See the
+[remote integration instructions](remote_execution.md#run-the-integration-checks)
+to require those checks. The [CI workflow](../.github/workflows/test.yml) uses
+Ubuntu 24.04 and requires the broker tests on each run; cached native dependencies
+do not skip the project tests.
+
+| Location | Contents |
+|---|---|
+| `bin/` | ORCAS, Echo and Wayfinder executables |
+| `.venv/` | Project Python packages, including Sonar and Agent Messenger dependencies |
+| `third_party/or-tools/` | Downloaded OR-Tools source and native build |
+| `build/` | ORCAS build files, tests, install log and generated example results |
+
+The installer leaves example source files intact. It does not change shell
+profiles or PATH, install global Python packages, start services, or install a
+NATS broker. System prerequisites installed by apt remain system-managed.
+For remote solving, use an existing reachable NATS server.
+
+## Check the result
+
+A successful installation prints:
+
+```text
+ORCAS is ready. All checks passed; washer optimal utility: 200.
+```
+
+The solved demonstration is `build/demo/washer.json`. On a desktop, view it with:
+
+```bash
+.venv/bin/python sonar.py build/demo/washer.json
+```
+
+Compile and solve a different model:
+
+```bash
+bin/echo problems/wave/model.echo -o build/demo/wave.json
+bin/orcas build/demo/wave.json --time-limit 15
+.venv/bin/python sonar.py build/demo/wave.json
+```
+
+ORCAS writes its checked solution into the input JSON. Keep authored models in
+`problems/` or your own source directory and generated results under `build/`.
+Compiling Echo first keeps the original text unchanged.
+
+Preview or run an experiment study:
+
+```bash
+.venv/bin/python wave.py problems/wave/model.echo problems/wave/study.json --preview
+.venv/bin/python wave.py problems/wave/model.echo problems/wave/study.json -o build/demo/study.json
+```
+
+On a server without a graphical session, solving, WAVE and tests work normally;
+Sonar's interactive window requires a desktop. Native executables locate their
+libraries relative to themselves, so keep the project tree together.
+
+## Rebuild and update
+
+After ordinary source changes, rebuild and test:
+
+```bash
+make -j2 test PYTHON=.venv/bin/python
+```
+
+Pull published updates in a clean checkout with `git pull --ff-only`.
+After updates that change dependencies or installation requirements, rerun
+`./install.py`. It checks the installed environment and reuses compatible
+native dependencies. Do not delete the project to update it.
+
+Echo and Wayfinder can be built independently of OR-Tools:
+
+```bash
+make bin/echo bin/wayfinder
+```
+
+## Install from a source archive
+
+Copy a complete `ORCAS-source.tar.gz` to `~/Downloads` on the destination
+computer, then run:
 
 ```bash
 mkdir -p "$HOME/projects" &&
@@ -45,243 +136,142 @@ cd "$HOME/projects/orcas" &&
 ./install.py
 ```
 
-The first line creates the parent directory. The archive itself contains
-`orcas/`, so the second line creates `~/projects/orcas` and extracts **all of the
-source files** into it. The last two lines enter the new directory and run the
-executable installer. Each `&&` stops the sequence if the preceding command
-fails. Run it as your normal user; the installer uses sudo only for missing
-system packages.
+The archive contains an `orcas/` directory and preserves executable permissions.
+Extract the whole archive: `install.py` builds the ORCAS files beside it and
+downloads dependencies, not missing ORCAS source files. Extracting over an
+existing installation replaces matching source files; preserve local edits
+first.
 
-**Do not extract only `install.py`, tests, or documentation.** The installer
-builds the complete ORCAS source tree; it does not download the missing ORCAS
-source files. It downloads the external dependencies needed to build them.
+A source-archive installation has no Git history. To move to a clone later,
+keep authored models and wanted results, clone into a new directory, and copy
+those files across. The same installer works in either installation.
 
-This same block repairs a newly created directory that contains only a few
-partially extracted installer files. It does not require deleting that directory.
-For an existing checkout with local source edits, use the update procedure in
-the README instead of extracting over it.
+## Maintainer updates and source exports
 
-## Install from Git after publication
-
-Once the repository is published, use its actual clone URL in place of
-`REPOSITORY_URL` below. The URL has not been set in these instructions yet.
-This replaces source export, transfer and extraction:
-
-```bash
-mkdir -p "$HOME/projects" &&
-git clone REPOSITORY_URL "$HOME/projects/orcas" &&
-cd "$HOME/projects/orcas" &&
-./install.py
-```
-
-Git must be installed before running `git clone`. The destination directory must
-be new or empty. Keep an existing source-archive installation until any authored
-models and results have been copied to the new checkout. A clone includes Git
-history and supports the existing update procedure; a source archive does not.
-Both installation methods use the same installer and need internet access for
-dependencies on a fresh computer.
-
-## What the installer does
-
-This one command:
-
-1. Installs missing Ubuntu build tools and Python/Tk prerequisites through apt.
-   It may ask for your sudo password.
-2. Creates `.venv` and installs the pinned Matplotlib version for Sonar.
-3. Reuses a complete compatible OR-Tools 9.14 build, or downloads and builds
-   the pinned OR-Tools source with CP-SAT, CBC, HiGHS, GLPK and SCIP enabled.
-4. Builds ORCAS, Echo and Wayfinder and runs the complete project test suite.
-5. Compiles the washer Echo example to `build/demo/washer.json`, solves it, and
-   checks its proven optimal utility is **200**.
-
-The installer reports five stages with their elapsed times and prints success
-only after these checks pass. It checks that Python can import both Matplotlib
-and Tk. Example source files are unchanged. The demo is regenerated after tests
-pass on each run.
-
-Native dependency downloads, configuration and compilation show periodic
-progress instead of every compiler warning. Errors are displayed, and a failed
-command also prints its last output and the log location. Complete native and
-ORCAS build/test output is saved to `build/install.log`, which is replaced on
-each installer run. ORCAS build/test output remains visible in the terminal.
-For the full native output in the terminal as well:
-
-```bash
-./install.py --verbose
-```
-
-The first native build downloads several dependencies and can take a substantial
-amount of time. Later runs reuse them. All project binaries, native dependencies
-and Python packages stay inside the project. There are no PATH, shell profile,
-global pip, or system-wide OR-Tools installation changes. Apt prerequisites are
-ordinary system packages.
-
-The source archive preserves executable permissions, so `./install.py` runs
-directly. A fresh installation needs no native-dependency archive from another
-computer.
-
-## Which file do I need?
+The maintainer's local `update.py` and `export.py` helpers support the existing
+ZIP workflow. They and their two tests are excluded from the public repository;
+they are not required to build or run ORCAS from a Git checkout.
 
 | File | Purpose |
 |---|---|
-| `ORCAS-source.tar.gz` | Created by `python3 export.py --source` for a new installation. Extract the entire archive using the block above. |
-| `ORCAS.zip` | Changed files for an existing Git checkout, applied by `update.py`. It is not a complete installation. |
-| `ORCAS-snapshot.zip` | Created by `python3 export.py` for review, including source and Git/environment context. It is not the installer update package. |
+| `ORCAS-source.tar.gz` | Complete source for installation on another computer |
+| `ORCAS.zip` | Changed files for an existing Git checkout; not a complete installation |
+| `ORCAS-snapshot.zip` | Source and Git/environment context for review |
 
-The source archive does not include Git history. `update.py` requires an existing
-Git repository; extracting a source archive does not create one.
-
-## Use the installation
-
-View the solved demonstration on a desktop:
+To apply an update saved as `~/Downloads/ORCAS.zip`, run from the main checkout:
 
 ```bash
-.venv/bin/python sonar.py build/demo/washer.json
+python3 update.py
 ```
 
-Compile and solve an Echo model:
+The updater applies the package, runs `make -j2 test` using `.venv/bin/python`
+when available, commits changed versioned project files, and removes the ZIP
+after the checks and any required commit succeed. The four known maintenance
+files can be updated while ignored and untracked without being added to Git;
+an update affecting only those local files needs no commit. Already tracked
+helpers stay tracked until the explicit publication preparation step. The
+updater refuses existing tracked changes and other conflicting untracked
+destinations; unrelated untracked files are preserved.
+If checks fail, the applied changes and ZIP remain, and no update commit is
+made. Inspect `git status` and finish or undo those changes before retrying.
+See `python3 update.py --help` for an explicit archive path or destination.
+
+Create the installation archive from the main checkout:
 
 ```bash
-bin/echo problems/wave/model.echo -o build/demo/wave.json
-bin/orcas build/demo/wave.json --time-limit 15
-.venv/bin/python sonar.py build/demo/wave.json
+python3 export.py --source
 ```
 
-Preview or run a WAVE study:
+This writes `ORCAS-source.tar.gz` in the project directory. It exports current
+contents of tracked source files, including local edits and newly staged files.
+Add intended new source files and stage deletions before exporting. The four
+known local maintenance files (`update.py`, `export.py`, `tests/test_update.py`
+and `tests/test_export.py`) are also included when present, even if untracked.
+Other untracked files are omitted. The exporter itself does not stage or commit.
+It preserves executable permissions and excludes Git history, generated results,
+builds, environments, other archives and the downloaded OR-Tools tree. A missing
+tracked file, included symlink, submodule or unresolved conflict stops the
+export; an unsuccessful export preserves any previous archive.
+
+To prepare an independent review snapshot, run:
 
 ```bash
-.venv/bin/python wave.py problems/wave/model.echo problems/wave/study.json --preview
-.venv/bin/python wave.py problems/wave/model.echo problems/wave/study.json -o build/demo/study.json
+python3 export.py
 ```
 
-No virtual-environment activation is required. On a server without a desktop,
-solving, WAVE and tests still work; Sonar's interactive window needs a graphical
-session. The installer runs rendering tests with Matplotlib's headless backend.
-
-The native executables find their libraries relative to themselves, so their
-absolute paths work from another directory. Keep the project tree together.
-Moving an already-built source tree may require rebuilding its CMake build
-directory before further native dependency compilation.
+The snapshot includes uncommitted project work and `project-state.json` with
+Git/environment context, while excluding generated builds and dependencies.
+For custom output paths, use `python3 export.py --help`.
 
 ## Installation choices and recovery
 
-If an installation stopped during a download, build, or test, fix the reported
-cause and rerun:
+The installer selects compile parallelism from usable CPUs and available RAM.
+It budgets 3 GiB per job with 1 GiB of headroom, respects CPU affinity and Linux
+cgroup v2 limits, and always allows at least one job. Without memory information,
+it uses at most two jobs. This estimate is printed at startup and is not a
+measurement of peak compiler memory use.
 
-```bash
-cd "$HOME/projects/orcas" &&
-./install.py
-```
-
-Completed work is reused where possible. Do not delete the project to retry.
-
-| Message or symptom | What to do |
+| Option | Use |
 |---|---|
-| `cd: .../orcas: No such file or directory` | Run the complete new-computer block above. It extracts the archive before changing into the directory. |
-| Installer reports an incomplete ORCAS source tree | Run that same block to extract the whole source archive. Extracting four selected files is insufficient. |
-| `tar` cannot open the archive | Check that the download completed and its filename is exactly `~/Downloads/ORCAS-source.tar.gz`. If the browser renamed it, use that actual filename in the command. |
-| `./install.py: Permission denied` | From the complete source directory, run `chmod u+x install.py`, then `./install.py`. |
-| A build or test fails | Read the reported error and `build/install.log`, fix the cause, then rerun `./install.py`. |
+| `./install.py --jobs 4` | Choose compile parallelism explicitly |
+| `./install.py --verbose` | Also display complete native build output in the terminal |
+| `./install.py --no-system-packages` | Skip apt/sudo when prerequisites are already provided |
 
-The default selects parallel compile jobs from usable CPUs and available memory.
-It budgets 3 GiB per job and leaves 1 GiB of available memory as headroom, with a
-minimum of one job. CPU affinity and enclosing Linux cgroup v2 limits are taken
-into account. If memory information is unavailable, it uses at most two jobs.
-The selected count and detected resources are printed at startup. This is a
-resource estimate, not a guarantee of peak compiler memory use.
+Compile parallelism does not change solver thread settings. The Ubuntu package
+list is `build-essential git cmake pkg-config patch python3-venv python3-tk
+ca-certificates`. Other Linux distributions need equivalent tools; their package
+managers are not automated.
 
-To choose the count explicitly:
+| Symptom | Action |
+|---|---|
+| Incomplete ORCAS source tree | Restore missing files from the checkout or extract the complete source archive. |
+| Archive cannot be opened | Check its downloaded path and filename. |
+| `./install.py: Permission denied` | Run `chmod u+x install.py` in the complete source directory. |
+| Build or test failure | Read the error and `build/install.log`, fix the cause, then rerun `./install.py`. |
+| Interrupted download or build | Rerun `./install.py`; compatible completed work is reused. |
+| Incomplete or incompatible dependency tree | Follow the named-directory diagnostic; the installer preserves existing files. |
+| Incomplete `.venv` | Repair that environment or remove it explicitly before rerunning. |
+| CMake cache belongs to another location | Remove only `third_party/or-tools/build` before rebuilding native dependencies at the new location. |
 
-```bash
-./install.py --jobs 4
-```
-
-`--jobs` overrides automatic selection. Build concurrency affects installation
-speed; it does not change solver thread settings for your models.
-
-If prerequisites are already provided, skip all apt/sudo activity:
-
-```bash
-./install.py --no-system-packages
-```
-
-The package list is `build-essential git cmake pkg-config patch python3-venv
-python3-tk ca-certificates`. Other Linux distributions need equivalent tools;
-their automatic package installation is not supported.
-
-If an existing dependency directory is incomplete, belongs to another source
-revision, or has tracked source edits, the installer stops instead of replacing it. Its diagnostic
-identifies the directory needing attention. An incomplete Python environment is
-also left intact for explicit repair.
-
-To repeat the full ORCAS source-install test, remove its generated `bin/`,
-`build/`, `.venv/`, and `third_party/or-tools/` directories, then rerun
-`./install.py`. Keep wanted results from `build/` first. This retains the project
-source and Git history. Ubuntu packages and user download caches remain on the
-computer, so this repeats the native compilation but does not reproduce a fresh
-operating system.
-
-For ordinary source updates after installation:
-
-```bash
-make -j2 test PYTHON=.venv/bin/python
-```
+A full source rebuild uses a new checkout or removes generated `bin/`, `build/`,
+`.venv/` and `third_party/or-tools/` directories before running the installer.
+Preserve wanted results from `build/` first. Existing Ubuntu packages and
+user download caches mean this is not equivalent to testing a fresh operating
+system.
 
 ## Removing the installation
 
-A separate uninstaller is unnecessary: the installer puts ORCAS executables,
-native dependency sources/libraries, and its Python environment inside the
-project directory. It does not install a service or add shell/PATH settings.
+To discard ORCAS build files, use `make clean`. This removes `bin/` and `build/`,
+including results stored there. The Python environment and downloaded OR-Tools
+tree can be removed separately to reclaim their space.
 
-To discard generated build files while keeping source and models, use
-`make clean`. This also removes results stored under `build/`, including the
-installation demo; keep any results you want before cleaning. The downloaded
-native dependency tree (`third_party/or-tools/`) and Python environment
-(`.venv/`) can be removed separately when you want to reclaim their space.
+To remove ORCAS completely, preserve wanted models/results and remove its
+project directory. No service or shell configuration needs undoing. Apt
+prerequisites remain available to other software, and Ubuntu manages its own
+package caches. Python and Matplotlib may also create normal user cache files.
 
-To remove ORCAS completely, keep any authored models or results you want and
-delete its project directory. Ubuntu packages installed through apt remain
-system-managed prerequisites; they may be used by other software and are not
-automatically removed with ORCAS. Package-manager download caches are also
-managed by Ubuntu. Python/Matplotlib may create their normal user cache files.
+## Dependency identity
 
-## Dependency identity and verification
+New native builds use Google's official `v9.14` tag, verified against commit
+`0d60e8afe450ec817f510aae965ab8898310cb41`. Full Git history lets OR-Tools compute
+its build number, **9.14.6206**. A compatible existing 9.14 build is reused when
+its required backend settings, headers and libraries are present, then checked
+by the project tests. Reuse does not claim byte-for-byte identity with the
+pinned source build.
 
-New source builds use Google's official `v9.14` tag, checked against commit
-`0d60e8afe450ec817f510aae965ab8898310cb41`. The complete Git history lets OR-Tools
-compute its own build number, **9.14.6206**. Source and generated files live at
-`third_party/or-tools` and `third_party/or-tools/build` respectively.
+The native configuration builds shared C++ libraries and their dependencies.
+OR-Tools 9.14 requires its Gurobi loader and MathOpt components for the complete
+MPSolver link; these build interface code without installing the commercial
+Gurobi solver. ORCAS exposes CP-SAT, CBC, HiGHS, GLPK and SCIP and does not need
+the OR-Tools Python wheel.
 
-The previously supplied native archive identifies itself as **9.14.6213**; its
-source commit was not included. A complete existing 9.14 build with the required
-backend settings and headers is reused and checked by the project tests. This
-does not assert that it is byte-identical to a new build from the pinned tag.
-
-The CMake configuration builds dependencies and shared C++ libraries, explicitly
-enables all five adapters, and disables OR-Tools language wrappers, examples,
-samples and unrelated executables. OR-Tools 9.14 requires its Gurobi loader and
-MathOpt components for a complete MPSolver link, so those upstream defaults stay
-enabled. This builds OR-Tools interface code; it does not install the commercial
-Gurobi solver or require a Gurobi license. ORCAS exposes the five backends listed
-above and does not need the OR-Tools Python wheel.
-Matplotlib is pinned in `requirements.txt`; its transitive dependencies are
-resolved by pip for the host Python version.
-
-Fresh installation has completed on Ubuntu 24.04 x86_64, including automatic
-apt setup, Python environment creation, downloading and compiling OR-Tools,
-the full project tests, and the demonstration's proven optimum of 200.
-Additional source-build verification used Ubuntu 24.04.3, GCC 13.3, CMake 3.28.3
-and Python 3.12.14. End-to-end checks passed for all five solver backends, Echo,
-hints, locks, uniqueness, Wayfinder, a 16-case WAVE study, and all three Sonar
-plots rendered without a display. Executables were exercised from another
-working directory, and rerunning the installer reused the native build.
-Opening an interactive Sonar window still needs confirmation on a desktop.
-
-Upstream references:
+`requirements.txt` pins Matplotlib. `requirements-remote.txt` pins Agent
+Messenger to a reviewed Git commit, whose dependency in turn pins NATS
+Transport. Pip resolves transitive Python packages for the host interpreter.
+Dependency source trees retain their own license notices. See the
+[third-party notices](../THIRD_PARTY_NOTICES.md) for the project's dependency
+license inventory.
 
 - [OR-Tools v9.14 release](https://github.com/google/or-tools/releases/tag/v9.14)
 - [C++ source build instructions](https://developers.google.com/optimization/install/cpp/source_linux)
 - [Pinned CMake options](https://github.com/google/or-tools/blob/0d60e8afe450ec817f510aae965ab8898310cb41/CMakeLists.txt)
-
-Dependency source trees retain their own license files. This installer builds
-them locally; this update does not redistribute their compiled libraries.
