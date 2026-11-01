@@ -9,32 +9,42 @@ library is bundled into ORCAS.
 
 ## Prepare both computers
 
-Install the same ORCAS source on the client and worker using the
-[installation guide](install.md). Run this from each complete source directory:
+Update both the client on Custard and the worker on Dibbles so they use the same
+delivery behavior. Apply `ORCAS.zip` with `python3 update.py` in the main Git
+checkout, then create the source archive:
 
 ```bash
-./install.py
+cd "$HOME/projects/orcas" &&
+python3 update.py &&
+python3 export.py --source
 ```
 
-The installer prepares both local solving and remote messaging. It installs the
-pinned Agent Messenger dependency in `.venv`; it does not install or start a
-NATS server. Use an existing broker reachable from both computers.
-
-For an older ORCAS installation that already builds and runs locally, install
-just the remote Python dependency if it is missing:
+The exporter writes `ORCAS-source.tar.gz` in that project directory. Copy it to
+`~/Downloads` on Dibbles. An installation from a source archive has no Git
+history and cannot use the updater directly. Stop its worker with Ctrl-C, then:
 
 ```bash
+tar -xzf "$HOME/Downloads/ORCAS-source.tar.gz" -C "$HOME/projects" &&
+cd "$HOME/projects/orcas" &&
+.venv/bin/python remote.py worker --server nats://127.0.0.1:4222
+```
+
+This update changes Python code and documentation; an existing current
+installation needs no native rebuild or dependency reinstall. Preserve local
+source edits before extracting over an installation. For a fresh computer,
+follow the [source installation instructions](install.md).
+
+For a first remote setup, install the optional messaging dependency in each
+ORCAS environment:
+
+```bash
+cd "$HOME/projects/orcas" &&
 .venv/bin/python -m pip install -r requirements-remote.txt
 ```
 
-The examples below use Dibbles as both worker and broker host, and Custard as
-the client. The broker listens on port 4222, with `dibbles.local` reachable from
-Custard. Substitute your own reachable broker URL where necessary. A client's
-`127.0.0.1` refers to that client, not to the worker.
-
-Keep the client and worker on matching source versions. Stop and restart the
-worker after updating its code. For the local update/export workflow, see
-[maintainer updates](install.md#maintainer-updates-and-source-exports).
+The examples assume the broker listens on port 4222 and Custard can resolve
+`dibbles.local`. Substitute your reachable broker URL where necessary. One
+broker serves both computers.
 
 ## Start the worker on Dibbles
 

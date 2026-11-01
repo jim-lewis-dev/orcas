@@ -104,6 +104,8 @@ if mode in ("double_replace", "primary_gate"):
         replacement.write_text("{")
         replacement.replace(path)
         sys.exit(0)
+    if problem.get("final_mode") == "oversize":
+        problem["solution"]["huge"] = "x" * 100000
 replacement.write_text(json.dumps(problem))
 replacement.replace(path)
 '''
@@ -186,7 +188,7 @@ class RemoteWorkerTests(unittest.TestCase):
     def wait_primary(self, job_id="test", timeout=4):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            reply = self.request("result", job_id, primary=True)
+            reply = self.request("result", job_id)
             if reply.get("result_kind") == "primary":
                 return reply
             time.sleep(0.01)
@@ -229,7 +231,7 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(self.wait_file(pid_file), pid)
         self.assertEqual(self.request("status", "one")["job"]["state"], "running")
         self.assertNotIn("problem_json", self.request("result", "one"))
-        self.assertEqual(self.request("forget", "one")["error"], "job_running")
+        self.assertEqual(self.request("ack", "one")["error"], "job_running")
         self.request("cancel", "one")
         self.assertEqual(self.done("one")["job"]["state"], "cancelled")
         self.assertTrue(self.submit(job_id="two")["ok"])
@@ -275,7 +277,7 @@ class RemoteWorkerTests(unittest.TestCase):
         with self.assertRaises(OSError):
             os.fstat(descriptor)
 
-    def test_completed_primary_is_explicit_and_final_result_supersedes_it(self):
+    def test_result_returns_completed_primary_then_final_result(self):
         between, release, primary_file = self.primary_gated()
         self.wait_file(between)
         early = self.wait_primary()
@@ -286,10 +288,12 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(early["job"]["outcome"], "optimal")
         self.assertNotIn("uniqueness", early["job"])
         self.assertEqual(early["problem_json"], primary_file.read_text())
-        for fields in ({}, {"primary": False}):
-            default = self.request("result", **fields)
-            self.assertNotIn("problem_json", default)
-            self.assertNotIn("result_kind", default)
+        again = self.request("result")
+        self.assertEqual(again["result_kind"], "primary")
+        self.assertEqual(again["problem_json"], early["problem_json"])
+        status = self.request("status")
+        self.assertNotIn("problem_json", status)
+        self.assertNotIn("result_kind", status)
         # The first completed publication is cached, not polled as an improving
         # solution stream. The final result will still be checked separately.
         with mock.patch.object(self.worker, "_saved_output", wraps=self.worker._saved_output) as read:
@@ -303,7 +307,7 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertTrue(final["job"]["primary_available"])
         self.assertIsNone(final["job"]["phase"])
         self.assertNotEqual(final["problem_json"], early["problem_json"])
-        self.assertEqual(self.request("result", primary=True), final)
+        self.assertEqual(self.request("result"), final)
         self.assertIsNone(self.worker._jobs["test"].primary)
 
     def test_saved_output_reads_opened_publication_when_path_is_replaced(self):
@@ -339,7 +343,7 @@ class RemoteWorkerTests(unittest.TestCase):
         self.primary_gated(primary_start=str(start), before_file=str(before), solution=old)
         self.wait_file(before)
         time.sleep(0.2)
-        reply = self.request("result", primary=True)
+        reply = self.request("result")
         self.assertEqual(reply["job"]["state"], "running")
         self.assertEqual(reply["job"]["phase"], "solving")
         self.assertFalse(reply["job"]["primary_available"])
@@ -347,7 +351,7 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertNotIn("problem_json", reply)
         self.request("cancel")
         self.done()
-        cancelled = self.request("result", primary=True)
+        cancelled = self.request("result")
         self.assertEqual(cancelled["job"]["state"], "cancelled")
         self.assertFalse(cancelled["job"]["primary_available"])
         self.assertIsNone(cancelled["job"]["phase"])
@@ -361,7 +365,7 @@ class RemoteWorkerTests(unittest.TestCase):
         self.request("pause")
         paused = self.wait_state("paused")
         self.assertEqual(paused["phase"], "uniqueness")
-        self.assertEqual(self.request("result", primary=True)["problem_json"], early["problem_json"])
+        self.assertEqual(self.request("result")["problem_json"], early["problem_json"])
         self.request("resume")
         self.assertEqual(self.wait_state("running")["pid"], pid)
         self.request("pause")
@@ -369,8 +373,9 @@ class RemoteWorkerTests(unittest.TestCase):
         self.request("cancel")
         final = self.done()
         self.assertEqual(final["job"]["state"], "cancelled")
-        self.assertNotIn("problem_json", final)
-        retained = self.request("result", primary=True)
+        self.assertEqual(final["result_kind"], "primary")
+        self.assertEqual(final["problem_json"], early["problem_json"])
+        retained = self.request("result")
         self.assertEqual(retained["result_kind"], "primary")
         self.assertEqual(retained["problem_json"], early["problem_json"])
         self.assertEqual(retained["job"]["objective"], 26)
@@ -386,23 +391,24 @@ class RemoteWorkerTests(unittest.TestCase):
                 release.touch()
                 failed = self.done(final_mode)
                 self.assertEqual(failed["job"]["state"], "failed")
-                self.assertNotIn("problem_json", failed)
+                self.assertEqual(failed["result_kind"], "primary")
+                self.assertEqual(failed["problem_json"], early["problem_json"])
                 self.assertTrue(failed["job"]["message"])
-                retained = self.request("result", final_mode, primary=True)
+                retained = self.request("result", final_mode)
                 self.assertEqual(retained["result_kind"], "primary")
                 self.assertEqual(retained["problem_json"], early["problem_json"])
                 self.assertEqual(retained["job"]["outcome"], "optimal")
 
     def test_bad_publications_never_signal_uniqueness_or_break_scheduler(self):
         self.worker.close()
-        self.worker = SolveWorker(self.executable, max_document_bytes=2048)
+        self.worker = SolveWorker(self.executable, max_payload=2048)
         self.addCleanup(self.worker.close)
         for fault in ("missing", "unchanged", "alter", "malformed", "oversize", "badreport", "feasible"):
             with self.subTest(fault=fault):
                 between, release, _ = self.primary_gated(fault, primary_fault=fault)
                 self.wait_file(between)
                 time.sleep(0.2)
-                reply = self.request("result", fault, primary=True)
+                reply = self.request("result", fault)
                 self.assertTrue(reply["ok"], reply)
                 self.assertEqual(reply["job"]["phase"], "solving")
                 self.assertFalse(reply["job"]["primary_available"])
@@ -426,19 +432,17 @@ class RemoteWorkerTests(unittest.TestCase):
             self.worker._jobs["test"].primary_check_at = time.monotonic() + 60
         failed = self.done()
         self.assertEqual(failed["job"]["state"], "failed")
-        self.assertNotIn("problem_json", failed)
-        retained = self.request("result", primary=True)
+        self.assertEqual(failed["result_kind"], "primary")
+        retained = self.request("result")
         self.assertEqual(retained["result_kind"], "primary")
         self.assertEqual(retained["job"]["objective"], 26)
 
-    def test_primary_flag_is_an_exact_boolean_only_on_result(self):
+    def test_result_needs_no_stage_selector_and_rejects_removed_field(self):
         self.submit()
         self.done()
-        for value in (None, 0, 1, "true", [], {}):
+        for value in (True, False, None, 0, 1, "true", [], {}):
             self.assertEqual(self.request("result", primary=value)["error"], "invalid_request")
-        for op in ("status", "cancel", "pause", "resume", "forget", "priority"):
-            self.assertEqual(self.request(op, primary=True)["error"], "invalid_request")
-        self.assertEqual(self.request("result", primary=False)["result_kind"], "final")
+        self.assertEqual(self.request("result")["result_kind"], "final")
 
     def test_phase_remains_unstarted_for_queued_and_held_jobs(self):
         heartbeat, _ = self.gated("active")
@@ -523,19 +527,104 @@ class RemoteWorkerTests(unittest.TestCase):
 
     def test_payload_output_and_retained_job_limits(self):
         self.worker.close()
-        self.worker = SolveWorker(self.executable, max_jobs=1, max_document_bytes=2048)
+        self.worker = SolveWorker(self.executable, max_jobs=1, max_payload=2048)
         self.addCleanup(self.worker.close)
         self.assertEqual(self.request("submit", problem_json="x" * 2049)["error"], "document_too_large")
         self.submit("oversize")
         result = self.done()
         self.assertEqual(result["job"]["state"], "failed")
-        self.assertIn("document limit", result["job"]["message"])
+        self.assertIn("broker payload limit is 2048 bytes", result["job"]["message"])
         self.assertNotIn("problem_json", result)
         self.assertEqual(self.submit(job_id="next")["error"], "capacity")
-        self.assertTrue(self.request("forget")["ok"])
+        self.assertTrue(self.request("ack")["ok"])
         self.assertEqual(self.request("status")["error"], "unknown_job")
         self.assertTrue(self.submit(job_id="next")["ok"])
         self.assertEqual(self.done("next")["job"]["state"], "succeeded")
+
+    def test_final_result_remains_until_acknowledged_and_cleanup_is_idempotent(self):
+        self.worker.close()
+        self.worker = SolveWorker(self.executable, max_jobs=1)
+        self.addCleanup(self.worker.close)
+        first = self.submit()["job"]
+        final = self.done()
+        self.assertEqual(self.request("result")["problem_json"], final["problem_json"])
+        self.assertEqual(self.submit(job_id="next")["error"], "capacity")
+        reply = self.request("ack")
+        self.assertEqual(reply, {"ok": True, "instance": self.worker.instance, "acknowledged": "test"})
+        self.assertEqual(self.request("ack"), reply)
+        self.assertEqual(self.request("result")["error"], "unknown_job")
+        second = self.submit(job_id="next")["job"]
+        self.assertEqual(second["number"], first["number"] + 1)
+        self.assertNotEqual(second["name"], first["name"])
+        self.assertEqual(self.request("ack"), reply)
+        self.assertEqual(self.done("next")["job"]["state"], "succeeded")
+
+    def test_ack_requires_exact_identity_and_matching_worker(self):
+        self.submit()
+        self.done()
+        base = {"op": "ack", "instance": self.worker.instance}
+        for fields in ({}, {"job": "1"}, {"job_id": "test", "job": "1"},
+                       {"job_id": ""}, {"job_id": []}, {"job_id": "a" * 65},
+                       {"job_id": "../test"}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.worker.handle({**base, **fields})["error"], "invalid_request")
+        for job_id in ("test", "absent"):
+            reply = self.worker.handle({**base, "instance": "previous", "job_id": job_id})
+            self.assertEqual(reply["error"], "worker_restarted")
+        self.assertEqual(self.request("forget")["error"], "invalid_request")
+        self.assertEqual(self.request("result")["result_kind"], "final")
+        self.assertTrue(self.request("ack")["ok"])
+
+    def test_primary_delivery_cannot_ack_unfinished_uniqueness(self):
+        between, release, _ = self.primary_gated()
+        self.wait_file(between)
+        primary = self.wait_primary()
+        self.assertEqual(self.request("ack")["error"], "job_running")
+        self.assertEqual(self.request("result")["problem_json"], primary["problem_json"])
+        release.touch()
+        self.assertEqual(self.done()["result_kind"], "final")
+        self.assertTrue(self.request("ack")["ok"])
+        self.assertEqual(self.worker.handle({"op": "ping"})["retained_jobs"], 0)
+
+    def test_failed_and_cancelled_outcomes_are_retained_until_acknowledged(self):
+        self.submit("fail", job_id="failed")
+        self.assertEqual(self.done("failed")["job"]["state"], "failed")
+        self.submit("slow", job_id="cancelled")
+        self.request("cancel", "cancelled")
+        self.assertEqual(self.done("cancelled")["job"]["state"], "cancelled")
+        for job_id in ("failed", "cancelled"):
+            self.assertNotIn("problem_json", self.request("result", job_id))
+            self.assertTrue(self.request("ack", job_id)["ok"])
+            self.assertEqual(self.request("result", job_id)["error"], "unknown_job")
+            self.assertTrue(self.request("ack", job_id)["ok"])
+
+    def test_oversized_final_keeps_the_deliverable_completed_answer(self):
+        self.worker.close()
+        self.worker = SolveWorker(self.executable, max_payload=2048)
+        self.addCleanup(self.worker.close)
+        between, release, _ = self.primary_gated(final_mode="oversize")
+        self.wait_file(between)
+        primary = self.wait_primary()
+        release.touch()
+        failed = self.done()
+        self.assertEqual(failed["job"]["state"], "failed")
+        self.assertIn("broker payload limit is 2048 bytes", failed["job"]["message"])
+        self.assertEqual(failed["problem_json"], primary["problem_json"])
+        self.assertEqual(failed["result_kind"], "primary")
+        self.assertTrue(self.request("ack")["ok"])
+
+    def test_document_size_follows_broker_limit_without_an_independent_one_mib_cap(self):
+        self.worker.close()
+        self.worker = SolveWorker(self.executable, max_payload=2 * 1024 * 1024)
+        self.addCleanup(self.worker.close)
+        original = self.model(padding="x" * (1024 * 1024 + 1))
+        self.assertTrue(self.request("submit", problem_json=original)["ok"])
+        result = self.done()
+        self.assertEqual(result["job"]["state"], "succeeded")
+        self.assertGreater(len(result["problem_json"]), 1024 * 1024)
+        for limit in (0, -1, True, 1.5, "2048"):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "max_payload"):
+                SolveWorker(self.executable, max_payload=limit)
 
     def test_validation_and_stale_worker_instance_have_no_side_effects(self):
         for request in (None, [], {}, {"op": "unknown"}, {"op": "ping", "unexpected": 1}):
@@ -812,9 +901,9 @@ class RemoteWorkerTests(unittest.TestCase):
         self.wait_state("running", "internal")
         self.assertTrue(command("cancel", "1")["ok"])
         self.done("internal")
-        forgotten = command("forget", job["name"])
-        self.assertEqual(forgotten, {"ok": True, "instance": self.worker.instance,
-                                    "forgotten": "internal", "name": job["name"], "number": 1})
+        acknowledged = self.request("ack", "internal")
+        self.assertEqual(acknowledged, {"ok": True, "instance": self.worker.instance,
+                                       "acknowledged": "internal"})
         self.assertEqual(command("status", "1")["error"], "unknown_job")
         next_job = self.submit(job_id="next")["job"]
         self.assertEqual(next_job["number"], 2)
@@ -884,7 +973,11 @@ class RemoteWorkerTests(unittest.TestCase):
             result = self.done(name)
             self.assertEqual(result["job"]["state"], "failed", result)
             self.assertNotIn("uniqueness", result["job"])
-            self.assertNotIn("problem_json", result)
+            if name == "missing":
+                self.assertEqual(result["result_kind"], "primary")
+                self.assertEqual(json.loads(result["problem_json"])["solution"]["objective"], 26)
+            else:
+                self.assertNotIn("problem_json", result)
             self.assertIn("uniqueness report", result["job"]["message"])
         for value in (None, 1, 0, "true", [], {}):
             self.assertEqual(self.submit(job_id="invalid", settings={"uniqueness": value})["error"],

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Submit and manage remote ORCAS solves through Agent Messenger."""
+"""Solve and manage remote ORCAS jobs through Agent Messenger."""
 
 import argparse
 import contextlib
@@ -71,10 +71,14 @@ def messaging():
                           ".venv/bin/python -m pip install -r requirements-remote.txt") from error
 
     class BoundedTransport(NatsTransport):
+        @property
+        def max_payload(self):
+            return self._nc.max_payload
+
         def publish(self, topic, data, *, timeout=None):
             # The reviewed, pinned transport owns this nats-py connection.
             # Inspect its negotiated limit, including Messenger's encoded envelope.
-            limit = self._nc.max_payload
+            limit = self.max_payload
             if len(data) > limit:
                 raise MessageTooLarge(f"Encoded message is {len(data)} bytes; "
                                       f"the broker limit is {limit} bytes")
@@ -95,9 +99,10 @@ def connection(args, on_event=None):
             options["user_credentials"] = os.environ["NATS_CREDS"]
         owner = Transport(args.server, connect_timeout=args.request_timeout,
                           operation_timeout=args.request_timeout, **options)
-        owner = AgentMessenger(args.name or "orcas-client-" + uuid.uuid4().hex[:12],
-                               owner, prefix=args.prefix, on_event=on_event)
-        yield owner
+        transport = owner
+        name = args.name if args.command == "worker" else "orcas-client-" + uuid.uuid4().hex[:12]
+        owner = AgentMessenger(name, transport, prefix="agents", on_event=on_event)
+        yield owner, transport
     except errors as error:
         raise RemoteError(str(error)) from error
     finally:
@@ -127,13 +132,13 @@ def run_worker(args):
             except queue.Full:
                 print("Request backlog full; request was not accepted.", file=sys.stderr)
 
-    worker = SolveWorker(args.executable, max_jobs=args.max_jobs,
-                         max_document_bytes=args.max_document_bytes)
+    worker = None
     previous = {}
     for sig in (signal.SIGINT, signal.SIGTERM):
         previous[sig] = signal.signal(sig, lambda signum, frame: stopping.set())
     try:
-        with connection(args, incoming) as messenger:
+        with connection(args, incoming) as (messenger, transport):
+            worker = SolveWorker(args.executable, max_jobs=args.max_jobs, max_payload=transport.max_payload)
             print(f"{messenger.name} ready; priority queue, one running solve.", flush=True)
             while not stopping.is_set():
                 try:
@@ -165,7 +170,8 @@ def run_worker(args):
                         # A lost/expired reply does not undo a submission or cancel a solve.
                         print(f"Could not reply: {error}", file=sys.stderr)
     finally:
-        worker.close()
+        if worker is not None:
+            worker.close()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
     return 0
@@ -245,14 +251,9 @@ def request(messenger, args, payload):
         raise WorkerError(reply["error"], reply["message"])
     if "instance" in payload and instance != payload["instance"]:
         raise RemoteError("Worker reply belongs to a different instance")
-    if payload["op"] == "forget":
-        validate_identity(reply)
-        if (not isinstance(reply.get("forgotten"), str)
-                or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", reply["forgotten"])):
-            raise RemoteError("Worker returned an invalid forgotten job")
-        if ("job_id" in payload and reply.get("forgotten") != payload["job_id"]
-                or "job" in payload and not matches_selector(reply, payload["job"])):
-            raise RemoteError("Worker reply belongs to a different job")
+    if payload["op"] == "ack":
+        if reply.get("acknowledged") != payload["job_id"]:
+            raise RemoteError("Worker acknowledged a different job")
     elif payload["op"] == "list":
         jobs = reply.get("jobs")
         if not isinstance(jobs, list):
@@ -313,12 +314,15 @@ class OutputFile:
     def save(self, text):
         if self.read_current() != self.before:
             raise RemoteError("Output changed while waiting; retrieve the retained result to another path")
+        data = text.encode("utf-8")
+        if data == self.before:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".remote-", delete=False) as stream:
                 temporary = Path(stream.name)
-                stream.write(text.encode("utf-8"))
+                stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
             if self.read_current() != self.before:
@@ -327,6 +331,7 @@ class OutputFile:
                 temporary.chmod(stat.S_IMODE(self.path.stat().st_mode))
             os.replace(temporary, self.path)
             temporary = None
+            self.before = data
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -392,7 +397,7 @@ def show_job(reply, details=False):
         print(f"Number: {job['number']:05d}")
         print(f"Priority: {job['priority']}")
         print(f"Backend: {job['backend']}")
-        print("Primary: " + ("available" if job["primary_available"] else "not available"))
+        print("Answer: " + ("available" if job["primary_available"] else "not available"))
         for field, label in (("active_seconds", "Active"), ("elapsed_seconds", "Elapsed")):
             if field in job:
                 print(f"{label}: {job[field]:.3f} s")
@@ -409,7 +414,7 @@ def show_list(jobs):
     if not jobs:
         print("No jobs.")
         return
-    rows = [("ID", "JOB", "STATE", "PRIORITY", "PRIMARY", "UTILITY", "UNIQUENESS")]
+    rows = [("ID", "JOB", "STATE", "PRIORITY", "ANSWER", "UTILITY", "UNIQUENESS")]
     rows += [(f"{job['number']:05d}", job["name"],
               state_label(job) + (f" / {job['phase']}" if job["phase"] else ""),
               str(job["priority"]), "yes" if job["primary_available"] else "-",
@@ -420,9 +425,6 @@ def show_list(jobs):
 
 
 def show_control(command, reply):
-    if command == "forget":
-        print(f"Forgot {reply['name']}.")
-        return
     job = reply["job"]
     name = job["name"]
     if command == "pause":
@@ -438,14 +440,14 @@ def show_control(command, reply):
             print(f"{name}: {job['state']}.")
 
 
-def result_kind(reply, primary=False):
+def result_kind(reply):
     job = reply["job"]
     has_result = "problem_json" in reply
     kind = reply.get("result_kind")
     if not has_result:
         if "result_kind" in reply:
             raise RemoteError("Worker returned a result kind without the solved problem")
-        if job["state"] == "succeeded" or primary and job["primary_available"]:
+        if job["primary_available"]:
             raise RemoteError("Worker omitted the solved problem")
         return None
     if (not isinstance(reply["problem_json"], str)
@@ -453,19 +455,19 @@ def result_kind(reply, primary=False):
             or not job["primary_available"]
             or kind == "final" and job["state"] != "succeeded"
             or kind == "primary" and (
-                not primary or job["state"] == "succeeded"
+                job["state"] == "succeeded"
                 or not job.get("settings", {}).get("uniqueness", False)
                 or job["outcome"] != "optimal")):
         raise RemoteError("Worker returned an invalid result kind for the requested stage")
     return kind
 
 
-def finish(reply, output, require_uniqueness=False, primary=False, progress=None):
+def finish(reply, output, require_uniqueness=False, progress=None):
     (progress or Progress()).show(reply)
     job = reply["job"]
     state = job["state"]
     show_failure(job)
-    kind = result_kind(reply, primary)
+    kind = result_kind(reply)
     if kind is not None:
         text = reply["problem_json"]
         result = decode(text)
@@ -484,8 +486,6 @@ def finish(reply, output, require_uniqueness=False, primary=False, progress=None
                     or "uniqueness" in job and uniqueness["status"] != job["uniqueness"]):
                 raise RemoteError("Worker returned invalid or missing uniqueness metadata")
         output.save(text)
-        if kind == "primary":
-            print("Result: completed primary answer")
         print(f"{solution['status']}: utility {solution['objective']}")
         if uniqueness is not None:
             print(f"Uniqueness: {uniqueness['status']}")
@@ -495,29 +495,55 @@ def finish(reply, output, require_uniqueness=False, primary=False, progress=None
             elif state in {"cancelled", "failed"} and job.get("settings", {}).get("uniqueness", False):
                 print("Uniqueness: unfinished")
         show_timing(job)
-        print(f"Saved: {output.path}")
-        return 0
-    if job["primary_available"]:
-        print("Completed primary answer retained. Retrieve it with "
-              f"remote.py result {job['number']} --primary -o FILE (with the same connection options).")
+        print(f"Saved: {output.path}", flush=True)
+        return 1 if state in {"failed", "cancelled"} else 0
     show_timing(job)
-    return 1 if state in TERMINAL else 2
+    if state not in TERMINAL:
+        raise RemoteError("Worker did not return the completed answer it reported available")
+    return 1
 
 
-def wait_for_result(messenger, args, instance, job_id, output, progress, initial=None,
-                    primary=False, require_uniqueness=False):
-    payload = {"op": "result", "instance": instance, "job_id": job_id}
-    if primary:
-        payload["primary"] = True
+def acknowledge(messenger, args, instance, job_id):
+    # Saving and reporting happen first. Retrying this terminal-only operation
+    # is safe even if the first reply was lost after the worker removed the job.
+    payload = {"op": "ack", "instance": instance, "job_id": job_id}
+    error = None
+    for attempt in range(2):
+        try:
+            request(messenger, args, payload)
+            return
+        except KeyboardInterrupt:
+            error = "interrupted"
+            break
+        except Exception as failure:
+            error = str(failure)
+            if isinstance(failure, WorkerError):
+                break
+    print(f"Final outcome delivered, but worker cleanup was not confirmed: {error}. "
+          "Use remote.py list to check the worker.", file=sys.stderr)
+
+
+def wait_for_result(messenger, args, instance, job_id, output, progress, initial=None):
+    payload = {"op": "status", "instance": instance, "job_id": job_id}
     reply = initial
+    answer_saved = False
     while True:
         if reply is None:
             reply = request(messenger, args, payload)
         progress.show(reply)
-        kind = result_kind(reply, primary)
-        if reply["job"]["state"] in TERMINAL or kind is not None:
-            return finish(reply, output, require_uniqueness=require_uniqueness,
-                          primary=primary, progress=progress)
+        job = reply["job"]
+        if job["state"] in TERMINAL or job["primary_available"] and not answer_saved:
+            saved = request(messenger, args, {**payload, "op": "result"})
+            if job["state"] in TERMINAL and saved["job"]["state"] != job["state"]:
+                raise RemoteError("Worker returned a changed state for a completed job")
+            code = finish(saved, output, require_uniqueness=getattr(args, "uniqueness", False),
+                          progress=progress)
+            answer_saved = saved["job"]["primary_available"]
+            if saved["job"]["state"] in TERMINAL:
+                sys.stdout.flush()
+                sys.stderr.flush()
+                acknowledge(messenger, args, instance, job_id)
+                return code
         time.sleep(0.25)
         reply = None
 
@@ -526,30 +552,24 @@ def run_client(args):
     selector = getattr(args, "job", None)
     if selector is not None:
         validate_selector(selector)
-    if args.command in {"solve", "submit"} and not valid_filename(args.input.name):
+    if args.command == "solve" and not valid_filename(args.input.name):
         raise RemoteError("Input filename must be a printable basename of at most 255 UTF-8 bytes")
     output = OutputFile(args.output) if getattr(args, "output", None) is not None else None
     # Read/compile before connecting; the client input is never written by submission.
-    problem = read_problem(args.input) if args.command in {"solve", "submit"} else None
+    problem = read_problem(args.input) if args.command == "solve" else None
     pending_submission = False
     accepted_name = None
     try:
-        with connection(args) as messenger:
+        with connection(args) as (messenger, _transport):
             ready = request(messenger, args, {"op": "ping"})
             instance = ready["instance"]
-            if args.command == "ping":
-                print(f"{args.worker} is ready.")
-                retained, maximum = ready.get("retained_jobs"), ready.get("max_jobs")
-                if type(retained) is int and type(maximum) is int:
-                    print(f"Jobs retained: {retained}/{maximum}")
-                return 0
             if args.command == "list":
                 reply = request(messenger, args, {"op": "list", "instance": instance})
                 show_list(reply["jobs"])
                 return 0
-            if args.command in {"solve", "submit"}:
+            if args.command == "solve":
                 job_id = uuid.uuid4().hex
-                settings = {"backend": args.backend, "time_limit": args.time_limit}
+                settings = {"backend": args.backend, "time_limit": 0}
                 if args.threads is not None:
                     settings["threads"] = args.threads
                 if args.seed is not None:
@@ -572,24 +592,18 @@ def run_client(args):
                 progress = Progress()
                 progress.show(accepted)
                 print(f"Accepted by {args.worker}.", flush=True)
-                if args.command == "submit":
-                    return 0
-                return wait_for_result(messenger, args, instance, job_id, output, progress,
-                                       require_uniqueness=args.uniqueness)
-            payload = {"op": args.command, "instance": instance, "job": selector}
+                return wait_for_result(messenger, args, instance, job_id, output, progress, initial=accepted)
+            payload = {"op": "status" if args.command == "result" else args.command,
+                       "instance": instance, "job": selector}
             if args.command == "priority":
                 payload["priority"] = args.priority
-            if args.command == "result" and args.primary:
-                payload["primary"] = True
             reply = request(messenger, args, payload)
             if args.command == "result":
                 accepted_name = reply["job"]["name"]
-                if args.wait:
-                    # Resolve the public selector once. Internal identity and the
-                    # worker instance keep later polls tied to this exact job.
-                    return wait_for_result(messenger, args, instance, reply["job"]["job_id"],
-                                           output, Progress(), initial=reply, primary=args.primary)
-                return finish(reply, output, primary=args.primary)
+                # Resolve the public selector once, then keep every poll and the
+                # eventual answer bound to this exact job and worker instance.
+                return wait_for_result(messenger, args, instance, reply["job"]["job_id"],
+                                       output, Progress(), initial=reply)
             if args.command == "status":
                 show_job(reply, details=True)
             else:
@@ -636,56 +650,44 @@ def positive_integer(value):
     return number
 
 
-def unlimited(value):
-    number = nonnegative(value)
-    if number != 0:
-        raise argparse.ArgumentTypeError(
-            "must be 0: remote pause/resume requires unlimited solver time; cancel jobs explicitly")
-    return number
-
-
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
-    for command in ("worker", "solve", "submit", "ping", "list", "status", "result",
-                    "pause", "resume", "priority", "cancel", "forget"):
-        part = commands.add_parser(command)
+    descriptions = {
+        "solve": "Start a solve and stay attached through all requested work.",
+        "status": "Inspect an existing job without waiting.",
+        "result": "Reattach to a job, saving its answer and waiting for requested uniqueness."
+    }
+    for command in ("worker", "solve", "list", "status", "result",
+                    "pause", "resume", "priority", "cancel"):
+        part = commands.add_parser(command, help=descriptions.get(command),
+                                   description=descriptions.get(command))
         part.add_argument("--server", default=os.environ.get("ORCAS_NATS_SERVER", "nats://127.0.0.1:4222"),
                           help="NATS URL (default: ORCAS_NATS_SERVER or localhost:4222)")
-        part.add_argument("--prefix", default="agents", help="Agent Messenger subject prefix")
-        part.add_argument("--name", default="orcas-dibbles" if command == "worker" else None,
-                          help="unique Messenger peer name (clients default to a random name)")
         part.add_argument("--request-timeout", type=positive, default=5.0,
                           help="seconds per network request; does not limit the solve")
         if command == "worker":
+            part.add_argument("--name", default="orcas-dibbles", help="worker Messenger name")
             part.add_argument("--executable", type=Path, default=ROOT / "bin/orcas")
             part.add_argument("--max-jobs", type=positive_integer, default=16,
                               help="maximum retained jobs, including queued, paused and completed jobs")
-            part.add_argument("--max-document-bytes", type=positive_integer, default=1024 * 1024)
         else:
             part.add_argument("--worker", default="orcas-dibbles", help="worker Messenger name")
-        if command in {"solve", "submit"}:
+        if command == "solve":
             part.add_argument("input", type=Path, help="problem JSON or Echo source")
             part.add_argument("--backend", choices=("cp_sat", "cbc", "highs", "glpk", "scip"), default="cp_sat")
             part.add_argument("--priority", type=nonnegative, default=0,
                               help="higher values run first; equal priorities use submission order")
-            part.add_argument("--time-limit", type=unlimited, default=0,
-                              help="must be 0 (unlimited) while remote pause/resume is enabled")
             part.add_argument("--threads", type=nonnegative)
             part.add_argument("--seed", type=nonnegative)
             part.add_argument("--uniqueness", action="store_true",
                               help="check whether the optimal event schedule is unique (unlimited analysis)")
-        elif command in {"status", "result", "pause", "resume", "priority", "cancel", "forget"}:
+        elif command in {"status", "result", "pause", "resume", "priority", "cancel"}:
             part.add_argument("job", help="job name or number shown by list, such as camera-00001 or 1")
             if command == "priority":
                 part.add_argument("priority", type=nonnegative, help="new priority; higher values run first")
         if command in {"solve", "result"}:
             part.add_argument("-o", "--output", type=Path, required=True, help="save the solved problem here")
-        if command == "result":
-            part.add_argument("--wait", action="store_true",
-                              help="wait for this existing job; does not submit another solve")
-            part.add_argument("--primary", action="store_true",
-                              help="retrieve the completed primary answer before uniqueness finishes")
     return result
 
 

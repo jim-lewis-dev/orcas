@@ -185,41 +185,22 @@ Resuming a live process continues its internal search. Submitting a checked
 solution starts a new search using the existing implicit hint behavior. Neither
 operation depends on mandatory event starts or a separate lock facility.
 
-## GitHub preparation
+## Prepare GitHub in parallel
 
-The public-facing README now leads with installation, a working example and
-links to detailed guides. The installer prepares plotting and remote messaging
-in the same project environment. The project [MIT license](../LICENSE) and
-[third-party notices](../THIRD_PARTY_NOTICES.md) distinguish ORCAS source from
-its dependencies. The [CI workflow](../.github/workflows/test.yml) is configured
-for Ubuntu 24.04 and requires the real-broker integration tests; it always runs
-the installer and project tests, including when native dependencies are cached.
+1. Keep the README's export, install, solve, and test commands concise and
+   reproducible. Link detailed documentation instead of making a new user read
+   every feature before the first solve.
+2. Choose the repository destination, visibility, and project license. The
+   current source has no top-level project license. Review bundled third-party
+   notices and dependency requirements before public distribution.
+3. Review the files to be published: source, examples, documentation, and tests;
+   exclude credentials, personal material, generated results, dependency builds,
+   and update packages.
+4. Add repeatable CI using the documented build and test commands. Cache expensive
+   dependencies without allowing a cache hit to substitute for project tests.
+5. Verify installation and the demonstration from a clean clone, then publish
+   when the repository and release choices are settled.
 
-The intended repository is `jim-lewis-dev/orcas`. Preparation does not publish
-it. Before the first push:
-
-1. Review the intended source, examples, documentation and tests. Exclude
-   credentials, private material, generated results, dependency builds and
-   update archives.
-2. Keep the maintainer's update/export helpers local. If they are already
-   tracked, remove only their Git index entries with the command below.
-3. Check installation and the demonstration from a clean checkout, and include
-   the repeatable CI workflow. The first GitHub Actions run can only be
-   confirmed after publication.
-4. Publish after the repository destination and visibility are approved.
-
-From the main Git checkout, this preparation command leaves the helper files
-on disk while stopping Git from tracking them:
-
-```bash
-git rm --cached --ignore-unmatch -- update.py export.py tests/test_update.py tests/test_export.py
-```
-
-Review and commit that index change with the intended publication files. The
-installer and updater do not run it automatically. The source exporter includes
-these four known local files when present so the maintainer's archive workflow
-continues to work; a public clone does not require them to install or run ORCAS.
-
-Once published, cloning replaces source-archive transfer and extraction; the
-same `./install.py` command builds the checkout. No GitHub push is part of this
-preparation update.
+Publishing is not required for the first remote solve. Once the repository is
+available, cloning replaces source-archive extraction; the same installer and
+solver commands follow. No GitHub push is part of this update.

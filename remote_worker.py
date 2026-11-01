@@ -186,17 +186,18 @@ def _checked_output(original, saved, uniqueness=False):
 class SolveWorker:
     """Schedule bounded, session-local jobs; only the scheduler touches children."""
 
-    def __init__(self, executable: Path, max_jobs=16, max_document_bytes=1024 * 1024):
+    def __init__(self, executable: Path, max_jobs=16, max_payload=None):
         if sys.platform != "linux":
             raise ValueError("The remote solver worker currently requires Linux")
         self.executable = Path(executable).expanduser().resolve()
         if not self.executable.is_file() or not os.access(self.executable, os.X_OK):
             raise ValueError(f"ORCAS executable is missing or not executable: {self.executable}")
-        for name, value in (("max_jobs", max_jobs), ("max_document_bytes", max_document_bytes)):
-            if type(value) is not int or value < 1:
-                raise ValueError(f"{name} must be a positive integer")
+        if type(max_jobs) is not int or max_jobs < 1:
+            raise ValueError("max_jobs must be a positive integer")
+        if max_payload is not None and (type(max_payload) is not int or max_payload < 1):
+            raise ValueError("max_payload must be a positive integer")
         self.max_jobs = max_jobs
-        self.max_document_bytes = max_document_bytes
+        self.max_payload = max_payload
         self.instance = uuid.uuid4().hex
         self._condition = threading.Condition(threading.RLock())
         self._jobs: dict[str, _Job] = {}
@@ -249,19 +250,17 @@ class SolveWorker:
                     raise _RequestError("invalid_request", "Request must be an object")
                 op = request.get("op")
                 if not isinstance(op, str) or op not in {
-                        "ping", "list", "submit", "status", "result", "cancel", "forget", "pause", "resume", "priority"}:
+                        "ping", "list", "submit", "status", "result", "cancel", "ack", "pause", "resume", "priority"}:
                     raise _RequestError("invalid_request", "Unknown operation")
                 fields = {"op"} if op == "ping" else {"op", "instance"}
                 if op == "submit":
                     fields |= {"job_id", "problem_json", "settings", "priority", "filename"}
+                elif op == "ack":
+                    fields.add("job_id")
                 elif op not in {"ping", "list"}:
                     fields |= {"job_id", "job"}
                 if op == "priority":
                     fields.add("priority")
-                if op == "result":
-                    fields.add("primary")
-                    if "primary" in request and type(request["primary"]) is not bool:
-                        raise _RequestError("invalid_request", "primary must be a boolean")
                 if set(request) - fields:
                     raise _RequestError("invalid_request", "Request contains unsupported fields")
                 if op == "ping":
@@ -271,17 +270,21 @@ class SolveWorker:
                 if op == "list":
                     return self._reply(jobs=[self._snapshot(job) for job in sorted(
                         self._jobs.values(), key=lambda job: (-job.priority, job.order))])
-                if op == "submit":
+                if op in {"submit", "ack"}:
                     job_id = request.get("job_id")
                     if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
                         raise _RequestError("invalid_request", "job_id must contain 1-64 letters, digits, underscores or hyphens")
-                    return self._submit(job_id, request)
+                    if op == "submit":
+                        return self._submit(job_id, request)
+                    job = self._jobs.get(job_id)
+                    if job is not None:
+                        if job.state not in TERMINAL:
+                            raise _RequestError("job_running", "Final delivery cannot be acknowledged while work remains")
+                        del self._jobs[job_id]
+                    # Retrying a lost acknowledgement does not need a retained
+                    # receipt; the instance and exact ID prevent deleting another job.
+                    return self._reply(acknowledged=job_id)
                 job = self._find_job(request)
-                if op == "forget":
-                    if job.state not in TERMINAL:
-                        raise _RequestError("job_running", "Cancel or finish the job before forgetting it")
-                    del self._jobs[job.job_id]
-                    return self._reply(forgotten=job.job_id, name=job.name, number=job.order)
                 if op in {"pause", "resume", "priority"}:
                     if job.state in TERMINAL | {"cancelling"}:
                         raise _RequestError("job_finished", "This job is finished or being cancelled")
@@ -300,7 +303,7 @@ class SolveWorker:
                 if op == "result" and job.state == "succeeded":
                     reply["problem_json"] = job.result
                     reply["result_kind"] = "final"
-                elif op == "result" and request.get("primary") and job.primary is not None:
+                elif op == "result" and job.primary is not None:
                     reply["problem_json"] = job.primary
                     reply["result_kind"] = "primary"
                 return reply
@@ -326,7 +329,7 @@ class SolveWorker:
             else:
                 job = next((job for job in self._jobs.values() if job.name == selector), None)
         if job is None:
-            raise _RequestError("unknown_job", "Job is unknown or was explicitly forgotten; use list")
+            raise _RequestError("unknown_job", "Job is unknown or its final outcome was already delivered; use list")
         return job
 
     def _submit(self, job_id, request):
@@ -338,8 +341,9 @@ class SolveWorker:
             encoded = original.encode("utf-8")
         except UnicodeError:
             raise _RequestError("invalid_request", "problem_json must be valid UTF-8 text") from None
-        if len(encoded) > self.max_document_bytes:
-            raise _RequestError("document_too_large", "Problem exceeds the worker document limit")
+        if self.max_payload is not None and len(encoded) > self.max_payload:
+            raise _RequestError("document_too_large", f"Problem is {len(encoded)} bytes; "
+                                f"the broker payload limit is {self.max_payload} bytes")
         settings = _settings(request.get("settings", {}))
         priority = _priority(request.get("priority", 0))
         fingerprint = hashlib.sha256(encoded + b"\0" + json.dumps(
@@ -350,7 +354,7 @@ class SolveWorker:
                 raise _RequestError("conflict", "This job_id already identifies a different submission")
             return self._reply(job=self._snapshot(previous))
         if len(self._jobs) >= self.max_jobs:
-            raise _RequestError("capacity", "Retained job capacity reached; forget a completed job")
+            raise _RequestError("capacity", "Job capacity reached; finish or retrieve existing jobs before submitting more")
         self._sequence += 1
         name = f"{Path(filename).stem or filename}-{self._sequence:05d}"
         job = _Job(job_id, fingerprint, settings, original, priority, self._sequence, filename, name)
@@ -439,12 +443,13 @@ class SolveWorker:
             identity = os.fstat(stream.fileno())
             if job.original_identity == (identity.st_dev, identity.st_ino):
                 raise ValueError("ORCAS did not replace the input with a newly saved result")
-            if identity.st_size > self.max_document_bytes:
-                raise ValueError("Saved result exceeds the worker document limit")
-            data = stream.read(self.max_document_bytes + 1)
+            if self.max_payload is not None and identity.st_size > self.max_payload:
+                raise ValueError(f"Saved result is {identity.st_size} bytes; "
+                                 f"the broker payload limit is {self.max_payload} bytes")
+            data = stream.read(-1 if self.max_payload is None else self.max_payload + 1)
             after = os.fstat(stream.fileno())
-        if len(data) > self.max_document_bytes:
-            raise ValueError("Saved result exceeds the worker document limit")
+        if self.max_payload is not None and len(data) > self.max_payload:
+            raise ValueError(f"Saved result exceeds the broker payload limit of {self.max_payload} bytes")
         if (identity.st_size, identity.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise ValueError("Saved result changed while being read")
         return data.decode("utf-8")
