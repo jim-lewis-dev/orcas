@@ -42,6 +42,17 @@ if mode == "gated":
         temporary.write_text(str(counter))
         temporary.replace(heartbeat)
         time.sleep(0.005)
+if mode == "cooperative":
+    progress = Path(sys.argv[sys.argv.index("--progress-file") + 1])
+    stop = Path(sys.argv[sys.argv.index("--stop-file") + 1])
+    progress.write_text(json.dumps({"objective": None if problem.get("no_answer") else 21,
+                                   "best_bound": 35,
+                                   "last_improvement_at": None if problem.get("no_answer") else time.time() - 30}))
+    while not stop.exists():
+        time.sleep(0.005)
+    if problem.get("no_answer"):
+        print("Status: unknown", file=sys.stderr)
+        sys.exit(1)
 if mode in ("slow", "stubborn"):
 
     if mode == "stubborn":
@@ -62,6 +73,8 @@ horizon = problem["simulation_duration"]
 problem["solution"] = {"status": "optimal", "objective": 26,
     "event_timeline": {"simulation_duration": horizon, "starts": [[] for _ in range(horizon + 1)]},
     "resource_timeline": {"simulation_duration": horizon, "levels": {}}}
+if mode == "cooperative":
+    problem["solution"].update(status="feasible", objective=21, best_bound=35)
 if mode == "badresult":
     problem["solution"]["objective"] = True
 if mode == "oversize":
@@ -96,6 +109,9 @@ if mode in ("double_replace", "primary_gate"):
         Path(problem["primary_file"]).write_text(primary_raw)
     Path(problem["between_file"]).write_text(str(path.stat().st_ino) if path.exists() else "missing")
     while not Path(problem["release"]).exists():
+        if "--stop-file" in sys.argv and Path(sys.argv[sys.argv.index("--stop-file") + 1]).exists():
+            problem["solution"]["uniqueness"]["status"] = "undetermined"
+            break
         time.sleep(0.005)
     if problem.get("final_mode") == "fail":
         print("Status: error", file=sys.stderr)
@@ -213,9 +229,86 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(result["job"]["state"], "succeeded")
         self.assertEqual(result["job"]["objective"], 26)
         self.assertEqual(raw_file.read_text(), original)
-        self.assertEqual(json.loads(args_file.read_text()), ["--backend", "cp_sat", "--time-limit", "0", "--threads", "1"])
+        args = json.loads(args_file.read_text())
+        options = dict(zip(args[::2], args[1::2]))
+        self.assertTrue(options.pop("--progress-file"))
+        self.assertTrue(options.pop("--stop-file"))
+        self.assertEqual(options, {"--backend": "cp_sat", "--time-limit": "0", "--threads": "1"})
         self.assertEqual(json.loads(result["problem_json"])["solution"]["status"], "optimal")
         self.assertEqual(self.worker.handle({"op": "ping"})["active_job"], None)
+
+    def wait_score(self, job_id="test", score=21):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            job = self.state(job_id)
+            if job.get("best_score") == score:
+                return job
+            time.sleep(0.01)
+        self.fail(f"Incumbent was never published: {job}")
+
+    def test_live_score_and_bound_are_distinct_from_a_retrievable_answer(self):
+        self.assertTrue(self.worker.handle({"op": "ping"})["keep_best"])
+        self.submit("cooperative")
+        job = self.wait_score()
+        self.assertEqual(job["best_bound"], 35)
+        self.assertGreaterEqual(job["seconds_since_improvement"], 29)
+        self.assertFalse(job["primary_available"])
+        self.assertNotIn("problem_json", self.request("result"))
+        self.assertTrue(self.request("stop")["ok"])
+        reply = self.done()
+        self.assertEqual(reply["result_kind"], "final")
+        saved = json.loads(reply["problem_json"])["solution"]
+        self.assertEqual((saved["status"], saved["objective"], saved["best_bound"]), ("feasible", 21, 35))
+        self.assertTrue(self.request("stop")["ok"])
+        self.assertEqual(self.request("result")["problem_json"], reply["problem_json"])
+
+    def test_keep_best_before_first_incumbent_does_not_return_the_input(self):
+        self.submit("cooperative", no_answer=True, solution={"status": "optimal", "objective": 999})
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.state().get("best_bound") != 35:
+            time.sleep(0.01)
+        snapshot = self.state()
+        self.assertEqual(snapshot.get("best_bound"), 35)
+        self.assertIsNone(snapshot.get("best_score"))
+        self.assertTrue(self.request("stop")["ok"])
+        reply = self.done()
+        self.assertNotIn("problem_json", reply)
+        self.assertFalse(reply["job"]["primary_available"])
+        self.assertEqual(reply["job"]["outcome"], "unknown")
+
+    def test_keep_best_resumes_held_search_for_final_save(self):
+        self.submit("cooperative", job_id="held")
+        self.wait_score("held")
+        self.assertTrue(self.request("pause", "held")["ok"])
+        self.wait_state("paused", "held")
+        heartbeat, release = self.gated("other", priority=2)
+        self.wait_file(heartbeat)
+        self.assertTrue(self.request("stop", "held")["ok"])
+        self.assertEqual(self.done("held")["job"]["outcome"], "feasible")
+        self.wait_state("running", "other")
+        release.touch()
+        self.assertEqual(self.done("other")["job"]["state"], "succeeded")
+
+    def test_keep_best_during_uniqueness_retains_the_proven_optimum(self):
+        self.primary_gated()
+        self.wait_primary()
+        self.assertTrue(self.request("stop")["ok"])
+        final = self.done()
+        self.assertEqual(final["result_kind"], "final")
+        self.assertEqual(final["job"]["outcome"], "optimal")
+        self.assertEqual(final["job"]["uniqueness"], "undetermined")
+        self.assertEqual(final["job"]["objective"], 26)
+
+    def test_keep_best_before_launch_and_on_unsupported_backend_leaves_jobs_untouched(self):
+        self.submit("slow", job_id="first", settings={"backend": "cbc"})
+        before = self.wait_state("running", "first")
+        self.submit(job_id="queued")
+        for job_id, error in (("first", "unsupported_backend"), ("queued", "job_not_started")):
+            with self.subTest(job_id=job_id):
+                self.assertEqual(self.request("stop", job_id)["error"], error)
+                self.assertFalse(self.state(job_id).get("keep_best_requested"))
+        self.assertEqual(self.state("first")["pid"], before["pid"])
+        self.assertEqual(self.state("queued")["state"], "queued")
 
     def test_queued_duplicate_and_conflict_do_not_start_another_solve(self):
         pid_file = self.folder / "pid"

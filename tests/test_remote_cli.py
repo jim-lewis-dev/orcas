@@ -297,6 +297,73 @@ class RemoteClientTests(unittest.TestCase):
                          ["Phase: Solving", "Phase: Checking uniqueness"])
         self.assertIn("Active: 0.125 s; Elapsed: 0.500 s", lines)
 
+    def test_status_displays_large_incumbent_upper_bound_gap_and_age(self):
+        reply = self.reply({"op": "status"}, "running")
+        reply["job"].update(best_score=76120831046, best_bound=76120831105, seconds_since_improvement=12.5)
+        code, _ = self.run_client(["status", JOB], lambda _: reply)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        text = self.stdout.getvalue().replace(",", "")
+        self.assertIn("Best score: 76120831046", text)
+        self.assertIn("Upper bound: 76120831105", text)
+        self.assertIn("Gap: 59", text)
+        self.assertRegex(text, r"Last improvement: 12\.5\d* s ago")
+
+    def test_status_of_legacy_worker_does_not_invent_search_progress(self):
+        reply = self.reply({"op": "status"}, "running")
+        for key in ("phase", "primary_available"):
+            del reply["job"][key]
+        code, _ = self.run_client(["status", JOB], lambda _: reply)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertIn("State: running", self.stdout.getvalue())
+        self.assertNotIn("Best score:", self.stdout.getvalue())
+        self.assertNotIn("Checking uniqueness", self.stdout.getvalue())
+
+    def test_attached_progress_does_not_repeat_unchanged_numbers_when_age_increases(self):
+        progress = remote.Progress()
+        with contextlib.redirect_stdout(self.stdout):
+            for bound, age in ((35, 0), (35, 5), (30, 10)):
+                reply = self.reply({"op": "status"}, "running")
+                reply["job"].update(best_score=21, best_bound=bound, seconds_since_improvement=age)
+                progress.show(reply)
+        text = self.stdout.getvalue().lower()
+        self.assertEqual(text.count("35"), 1)
+        self.assertEqual(text.count("30"), 1)
+
+    def test_stop_with_output_retrieves_the_feasible_schedule_before_ack(self):
+        text = self.solved().replace('"optimal"', '"feasible"')
+
+        def respond(request):
+            if request["op"] == "ping":
+                return {**self.reply(request), "keep_best": True}
+            if request["op"] == "stop":
+                reply = self.reply(request, "running")
+                reply["job"]["keep_best_requested"] = True
+                return reply
+            if request["op"] == "ack":
+                self.assertEqual(self.output.read_text(), text)
+                return {"ok": True, "instance": INSTANCE, "acknowledged": request["job_id"]}
+            reply = self.reply(request, "succeeded", text if request["op"] == "result" else None)
+            reply["job"]["outcome"] = "feasible"
+            return reply
+
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(["stop", "1", "--keep-best", "-o", str(self.output)],
+                                              respond, auto_ping=False, auto_ack=False)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        operations = [request["op"] for request in messenger.requests]
+        self.assertEqual(operations.count("stop"), 1)
+        self.assertLess(operations.index("stop"), operations.index("result"))
+        self.assertEqual(operations[-1], "ack")
+        self.assertNotIn("cancel", operations)
+        self.assertEqual(self.output.read_text(), text)
+
+    def test_old_worker_keep_best_is_rejected_before_changing_job(self):
+        code, messenger = self.run_client(["stop", "1", "--keep-best", "-o", str(self.output)],
+                                          lambda _: self.fail("Do not stop an older worker"))
+        self.assertNotEqual(code, 0)
+        self.assertEqual([r["op"] for r in messenger.requests], ["ping"])
+        self.assertEqual(self.output.read_text(), "previous answer\n")
+
     def test_fast_solve_does_not_invent_running_or_uniqueness_progress(self):
         code, _ = self.run_client(
             ["solve", str(self.source), "-o", str(self.output)],

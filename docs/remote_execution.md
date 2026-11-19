@@ -77,7 +77,11 @@ The attached flow is the same for a new solve and a reattached job:
 
 A short job may finish between polls, so not every state or phase necessarily
 appears. If the final report is already available, the client saves it directly.
-No improving candidates are exposed during the main search.
+During CP-SAT optimization, `status` reports the best feasible score, the
+solver's upper bound, their absolute gap, and the age of the latest score
+improvement when available. Either score or bound can arrive first. The gap
+is measured in utility points. A long interval between score improvements
+can occur while the solver tightens the upper bound.
 
 The client input stays unchanged when a separate output path is used. Checked
 results replace the output atomically. If you edit the output while the client
@@ -133,12 +137,36 @@ manual pause; use `resume` when you want the held process to continue.
 | `pause JOB` | Hold a job until explicitly resumed. |
 | `resume JOB` | Release its manual hold; it runs when its priority wins. |
 | `priority JOB N` | Change its priority; higher numbers run first. |
+| `stop JOB --keep-best` | Finish an existing CP-SAT search early and keep the best schedule available for delivery. Add `-o FILE` to attach and save it here. |
 | `cancel JOB` | Stop its remaining work, including queued or paused work. |
 
 Run these commands with `.venv/bin/python remote.py` and the appropriate
 connection options. `solve` is the only command that starts a new job. Delivery
 cleanup is automatic; there is no separate submit, ping, or forget command.
-`list`, `status`, and the control commands do not acknowledge final delivery.
+`list`, `status`, and control commands without an output path leave delivery
+to the attached client.
+
+### Finish a CP-SAT job early
+
+If the original `solve` or `result` client is still waiting, issue this from
+a second terminal. The waiting client writes the answer to its original path.
+
+```bash
+.venv/bin/python remote.py stop 1 --keep-best --server nats://dibbles.local:4222
+```
+
+If you have disconnected, request the stop and receive the answer in one command:
+
+```bash
+.venv/bin/python remote.py stop 1 --keep-best --server nats://dibbles.local:4222 -o build/best.json
+```
+
+ORCAS lets CP-SAT return, validates the schedule, and uses its normal answer
+delivery. An unfinished proof yields `feasible` and the available upper bound.
+If the optimum has already been proved, it stays `optimal` even if uniqueness
+is still unresolved. If the solver has found no feasible schedule and there is
+no validated starting schedule, it leaves the output path untouched. A hard
+cancel or worker shutdown can discard improvements that exist only in memory.
 
 ## Answer delivery and failures
 

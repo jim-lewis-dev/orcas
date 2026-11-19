@@ -192,7 +192,7 @@ def validate_identity(job):
         raise RemoteError("Worker returned an invalid job name or number")
 
 
-def validate_job(job):
+def validate_job(job, allow_legacy_status=False):
     validate_identity(job)
     if (not isinstance(job, dict)
             or not isinstance(job.get("job_id"), str)
@@ -212,12 +212,30 @@ def validate_job(job):
             raise RemoteError("Worker returned invalid job timing")
     if "objective" in job and type(job["objective"]) is not int:
         raise RemoteError("Worker returned an invalid objective")
+    if "best_score" in job and (type(job["best_score"]) is not int
+                                or not -(1 << 63) <= job["best_score"] < (1 << 63)):
+        raise RemoteError("Worker returned an invalid search score")
+    if "best_bound" in job and (type(job["best_bound"]) not in {int, float}
+                                or not -sys.float_info.max <= job["best_bound"] <= sys.float_info.max):
+        raise RemoteError("Worker returned an invalid search bound")
+    published_score = job.get("objective") if job.get("primary_available") is True else None
+    score = job.get("best_score", published_score)
+    if (score is not None and "best_bound" in job and job["best_bound"] < score
+            or "seconds_since_improvement" in job and (
+                "best_score" not in job or type(job["seconds_since_improvement"]) not in {int, float}
+                or not 0 <= job["seconds_since_improvement"] <= sys.float_info.max)
+            or "keep_best_requested" in job and type(job["keep_best_requested"]) is not bool):
+        raise RemoteError("Worker returned invalid search progress")
     if "uniqueness" in job and (not isinstance(job["uniqueness"], str)
                                 or job["uniqueness"] not in UNIQUENESS):
         raise RemoteError("Worker returned invalid uniqueness metadata")
     settings = job.get("settings", {})
     if not isinstance(settings, dict) or ("uniqueness" in settings and type(settings["uniqueness"]) is not bool):
         raise RemoteError("Worker returned invalid job settings")
+    # Older workers omitted both fields. Read-only inspection needs neither.
+    # Saving or acknowledging a result still requires the complete protocol.
+    if allow_legacy_status and "phase" not in job and "primary_available" not in job:
+        return
     if ("phase" not in job or job["phase"] not in (None, "solving", "uniqueness")
             or type(job.get("primary_available")) is not bool):
         raise RemoteError("Worker returned invalid progress metadata; update both client and worker")
@@ -260,7 +278,7 @@ def request(messenger, args, payload):
             raise RemoteError("Worker returned an invalid job list")
         seen, numbers, names = set(), set(), set()
         for job in jobs:
-            validate_job(job)
+            validate_job(job, allow_legacy_status=True)
             if job["job_id"] in seen or job["number"] in numbers or job["name"] in names:
                 raise RemoteError("Worker returned duplicate jobs")
             seen.add(job["job_id"])
@@ -268,7 +286,7 @@ def request(messenger, args, payload):
             names.add(job["name"])
     elif payload["op"] != "ping":
         job = reply.get("job")
-        validate_job(job)
+        validate_job(job, allow_legacy_status=args.command == "status" and payload["op"] == "status")
         if ("job_id" in payload and job["job_id"] != payload["job_id"]
                 or "job" in payload and not matches_selector(job, payload["job"])):
             raise RemoteError("Worker reply belongs to a different job")
@@ -338,6 +356,8 @@ class OutputFile:
 
 
 def state_label(job):
+    if job.get("keep_best_requested") and job["state"] in {"running", "queued", "paused"}:
+        return "stopping (keep best)"
     if job["held"] and job["state"] == "running":
         return "pausing"
     if job["held"] and job["state"] == "paused":
@@ -346,9 +366,9 @@ def state_label(job):
 
 
 def phase_label(job):
-    if job["phase"] == "uniqueness" and "uniqueness" in job:
+    if job.get("phase") == "uniqueness" and "uniqueness" in job:
         return "Uniqueness report ready"
-    return {"solving": "Solving", "uniqueness": "Checking uniqueness"}.get(job["phase"])
+    return {"solving": "Solving", "uniqueness": "Checking uniqueness"}.get(job.get("phase"))
 
 
 class Progress:
@@ -358,6 +378,7 @@ class Progress:
         self.name = None
         self.state = None
         self.phase = None
+        self.search = (None, None)
 
     def show(self, reply):
         job = reply["job"]
@@ -373,6 +394,22 @@ class Progress:
             if label is not None:
                 print(f"Phase: {label}", flush=True)
             self.phase = label
+        score, bound = job.get("best_score"), job.get("best_bound")
+        if score is None and bound is not None and job.get("primary_available"):
+            score = job["objective"]
+        if (score, bound) != self.search:
+            self.search = (score, bound)
+            fields = []
+            if score is not None:
+                fields.append(f"Best score: {score}")
+            if bound is not None:
+                fields.append(f"Upper bound: {bound}")
+            if score is not None and bound is not None:
+                fields.append(f"Gap: {bound - score}")
+            if "seconds_since_improvement" in job:
+                fields.append(f"Last improvement: {job['seconds_since_improvement']:.1f} s ago")
+            if fields:
+                print("  ".join(fields), flush=True)
 
 
 def show_failure(job):
@@ -397,7 +434,8 @@ def show_job(reply, details=False):
         print(f"Number: {job['number']:05d}")
         print(f"Priority: {job['priority']}")
         print(f"Backend: {job['backend']}")
-        print("Answer: " + ("available" if job["primary_available"] else "not available"))
+        if "primary_available" in job:
+            print("Answer: " + ("available" if job["primary_available"] else "not available"))
         for field, label in (("active_seconds", "Active"), ("elapsed_seconds", "Elapsed")):
             if field in job:
                 print(f"{label}: {job[field]:.3f} s")
@@ -416,8 +454,8 @@ def show_list(jobs):
         return
     rows = [("ID", "JOB", "STATE", "PRIORITY", "ANSWER", "UTILITY", "UNIQUENESS")]
     rows += [(f"{job['number']:05d}", job["name"],
-              state_label(job) + (f" / {job['phase']}" if job["phase"] else ""),
-              str(job["priority"]), "yes" if job["primary_available"] else "-",
+              state_label(job) + (f" / {job['phase']}" if job.get("phase") else ""),
+              str(job["priority"]), "yes" if job.get("primary_available") else "-",
               str(job.get("objective", "-")), job.get("uniqueness", "-")) for job in jobs]
     widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))]
     for row in rows:
@@ -438,6 +476,11 @@ def show_control(command, reply):
             print(f"Cancellation requested for {name}.")
         else:
             print(f"{name}: {job['state']}.")
+    elif command == "stop":
+        if job["state"] in TERMINAL:
+            print(f"{name}: {job['state']}.")
+        else:
+            print(f"Stop requested for {name}. The worker will keep the best feasible schedule it has.")
 
 
 def result_kind(reply):
@@ -563,6 +606,8 @@ def run_client(args):
         with connection(args) as (messenger, _transport):
             ready = request(messenger, args, {"op": "ping"})
             instance = ready["instance"]
+            if args.command == "stop" and ready.get("keep_best") is not True:
+                raise RemoteError("This worker does not support stop --keep-best. The job is unchanged.")
             if args.command == "list":
                 reply = request(messenger, args, {"op": "list", "instance": instance})
                 show_list(reply["jobs"])
@@ -598,7 +643,7 @@ def run_client(args):
             if args.command == "priority":
                 payload["priority"] = args.priority
             reply = request(messenger, args, payload)
-            if args.command == "result":
+            if args.command == "result" or args.command == "stop" and output is not None:
                 accepted_name = reply["job"]["name"]
                 # Resolve the public selector once, then keep every poll and the
                 # eventual answer bound to this exact job and worker instance.
@@ -612,6 +657,9 @@ def run_client(args):
     except KeyboardInterrupt:
         if pending_submission:
             print("Stopped waiting for acceptance. Run remote.py list before submitting again.", file=sys.stderr)
+        elif accepted_name is not None and args.command == "stop":
+            print(f"Stopped waiting. Use remote.py result {accepted_name} -o FILE to retrieve the outcome.",
+                  file=sys.stderr)
         elif accepted_name is not None:
             print(f"Stopped waiting. {accepted_name} was not cancelled.", file=sys.stderr)
         else:
@@ -656,10 +704,11 @@ def parser():
     descriptions = {
         "solve": "Start a solve and stay attached through all requested work.",
         "status": "Inspect an existing job without waiting.",
-        "result": "Reattach to a job, saving its answer and waiting for requested uniqueness."
+        "result": "Reattach to a job, saving its answer and waiting for requested uniqueness.",
+        "stop": "Ask CP-SAT to finish with its best feasible schedule. Use -o to wait and save it."
     }
     for command in ("worker", "solve", "list", "status", "result",
-                    "pause", "resume", "priority", "cancel"):
+                    "pause", "resume", "priority", "cancel", "stop"):
         part = commands.add_parser(command, help=descriptions.get(command),
                                    description=descriptions.get(command))
         part.add_argument("--server", default=os.environ.get("ORCAS_NATS_SERVER", "nats://127.0.0.1:4222"),
@@ -682,12 +731,16 @@ def parser():
             part.add_argument("--seed", type=nonnegative)
             part.add_argument("--uniqueness", action="store_true",
                               help="check whether the optimal event schedule is unique (unlimited analysis)")
-        elif command in {"status", "result", "pause", "resume", "priority", "cancel"}:
+        elif command in {"status", "result", "pause", "resume", "priority", "cancel", "stop"}:
             part.add_argument("job", help="job name or number shown by list, such as camera-00001 or 1")
             if command == "priority":
                 part.add_argument("priority", type=nonnegative, help="new priority; higher values run first")
-        if command in {"solve", "result"}:
-            part.add_argument("-o", "--output", type=Path, required=True, help="save the solved problem here")
+            elif command == "stop":
+                part.add_argument("--keep-best", action="store_true", required=True,
+                                  help="finish with the best validated schedule found so far")
+        if command in {"solve", "result", "stop"}:
+            part.add_argument("-o", "--output", type=Path, required=command != "stop",
+                              help="save the solved problem here")
     return result
 
 

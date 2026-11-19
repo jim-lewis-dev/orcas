@@ -68,6 +68,33 @@ class GuidanceTests(unittest.TestCase):
         if diagnostic:
             self.assertIn(diagnostic, result.stdout + result.stderr)
 
+    def test_progress_reports_primary_utility_even_when_uniqueness_uses_a_different_objective(self):
+        progress, stop = self.folder / "progress", self.folder / "stop"
+        source = problem([event(duration=1)], event_maximum_occurrences={"1": 1})
+        result, path, _ = self.solve(source, extra=("--progress-file", str(progress),
+                                                    "--stop-file", str(stop), "--uniqueness"))
+        saved = self.accepted(result, path, 3)
+        self.assertEqual(saved["solution"]["uniqueness"]["status"], "multiple")
+        stats = json.loads(progress.read_text())
+        self.assertEqual((stats["objective"], stats["best_bound"]), (3, 3))
+        self.assertGreater(stats["last_improvement_at"], 0)
+
+    def test_requested_stop_recovers_validated_seed_without_inventing_a_bound(self):
+        progress, stop = self.folder / "progress", self.folder / "stop"
+        stop.touch()
+        options = ("--progress-file", str(progress), "--stop-file", str(stop), "--uniqueness")
+        source = problem([event(duration=1)], event_maximum_occurrences={"1": 1})
+        result, path, original = self.solve(source, extra=options)
+        self.rejected(result, path, original, "unknown")
+        progress.unlink()
+        source["solution"] = {"event_timeline": saved_timeline(2, [[1], [], []])}
+        result, path, _ = self.solve(source, extra=options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        saved = json.loads(path.read_text())["solution"]
+        self.assertEqual((saved["status"], saved["objective"], saved["best_bound"]), ("feasible", 3, None))
+        self.assertEqual(saved["event_timeline"], source["solution"]["event_timeline"])
+        self.assertEqual(saved["uniqueness"]["status"], "not_checked")
+
     def test_negative_lock_is_required_persisted_and_survives_echo_on_all_backends(self):
         source = problem([event(utility=-3, duration=1)],
                          event_maximum_occurrences={"1": 1})

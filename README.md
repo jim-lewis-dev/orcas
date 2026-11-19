@@ -154,6 +154,9 @@ Ctrl-C detaches without cancelling accepted work. Use `list` to find the job and
 `result JOB -o FILE` to reattach with the same broker option. Priorities decide
 which job runs; pause/resume preserves the live process's search state.
 Jobs and undelivered answers remain in memory until delivery or worker exit.
+For CP-SAT, `status JOB` shows the best score and upper bound as they become
+available. Use `stop JOB --keep-best` to finish early and let the attached
+client save the best schedule. Add `-o FILE` to receive it from a detached job.
 
 The [remote execution guide](docs/remote_execution.md) covers setup, every
 command, disconnection, priorities, and the limits of in-memory jobs.

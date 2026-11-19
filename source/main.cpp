@@ -29,6 +29,7 @@
 #include "schedule_validation.hpp"
 #include "schedule_guidance.hpp"
 #include "schedule_uniqueness.hpp"
+#include "search_progress.hpp"
 
 using json11::Json;
 
@@ -173,6 +174,7 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
     err.clear();
     Solution incumbent;
     if (saved_candidate) {
+        if (options.on_incumbent) options.on_incumbent(static_cast<double>(saved_candidate->objective));
         if (!model.objective.empty())
             model.constraints.push_back({model.objective, saved_candidate->objective,
                                          model.maximize ? '>' : '<'});
@@ -182,6 +184,10 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
             seed_model.constraints.push_back({{{variable, 1}}, value, '='});
         seed_model.solution_hint.clear();
         SolveOptions seed_options = options;
+        // Provisional equalities can change the optimum. Only the validated
+        // candidate from this restricted search belongs in primary progress.
+        seed_options.on_incumbent = {};
+        seed_options.on_best_bound = {};
         seed_options.time_limit_seconds = options.time_limit_seconds > 0
             ? std::min(1.0, options.time_limit_seconds * 0.1) : 1.0;
         Solution trial;
@@ -195,6 +201,7 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
                 solution.status = SolveStatus::Error;
                 return false;
             }
+            if (options.on_incumbent) options.on_incumbent(static_cast<double>(objective));
             incumbent = std::move(trial);
             // A proof/bound under provisional hint equalities is not a global proof/bound.
             incumbent.status = SolveStatus::Feasible;
@@ -288,6 +295,9 @@ static Json::object report_uniqueness(const ProblemStatement &problem, const Neu
     if (optimum.status != SolveStatus::Optimal) {
         return report("not_checked", "the primary optimum is not proved");
     }
+    if (options.stop_token.stop_requested()) {
+        return report("undetermined", "stop requested before uniqueness proof");
+    }
     std::string error;
     NeutralModel check;
     if (!schedule_uniqueness::build_unique_check(model, optimum, objective, check, error)) {
@@ -301,6 +311,8 @@ static Json::object report_uniqueness(const ProblemStatement &problem, const Neu
         return report("unique", "only the empty event schedule is possible");
     }
     SolveOptions analysis_options = options;
+    analysis_options.on_incumbent = {};
+    analysis_options.on_best_bound = {};
     analysis_options.time_limit_seconds = time_limit > 0 ? time_limit - seconds_since(started) : 0;
     if (time_limit > 0 && analysis_options.time_limit_seconds <= 0) {
         return report("undetermined", "analysis budget exhausted");
@@ -393,6 +405,7 @@ static void print_usage(const char *prog) {
 		<< "  --uniqueness                             Optional uniqueness check without a time limit\n"
 		<< "  --uniqueness-time-limit S                 Optional uniqueness check with its own positive time budget\n"
 		<< "  --seed N                                 CP-SAT random seed (default: 1)\n"
+		<< "  --progress-file FILE --stop-file FILE    CP-SAT progress snapshot and cooperative stop marker\n"
 		<< "  --log-search                             Enable CP-SAT search progress logging\n"
 		<< "  --log-subsolver                          Enable CP-SAT subsolver statistics\n"
 		<< "  --log-stdout                             Route solver logs to stdout\n"
@@ -432,7 +445,7 @@ int main(int argc, char** argv) {
 	}
 
 	SolveOptions opts; // defaults to CP_SAT
-	std::filesystem::path input_path, lock_path;
+	std::filesystem::path input_path, lock_path, progress_path, stop_path;
 	bool input_set = false;
     bool uniqueness_requested = false;
     int uniqueness_time_limit = 0;
@@ -452,9 +465,9 @@ int main(int argc, char** argv) {
                          "solution.event_timeline in the problem JSON.\n";
             return 2;
         }
-        if (a == "--lock" || a.rfind("--lock=", 0) == 0) {
-            const std::string flag = "--lock";
-            auto &path = lock_path;
+        const std::string flag = a.substr(0, a.find('='));
+        if (flag == "--lock" || flag == "--progress-file" || flag == "--stop-file") {
+            auto &path = flag == "--lock" ? lock_path : flag == "--progress-file" ? progress_path : stop_path;
             if (!path.empty()) {
                 std::cerr << "Error: " << flag << " may be given only once\n";
                 return 2;
@@ -628,6 +641,11 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 
+    if (progress_path.empty() != stop_path.empty() || (!progress_path.empty() && opts.backend != SolverBackend::CP_SAT)) {
+        std::cerr << "Error: --progress-file and --stop-file must be used together with CP-SAT\n";
+        return 2;
+    }
+
 	// Only search/subsolver logs are CP-SAT-specific; other backends may still honor log_to_stdout.
 	if (opts.backend != SolverBackend::CP_SAT) {
 		if (opts.log_search_progress || opts.log_subsolver_statistics) {
@@ -700,6 +718,18 @@ int main(int argc, char** argv) {
 		std::cerr << "Status: invalid_model\n" << err << "\n";
 		return 1;
 	}
+    std::optional<SearchProgress> progress;
+    if (!progress_path.empty()) {
+        try {
+            progress.emplace(progress_path, stop_path, model.maximize);
+        } catch (const std::exception &failure) {
+            std::cerr << "Status: error\n" << failure.what() << "\n";
+            return 1;
+        }
+        opts.stop_token = progress->stop_token();
+        opts.on_incumbent = [&](double value) { progress->incumbent(value); };
+        opts.on_best_bound = [&](double value) { progress->bound(value); };
+    }
     std::optional<ScheduleCandidate> saved_candidate;
     if (root.object_items().count("solution")) {
         const auto &saved = root["solution"];
@@ -832,6 +862,17 @@ int main(int argc, char** argv) {
 		std::cerr << "Status: error\nObjective exceeds exact JSON integer range; no solution saved.\n";
 		return 1;
 	}
+    if (progress) {
+        // A stopped CP-SAT run can return UNKNOWN before finding the embedded
+        // schedule. Only use an actual global bound, never the proto default 0.
+        const auto observed = progress->best_bound();
+        if (observed && (model.maximize ? *observed >= schedule_objective : *observed <= schedule_objective) &&
+            (!sol.best_bound || (model.maximize ? *observed < *sol.best_bound : *observed > *sol.best_bound))) {
+            sol.best_bound = observed;
+        }
+        progress->incumbent(static_cast<double>(schedule_objective));
+        if (sol.best_bound) progress->bound(*sol.best_bound);
+    }
 	const double check_seconds = seconds_since(check_start);
 	auto optional_int = [](const std::optional<int> &value) -> Json {
 		return value ? Json(*value) : Json(nullptr);

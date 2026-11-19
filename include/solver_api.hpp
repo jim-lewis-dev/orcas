@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <cstdint>
 #include <optional>
+#include <functional>
+#include <stop_token>
 
 //---------------------------------------------------------------------
 // 1. Core Solver API Definitions
@@ -31,6 +33,10 @@ struct SolveOptions {
 	bool log_search_progress = false;	   // huge per-iteration feed
 	bool log_subsolver_statistics = false;  // the long Task timing / SAT stats blocks
 	bool log_to_stdout = false;			 // route logs to stdout; otherwise stderr
+	// Optional CP-SAT search observers, in public objective units.
+	std::function<void(double)> on_incumbent;
+	std::function<void(double)> on_best_bound;
+	std::stop_token stop_token;
 };
 
 struct VarId {

@@ -5,6 +5,7 @@
 #include "solver_cp_sat.hpp"
 #include "ortools/sat/cp_model.h"
 #include "ortools/base/version.h"
+#include "ortools/sat/swig_helper.h"
 #include <limits>
 #include <cmath>
 
@@ -31,6 +32,13 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	if (opts.threads < 0 || !std::isfinite(opts.time_limit_seconds) || opts.time_limit_seconds < 0 ||
 		(opts.random_seed && *opts.random_seed < 0)) {
 		return fail(SolveStatus::Error, "Invalid solver option: values must be finite and nonnegative");
+	}
+	if (opts.stop_token.stop_requested()) {
+		if (opts.threads > 0) sol.applied_threads = opts.threads;
+		sol.applied_seed = opts.random_seed.value_or(1);
+		sol.status = SolveStatus::Unknown;
+		err = "Stopped before CP-SAT search";
+		return true;
 	}
 	if (model.var_domain.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
 		return fail(SolveStatus::InvalidModel, "NeutralModel has too many variables");
@@ -141,7 +149,6 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	using operations_research::sat::SolveCpModel;
 	using operations_research::sat::NewSatParameters;
 
-	Model m;
 	SatParameters p;
 	if (opts.threads > 0) {
 		p.set_num_search_workers(opts.threads);
@@ -162,9 +169,28 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	p.set_log_subsolver_statistics(opts.log_subsolver_statistics);
 	p.set_log_to_stdout(opts.log_to_stdout);	// if false, logs go to stderr
 
-	m.Add(NewSatParameters(p));
-
-	CpSolverResponse response = SolveCpModel(builder.Build(), &m);
+    CpSolverResponse response;
+    if (opts.stop_token.stop_possible() || opts.on_incumbent || opts.on_best_bound) {
+        // SolveWrapper owns the thread-safe time limit from construction. Its
+        // StopSearch() can run independently of solution/bound callbacks.
+        class IncumbentObserver final : public operations_research::sat::SolutionCallback {
+        public:
+            explicit IncumbentObserver(const SolveOptions &opts) : opts_(opts) {}
+            void OnSolutionCallback() const override { opts_.on_incumbent(ObjectiveValue()); }
+        private:
+            const SolveOptions &opts_;
+        } observer(opts);
+        operations_research::sat::SolveWrapper search;
+        search.SetParameters(p);
+        if (opts.on_incumbent) search.AddSolutionCallback(observer);
+        if (opts.on_best_bound) search.AddBestBoundCallback(opts.on_best_bound);
+        std::stop_callback interrupt(opts.stop_token, [&] { search.StopSearch(); });
+        response = search.Solve(builder.Build());
+    } else {
+        Model m;
+        m.Add(NewSatParameters(p));
+        response = SolveCpModel(builder.Build(), &m);
+    }
 
 	switch (response.status()) {
 		case CpSolverStatus::OPTIMAL: sol.status = SolveStatus::Optimal; break;

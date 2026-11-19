@@ -33,7 +33,8 @@ for commands and an end-to-end preemption check.
 | 5 — implemented | Add priority scheduling and process pause/resume | 4 | Higher-priority eligible work preempts; the same paused process later continues; manual pause remains held; job count is bounded and stopped children are cleaned up. |
 | 6 - implemented | Show progress, reattach, and deliver completed answers | 5 | `solve` and `result` share an attached flow: save the validated answer, wait for requested uniqueness, save the report, then acknowledge delivery and remove the job. |
 | 7 — implemented | Compare alternate optima in Sonar | Uniqueness analysis | The existing Sonar command shows aligned event schedules and equal-utility curves when a saved alternative exists. |
-| Deferred | Resource budgets and improving-candidate snapshots | Measured need and an agreed policy | No memory budget or live main-search candidate interface is currently promised. |
+| 8 - implemented | Track CP-SAT optimization and finish early | 6 | Clients can observe the best score and upper bound, then request a graceful stop that delivers a validated schedule. |
+| Deferred | Resource budgets | Measured need and an agreed policy | Active time and retained job count are available. |
 
 The queue lives in ORCAS. It does not require SQLite, JetStream, a distributed
 scheduler, or a second queue in the transport. A job-count limit bounds retained
@@ -72,7 +73,8 @@ one. Both save the completed validated schedule as soon as available, then stay
 attached for requested uniqueness and update the same output with its report.
 `status` and `list` inspect without consuming results. Short jobs need not expose
 every phase between polls. Ctrl-C stops waiting without cancelling the job.
-No improving main-search snapshots or engine callbacks are added.
+For CP-SAT, the worker also tracks main-search score and bound updates.
+Clients may ask the solver to finish early and deliver its best schedule.
 
 Final delivery follows a successful local save. The client automatically
 acknowledges that terminal outcome, and the worker removes the record and answer.
@@ -175,11 +177,9 @@ reports unpaused `active_seconds` separately from elapsed time, but does not
 enforce an active-time allowance. Implement that policy only when its stopping
 and result behavior are explicit.
 
-Improving-candidate snapshots are deliberately deferred. All five adapters expose
-a blocking solve call; none exports live candidates through ORCAS. Retrieving a
-completed primary while uniqueness runs does not change that interface. Any
-later callback work needs an adapter capability audit and independent candidate
-validation before promising coverage.
+Live score and bound reporting and graceful early finish are implemented for
+CP-SAT. Other adapters continue to support pause, resume, cancel, and delivery
+of completed answers.
 
 Resuming a live process continues its internal search. Submitting a checked
 solution starts a new search using the existing implicit hint behavior. Neither

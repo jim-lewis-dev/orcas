@@ -51,6 +51,7 @@ class _Job:
     process: subprocess.Popen | None = None
     ready: bool = False
     stop_requested: bool = False
+    keep_best_requested: bool = False
     cancel_deadline: float | None = None
     exit_seen: float | None = None
     folder: tempfile.TemporaryDirectory | None = None
@@ -68,6 +69,7 @@ class _Job:
     stderr: str = ""
     outcome: str | None = None
     objective: int | None = None
+    best_bound: int | float | None = None
     uniqueness: str | None = None
     message: str | None = None
 
@@ -180,7 +182,40 @@ def _checked_output(original, saved, uniqueness=False):
                 or report["status"] not in UNIQUENESS):
             raise ValueError("Solver did not save the requested uniqueness report")
         uniqueness_status = report["status"]
-    return solution["status"], objective, uniqueness_status
+    bound = solution.get("best_bound")
+    if isinstance(bound, Decimal):
+        bound = float(bound)
+    if type(bound) not in {int, float} or not objective <= bound <= sys.float_info.max:
+        bound = None
+    return solution["status"], objective, uniqueness_status, bound
+
+
+def _live_progress(job):
+    """Engine callbacks publish one small atomic snapshot of the primary search."""
+    if job.settings["backend"] != "cp_sat" or job.folder is None:
+        return {}
+    try:
+        with (Path(job.folder.name) / "progress.json").open("rb") as stream:
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return {}
+        values = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(values, dict):
+        return {}
+    result = {}
+    score = values.get("objective")
+    if type(score) is int:
+        result["best_score"] = score
+        changed = values.get("last_improvement_at")
+        if type(changed) in {int, float} and 0 < changed <= sys.float_info.max:
+            result["seconds_since_improvement"] = round(max(0, time.time() - changed), 3)
+    bound = values.get("best_bound")
+    if (type(bound) in {int, float} and -sys.float_info.max <= bound <= sys.float_info.max
+            and ("best_score" not in result or bound >= score)):
+        result["best_bound"] = bound
+    return result
 
 
 class SolveWorker:
@@ -223,6 +258,14 @@ class SolveWorker:
             "phase": job.phase,
             "primary_available": job.primary is not None or job.result is not None,
         }
+        if job.keep_best_requested:
+            result["keep_best_requested"] = True
+        if job.state not in TERMINAL and job.primary is None:
+            result.update(_live_progress(job))
+        elif job.settings["backend"] == "cp_sat" and job.objective is not None:
+            result["best_score"] = job.objective
+            if job.best_bound is not None:
+                result["best_bound"] = job.best_bound
         if job.state in TERMINAL:
             result.update(exit_code=job.exit_code, stdout=job.stdout, stderr=job.stderr)
             if job.message is not None:
@@ -250,7 +293,7 @@ class SolveWorker:
                     raise _RequestError("invalid_request", "Request must be an object")
                 op = request.get("op")
                 if not isinstance(op, str) or op not in {
-                        "ping", "list", "submit", "status", "result", "cancel", "ack", "pause", "resume", "priority"}:
+                        "ping", "list", "submit", "status", "result", "stop", "cancel", "ack", "pause", "resume", "priority"}:
                     raise _RequestError("invalid_request", "Unknown operation")
                 fields = {"op"} if op == "ping" else {"op", "instance"}
                 if op == "submit":
@@ -264,7 +307,8 @@ class SolveWorker:
                 if set(request) - fields:
                     raise _RequestError("invalid_request", "Request contains unsupported fields")
                 if op == "ping":
-                    return self._reply(active_job=self._active, retained_jobs=len(self._jobs), max_jobs=self.max_jobs)
+                    return self._reply(active_job=self._active, retained_jobs=len(self._jobs),
+                                       max_jobs=self.max_jobs, keep_best=True)
                 if request.get("instance") != self.instance:
                     raise _RequestError("worker_restarted", "Worker instance differs; query the worker before submitting new work")
                 if op == "list":
@@ -285,9 +329,23 @@ class SolveWorker:
                     # receipt; the instance and exact ID prevent deleting another job.
                     return self._reply(acknowledged=job_id)
                 job = self._find_job(request)
+                if op == "stop" and job.state not in TERMINAL:
+                    if job.settings["backend"] != "cp_sat":
+                        raise _RequestError("unsupported_backend", "Stopping with the best schedule requires CP-SAT")
+                    if job.state == "cancelling":
+                        raise _RequestError("job_cancelling", "Cancellation is already in progress")
+                    if job.process is None:
+                        raise _RequestError("job_not_started", "This job has not started a search yet")
+                    if not job.keep_best_requested:
+                        try:
+                            (Path(job.folder.name) / "stop").touch()
+                        except OSError as error:
+                            raise _RequestError("stop_failed", f"Could not request an orderly stop: {error}") from error
+                        job.keep_best_requested = True
+                        job.held = False
                 if op in {"pause", "resume", "priority"}:
-                    if job.state in TERMINAL | {"cancelling"}:
-                        raise _RequestError("job_finished", "This job is finished or being cancelled")
+                    if job.state in TERMINAL | {"cancelling"} or job.keep_best_requested:
+                        raise _RequestError("job_finished", "This job is finished or stopping")
                     if op == "priority":
                         job.priority = _priority(request.get("priority"))
                     else:
@@ -424,6 +482,8 @@ class SolveWorker:
                     argv += [flag, str(job.settings[key])]
             if job.settings.get("uniqueness"):
                 argv.append("--uniqueness")
+            if job.settings["backend"] == "cp_sat":
+                argv += ["--progress-file", "progress.json", "--stop-file", "stop"]
             job.process = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).resolve()), "--run-child", str(os.getpid()), *argv],
                 cwd=job.folder.name, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -460,7 +520,7 @@ class SolveWorker:
             return
         try:
             saved = self._saved_output(job)
-            outcome, objective, uniqueness = _checked_output(job.original, saved)
+            outcome, objective, uniqueness, bound = _checked_output(job.original, saved)
             if outcome != "optimal":
                 return
         except Exception:
@@ -470,14 +530,14 @@ class SolveWorker:
         # Native ORCAS publishes its completed, validated optimum before starting
         # uniqueness. Cache that publication once; this is not an incumbent stream.
         job.primary = saved
-        job.outcome, job.objective, job.uniqueness = outcome, objective, uniqueness
+        job.outcome, job.objective, job.uniqueness, job.best_bound = outcome, objective, uniqueness, bound
         job.phase = "uniqueness"
 
     def _finish(self, job, error=None):
         cancelled = job.state == "cancelling"
         self._deactivate(job)
         self._capture_primary(job)
-        saved, outcome, objective, uniqueness = None, None, None, None
+        saved, outcome, objective, uniqueness, bound = None, None, None, None, None
         job.exit_code = job.process.returncode if job.process is not None else None
         job.stdout, job.stderr = (tail.decode("utf-8", errors="replace") for tail in job.tails)
         if not cancelled:
@@ -489,9 +549,13 @@ class SolveWorker:
                                       job.stderr, re.MULTILINE)
                     outcome = match.group(1) if match else "error"
                     error = "ORCAS did not return a validated result"
+                    if job.keep_best_requested and outcome == "unknown":
+                        error = "Stopped before a feasible schedule was available; no result was saved."
+                    elif "Error: unknown option: --progress-file" in job.stderr:
+                        error = "The worker's bin/orcas is older than remote_worker.py; rebuild bin/orcas on the worker."
                 else:
                     saved = self._saved_output(job)
-                    outcome, objective, uniqueness = _checked_output(
+                    outcome, objective, uniqueness, bound = _checked_output(
                         job.original, saved, job.settings.get("uniqueness", False))
             except Exception as failure:
                 saved, outcome, error = None, "error", str(failure)
@@ -501,6 +565,7 @@ class SolveWorker:
         if job.state == "succeeded" or job.primary is None:
             job.outcome = outcome if not cancelled else None
             job.objective = objective if job.state == "succeeded" else None
+            job.best_bound = bound if job.state == "succeeded" else None
             job.uniqueness = uniqueness if job.state == "succeeded" else None
         if job.state == "succeeded":
             job.primary = None  # The final result supersedes this extra copy.
@@ -558,12 +623,15 @@ class SolveWorker:
     def _schedule(self):
         eligible = [job for job in self._jobs.values()
                     if job.state in {"queued", "running", "paused"} and not job.held]
-        candidate = min(eligible, key=lambda job: (-job.priority, job.order), default=None)
+        # A stopped search may need a short turn on the single solver slot to
+        # write and validate its incumbent, even if it was previously preempted.
+        candidate = min(eligible, key=lambda job: (not job.keep_best_requested, -job.priority, job.order), default=None)
         if self._active is not None:
             active = self._jobs[self._active]
             if active.state == "cancelling" or active.stop_requested:
                 return
-            if active.held or (candidate is not None and candidate.priority > active.priority):
+            if active.held or (candidate is not None and not active.keep_best_requested
+                               and (candidate.keep_best_requested or candidate.priority > active.priority)):
                 self._signal(active, signal.SIGSTOP)
                 active.stop_requested = True
             return
