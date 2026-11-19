@@ -12,6 +12,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.backend_bases import ResizeEvent
 from matplotlib.collections import PathCollection
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -109,11 +110,32 @@ class SonarTests(unittest.TestCase):
                 self.assertLessEqual(title_box.y1, figure.bbox.y1)
         points = figures[2].axes[0].collections[0].get_offsets()
         self.assertEqual(points[-1].tolist(), [4,29])
-        left_edges = [figure.axes[0].get_position().x0 for figure in figures]
-        self.assertEqual(left_edges, [left_edges[0]] * 3)
         for label in figures[1].axes[0].get_yticklabels():
             bounds = label.get_window_extent(figures[1].canvas.get_renderer())
             self.assertGreaterEqual(bounds.x0, figures[1].bbox.x0)
+
+    def test_timelines_fit_visible_labels_and_expand_on_resize(self):
+        for data in (problem(), multiple_problem()):
+            data["event_dictionary"]["events"][1]["name"] = "Hidden event " * 25
+            self.write(data)
+            for plot in (sonar.plot_resources, sonar.plot_events):
+                with self.subTest(plot=plot.__name__, status=data["solution"]["status"]):
+                    fig = plot(self.path, [1])
+                    fig.canvas.draw()
+                    old_widths = [ax.bbox.width for ax in fig.axes]
+                    fig.set_size_inches(fig.get_figwidth() + 5, fig.get_figheight())
+                    fig.canvas.callbacks.process("resize_event", ResizeEvent("resize_event", fig.canvas))
+                    fig.canvas.draw()
+                    renderer = fig.canvas.get_renderer()
+                    for ax, old_width in zip(fig.axes, old_widths):
+                        self.assertAlmostEqual(ax.bbox.width - old_width, 5 * fig.dpi, delta=1)
+                        left = ax.yaxis.get_tightbbox(renderer).x0
+                        self.assertGreaterEqual(left, 0)
+                        self.assertLess(left, renderer.points_to_pixels(8))
+                        xbounds = ax.xaxis.get_tightbbox(renderer)
+                        if xbounds is not None:
+                            self.assertLessEqual(xbounds.x1, fig.bbox.x1)
+                    plt.close(fig)
 
     def test_instant_events_are_visible_including_final_boundary(self):
         figure = sonar.plot_events(self.path, None)

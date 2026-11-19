@@ -135,7 +135,7 @@ def set_plot_title(ax, title, problem_statement):
 
 
 def adjust_plot_margins(fig, problem_statement):
-    """Keep chart axes aligned while reserving room for event names."""
+    """Keep the existing objective chart layout."""
     labels, _durations, _utilities = build_event_metadata(problem_statement)
     renderer = fig.canvas.get_renderer()
     font = FontProperties(size=plt.rcParams["ytick.labelsize"])
@@ -145,6 +145,29 @@ def adjust_plot_margins(fig, problem_statement):
     padding = 36 * fig.dpi / 72
     left = min(0.35, max(0.10, (width + padding) / fig.bbox.width))
     fig.subplots_adjust(left=left, right=0.98, bottom=0.12, top=0.9)
+
+
+def fit_timeline_width(fig, **vertical_margins):
+    """Reserve just enough horizontal space for the axes' visible labels."""
+    fig.subplots_adjust(**vertical_margins)
+
+    def fit(event=None):
+        renderer = fig.canvas.get_renderer()
+        left_overhang = right_overhang = 0.0
+        for ax in fig.axes:
+            for axis in (ax.xaxis, ax.yaxis):
+                bounds = axis.get_tightbbox(renderer)
+                if bounds is not None:
+                    left_overhang = max(left_overhang, ax.bbox.x0 - bounds.x0)
+                    right_overhang = max(right_overhang, bounds.x1 - ax.bbox.x1)
+        padding = renderer.points_to_pixels(5)
+        left = (left_overhang + padding) / fig.bbox.width
+        right = 1 - (right_overhang + padding) / fig.bbox.width
+        if left < right:
+            fig.subplots_adjust(left=left, right=right)
+
+    fit()
+    fig.canvas.mpl_connect("resize_event", fit)
 
 
 def objective_series(problem_statement):
@@ -359,7 +382,7 @@ def plot_resources(problem_dir, resource_ids):
     ax.grid(True, axis="y", linestyle=":", linewidth=0.5)
 
     ax.legend(loc="best", fontsize="small")
-    adjust_plot_margins(fig, ic)
+    fit_timeline_width(fig, bottom=0.12, top=0.9)
     plt.show()
     return fig
 
@@ -425,12 +448,7 @@ def plot_event_comparison(problem_statement, comparison, event_ids):
     axes[-1].xaxis.set_major_locator(MaxNLocator(integer=True))
     axes[-1].set_xlabel("time step")
 
-    renderer = fig.canvas.get_renderer()
-    font = FontProperties(size=plt.rcParams["ytick.labelsize"])
-    width = max(renderer.get_text_width_height_descent(line, font, False)[0]
-                for label in labels for line in label.splitlines())
-    fig.subplots_adjust(left=max(0.10, (width + 36 * fig.dpi / 72) / fig.bbox.width),
-                        right=0.98, bottom=0.10, top=0.81, hspace=0.40)
+    fit_timeline_width(fig, bottom=0.10, top=0.81, hspace=0.40)
     plt.show()
     return fig
 
@@ -508,7 +526,7 @@ def plot_events(problem_dir, event_ids):
 
     ax.grid(True, axis="x", linestyle=":", linewidth=0.5)
 
-    adjust_plot_margins(fig, ic)
+    fit_timeline_width(fig, bottom=0.12, top=0.9)
     plt.show()
     return fig
 
