@@ -68,12 +68,7 @@
   },
   "event_time_restrictions": {
     "1": {
-      "forbidden_run_intervals": [
-        [
-          0,
-          0
-        ]
-      ]
+      "forbidden_run_intervals": []
     },
     "3": {
       "forbidden_run_intervals": [

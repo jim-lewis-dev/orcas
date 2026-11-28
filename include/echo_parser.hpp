@@ -424,8 +424,8 @@ class Parser {
 		}
 		for (const auto &rule : forbidden) {
 			const int id = resolve(rule.event, event_ids, event_names, "event");
-			if (rule.begin < 0 || rule.end < rule.begin || rule.end > *duration)
-				fail(rule.at, "forbidden interval must satisfy 0 <= start <= end <= simulation duration");
+			if (rule.begin < 0 || rule.end <= rule.begin || rule.end > *duration)
+				fail(rule.at, "forbidden interval must satisfy 0 <= start < end <= simulation duration");
 			model.event_time_restrictions[id].emplace_back(rule.begin, rule.end);
 		}
 		for (const auto &rule : precedences) {

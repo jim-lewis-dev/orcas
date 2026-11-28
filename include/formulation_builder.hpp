@@ -80,8 +80,9 @@ struct ModelBuilder {
 			for (const auto &iv : ivs) {
 				const int a = iv.first;
 				const int b = iv.second;
-				if (a >= end_t) break;			// past any possible overlap
-				if (start_t < b && a < end_t) {   // overlap test for half-open intervals
+				if (duration == 0 ? a > start_t : a >= end_t) break;
+				// Instantaneous events occur at a point; positive-duration events occupy a run.
+				if (duration == 0 ? a <= start_t && start_t < b : start_t < b && a < end_t) {
 					return true;
 				}
 			}

@@ -20,5 +20,4 @@ using resources
   "Wet Clothes" -1 at start
   "Dry Clothes" +1 at end
 
-forbid "Dry Clothes" during [0, 0)
 require "Dry Clothes" after "Wash Clothes" starts delay 9 once

@@ -201,6 +201,9 @@ python3 export.py
 
 The snapshot includes uncommitted project work and `project-state.json` with
 Git/environment context, while excluding generated builds and dependencies.
+Both export types exclude `.creds`, `.env`, and `.env.*` credential files;
+`.env.example` remains included. Snapshot Git diffs also omit credential
+contents, including when those files are tracked.
 For custom output paths, use `python3 export.py --help`.
 
 ## Installation choices and recovery
@@ -264,6 +267,10 @@ OR-Tools 9.14 requires its Gurobi loader and MathOpt components for the complete
 MPSolver link; these build interface code without installing the commercial
 Gurobi solver. ORCAS exposes CP-SAT, CBC, HiGHS, GLPK and SCIP and does not need
 the OR-Tools Python wheel.
+
+The GLPK adapter links directly to the GLPK library built with OR-Tools, so it
+can set the integer-objective comparison tolerance. Reused native builds must
+include `build/_deps/glpk-src/src/glpk.h` and `build/lib/libGLPK.so`.
 
 `requirements.txt` pins Matplotlib. `requirements-remote.txt` pins Agent
 Messenger to a reviewed Git commit, whose dependency in turn pins NATS

@@ -1,5 +1,6 @@
 #include "solver_api.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -29,6 +30,160 @@ NeutralModel tiny() {
     model.objective = {{{0}, 3}, {{0}, 2}};
     return model;
 }
+void check_glpk_integer_objectives() {
+    // Enumerating these choices proves a gain of 54. With its default native
+    // objective tolerance, GLPK can accept only 50 beside a large fixed score.
+    const std::vector<int> weights = {6, 17, 6, 15, 12, 6};
+    const std::vector<int> gains = {18, 20, 3, 24, 5, 9};
+    int best_gain = 0;
+    for (unsigned mask = 0; mask < (1u << gains.size()); ++mask) {
+        int weight = 0, gain = 0;
+        for (std::size_t i = 0; i < gains.size(); ++i) {
+            if (mask & (1u << i)) {
+                weight += weights[i];
+                gain += gains[i];
+            }
+        }
+        if (weight <= 37) best_gain = std::max(best_gain, gain);
+    }
+    require(best_gain == 54, "Knapsack regression fixture must have exact optimum 54");
+    for (bool maximize : {false, true}) {
+        for (int offset : {-1000000000, 0, 1000000000}) {
+            NeutralModel model;
+            model.maximize = maximize;
+            model.var_domain.assign(gains.size() + 1, Domain::Binary);
+            model.var_bounds.assign(gains.size() + 1, {0, 1});
+            model.var_bounds[0] = {1, 1};
+            model.objective = {{{0}, offset}};
+            LinearConstraint capacity{{}, 37, '<'};
+            const int sign = maximize ? 1 : -1;
+            for (std::size_t i = 0; i < gains.size(); ++i) {
+                const VarId variable{static_cast<int>(i) + 1};
+                model.objective.push_back({variable, sign * gains[i]});
+                capacity.terms.push_back({variable, weights[i]});
+            }
+            model.constraints.push_back(capacity);
+            const auto result = solve(SolverBackend::GLPK, model);
+            require(result.ok && result.sol.status == SolveStatus::Optimal &&
+                    result.sol.objective_value == offset + sign * best_gain &&
+                    result.sol.best_bound == result.sol.objective_value,
+                    "GLPK must prove the exact integer optimum despite a large objective offset");
+            require(result.sol.var_values.size() == gains.size() + 1 &&
+                    result.sol.var_values[0] == 1, "GLPK must retain the required baseline");
+            long long actual_weight = 0, actual_gain = 0;
+            for (std::size_t i = 0; i < gains.size(); ++i) {
+                require(result.sol.var_values[i + 1] == 0 || result.sol.var_values[i + 1] == 1,
+                        "GLPK must return binary knapsack choices");
+                actual_weight += weights[i] * result.sol.var_values[i + 1];
+                actual_gain += gains[i] * result.sol.var_values[i + 1];
+            }
+            require(actual_weight <= 37 && actual_gain == best_gain,
+                    "GLPK's assignment must attain the independently enumerated optimum");
+        }
+    }
+}
+
+void check_glpk_time_limits() {
+    SolveOptions opts;
+    opts.time_limit_seconds = 2147483;
+    auto result = solve(SolverBackend::GLPK, tiny(), opts);
+    require(result.ok && result.sol.status == SolveStatus::Optimal,
+            "GLPK must accept a representable native millisecond time limit");
+    for (double limit : {2147484.0, static_cast<double>(std::numeric_limits<int>::max()),
+                         std::numeric_limits<double>::max()}) {
+        opts.time_limit_seconds = limit;
+        result = solve(SolverBackend::GLPK, tiny(), opts);
+        require(!result.ok && result.sol.status == SolveStatus::Error && !result.err.empty(),
+                "Oversized GLPK time limits must fail safely instead of overflowing and aborting");
+    }
+}
+
+void check_glpk_large_signed_terms() {
+    for (int base : {0, 1000000000, 2147483570}) {
+        for (int sign : {-1, 1}) {
+            for (bool maximize : {false, true}) {
+                NeutralModel model;
+                model.maximize = maximize;
+                model.var_domain = {Domain::Binary, Domain::Binary, Domain::Binary,
+                                    Domain::Int, Domain::Int};
+                model.var_bounds = {{0, 1}, {0, 1}, {0, 1}, {1000, 1000}, {1000, 1000}};
+                model.constraints = {
+                    {{{{0}, 5}, {{1}, 11}, {{2}, 6}}, 12, '<'},
+                    {{{{0}, 7}, {{1}, 2}, {{2}, 6}}, 12, '<'},
+                    {{{{0}, 1}, {{1}, 1}, {{2}, 1}}, 1, '='}
+                };
+                const std::vector<int> utilities = {
+                    sign * (base + 43), sign * (base + 77), sign * (base + 69)
+                };
+                model.objective = {{{0}, utilities[0]}, {{1}, utilities[1]}, {{2}, utilities[2]},
+                                   {{3}, 2000000000}, {{4}, -2000000000}};
+                // Enumerate the eight subsets with integer arithmetic. The two
+                // fixed contributions cancel, exercising large signed terms.
+                long long expected = maximize ? std::numeric_limits<long long>::min()
+                                              : std::numeric_limits<long long>::max();
+                for (int mask = 0; mask < 8; ++mask) {
+                    const int a = mask & 1, b = (mask >> 1) & 1, c = (mask >> 2) & 1;
+                    if (a + b + c != 1 || 5 * a + 11 * b + 6 * c > 12 ||
+                        7 * a + 2 * b + 6 * c > 12) continue;
+                    const long long value = static_cast<long long>(a) * utilities[0] +
+                                            static_cast<long long>(b) * utilities[1] +
+                                            static_cast<long long>(c) * utilities[2];
+                    if ((maximize && value > expected) || (!maximize && value < expected)) expected = value;
+                }
+                const auto result = solve(SolverBackend::GLPK, model);
+                require(result.ok && result.sol.status == SolveStatus::Optimal &&
+                        result.sol.objective_value == expected && result.sol.var_values.size() == 5,
+                        "GLPK must retain exact integer improvements for both objective directions");
+                long long actual = 0;
+                for (const auto &term : model.objective) {
+                    actual += static_cast<long long>(term.coef) * result.sol.var_values[term.v.idx];
+                }
+                require(actual == expected, "GLPK assignment must match the enumerated optimum");
+            }
+        }
+    }
+}
+
+void check_glpk_native_boundaries() {
+    NeutralModel model;
+    auto result = solve(SolverBackend::GLPK, model);
+    require(result.ok && result.sol.status == SolveStatus::Optimal &&
+            result.sol.objective_value == 0 && result.sol.var_values.empty(),
+            "GLPK must solve an empty model without creating native rows or columns");
+    model.constraints = {{{}, 0, '='}};
+    result = solve(SolverBackend::GLPK, model);
+    require(result.ok && result.sol.status == SolveStatus::Optimal,
+            "A satisfied constant constraint remains feasible");
+    for (char sense : {'=', '<', '>'}) {
+        model.constraints = {{{}, sense == '<' ? -1 : 1, sense}};
+        result = solve(SolverBackend::GLPK, model);
+        require(result.ok && result.sol.status == SolveStatus::Infeasible &&
+                result.sol.var_values.empty(), "An impossible constant constraint is infeasible");
+    }
+    model = tiny();
+    model.objective.clear();
+    result = solve(SolverBackend::GLPK, model);
+    require(result.ok && result.sol.status == SolveStatus::Optimal &&
+            result.sol.objective_value == 0 && result.sol.var_values.size() == 1,
+            "A zero objective still returns a feasible assignment");
+    for (int fixed : {0, 1}) {
+        model = tiny();
+        model.var_bounds = {{fixed, fixed}};
+        model.objective = {{{0}, fixed == 0 ? 5 : -5}};
+        result = solve(SolverBackend::GLPK, model);
+        require(result.ok && result.sol.status == SolveStatus::Optimal && result.sol.var_values.size() == 1 &&
+                result.sol.var_values[0] == fixed, "Fixed binary bounds must survive native column setup");
+    }
+    model = tiny();
+    model.var_domain = {Domain::Int};
+    model.var_bounds = {{-2, -1}};
+    result = solve(SolverBackend::GLPK, model);
+    require(result.ok && result.sol.status == SolveStatus::Optimal && result.sol.var_values.size() == 1 &&
+            result.sol.var_values[0] == -1 &&
+            result.sol.objective_value == -5, "Negative integer bounds remain supported");
+
+}
+
 void check_backend(SolverBackend backend, const std::string &name) {
     // Configure HiGHS threads before its global scheduler is initialized.
     SolveOptions opts;
@@ -102,14 +257,8 @@ void check_backend(SolverBackend backend, const std::string &name) {
     model = tiny();
     model.constraints = {{{{{0}, 1}}, 2, '>'}};
     result = solve(backend, model);
-    // The pinned OR-Tools 9.14 GLPK wrapper reports this infeasible MIP as ABNORMAL.
-    // Preserve that error; it cannot be used as an infeasibility proof.
-    if (backend == SolverBackend::GLPK && result.sol.status == SolveStatus::Error) {
-        require(!result.ok && !result.err.empty(), "GLPK abnormal result needs a diagnostic");
-    } else {
-        require(result.ok && result.sol.status == SolveStatus::Infeasible,
-                "Infeasibility must be distinguished from errors");
-    }
+    require(result.ok && result.sol.status == SolveStatus::Infeasible,
+            "Infeasibility must be distinguished from errors");
     require(!result.sol.has_solution() && result.sol.var_values.empty(),
             "No incumbent values may be invented after an unsuccessful solve");
 
@@ -141,6 +290,12 @@ void check_backend(SolverBackend backend, const std::string &name) {
     } else {
         require(!result.ok && result.sol.status == SolveStatus::Error && !result.err.empty(),
                 "Unsupported seeds must fail explicitly");
+    }
+    if (backend == SolverBackend::GLPK) {
+        check_glpk_integer_objectives();
+        check_glpk_time_limits();
+        check_glpk_large_signed_terms();
+        check_glpk_native_boundaries();
     }
     std::cout << name << ": solver smoke tests passed\n";
 }

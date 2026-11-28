@@ -271,6 +271,20 @@ class GuidanceTests(unittest.TestCase):
                 self.rejected(result, path, original, "No solution saved")
                 self.assertRegex(result.stderr, r"Status: (infeasible|error)")
 
+    def test_instantaneous_forbidden_window_includes_start_and_excludes_end(self):
+        source = problem(duration=4, event_time_restrictions={
+            "1": {"forbidden_run_intervals": [[2, 4]]}})
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                result, path, _ = self.solve(source, backend)
+                data = self.accepted(result, path, 9)
+                self.assertEqual(data["solution"]["event_timeline"]["starts"],
+                                 [[1], [1], [], [], [1]])
+                for start in (2, 3):
+                    result, path, original = self.solve(
+                        source, backend, lock=[{"event_id": 1, "time": start}])
+                    self.rejected(result, path, original, "No solution saved")
+
     def test_pruned_embedded_start_is_ignored(self):
         source = problem(event_time_restrictions={
             "1": {"forbidden_run_intervals": [[0, 2]]}},

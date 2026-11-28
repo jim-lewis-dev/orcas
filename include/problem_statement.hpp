@@ -181,8 +181,9 @@ public:
 		for (const auto &kv : event_time_restrictions) {
 			if (!events.count(kv.first)) return fail("time restriction refers to unknown event id " + std::to_string(kv.first));
 			for (const auto &iv : kv.second) {
-				if (iv.first < 0 || iv.second < iv.first || iv.second > simulation_duration)
-					return fail("invalid forbidden interval for event id " + std::to_string(kv.first));
+				if (iv.first < 0 || iv.second <= iv.first || iv.second > simulation_duration)
+					return fail("invalid forbidden interval for event id " + std::to_string(kv.first) +
+						"; require 0 <= start < end <= simulation_duration");
 			}
 		}
 		for (const auto &kv : event_order_precedences) {
@@ -819,9 +820,10 @@ public:
 					}
 					int start = a.int_value();
 					int endi  = b.int_value();
-					if (start < 0 || endi < 0 || endi < start) {
+					if (start < 0 || endi <= start) {
 						err = "ProblemStatement::from_json(..):  invalid forbidden interval [" +
-								std::to_string(start) + "," + std::to_string(endi) + "] for event " + k;
+								std::to_string(start) + "," + std::to_string(endi) + ") for event " + k +
+								"; require 0 <= start < end";
 						return false;
 					}
 					if (start > sim_dur || endi > sim_dur) {
@@ -1147,6 +1149,9 @@ public:
 
 		for (int eid : batch) {
 			Event &ev = *by_id[eid];
+			// An event that cannot start contributes nothing to the gate. Keep
+			// the other members' contributions so they cannot run without it.
+			if (ev.duration > ps.simulation_duration) continue;
 
 			std::vector<int> gate(ev.duration + 1, 0);
 			gate[0] = (eid == anchor_id) ? (n - 1) : -1;
@@ -1227,6 +1232,7 @@ public:
 
 		for (int eid : batch) {
 			Event &ev = *by_id[eid];
+			if (ev.duration > ps.simulation_duration) continue;
 
 			std::vector<int> gate(ev.duration + 1, 0);
 			gate[ev.duration] = (eid == anchor_id) ? (n - 1) : -1;
@@ -1302,12 +1308,18 @@ public:
 
 			// Accumulate because an adjacent pair may refer to the same event.
 			// For a zero-duration self-pair, end and start cancel at one boundary.
-			auto &gate_first = ev_first.resource_use[fake_id];
-			gate_first.resize(static_cast<size_t>(ev_first.duration) + 1, 0);
-			gate_first[ev_first.duration] -= 1;
-			auto &gate_second = ev_second.resource_use[fake_id];
-			gate_second.resize(static_cast<size_t>(ev_second.duration) + 1, 0);
-			gate_second[0] += 1;
+			// Skip only the inactive side. The other side must still have no
+			// unmatched starts/ends, even if its partner exceeds the horizon.
+			if (ev_first.duration <= ps.simulation_duration) {
+				auto &gate_first = ev_first.resource_use[fake_id];
+				gate_first.resize(static_cast<size_t>(ev_first.duration) + 1, 0);
+				gate_first[ev_first.duration] -= 1;
+			}
+			if (ev_second.duration <= ps.simulation_duration) {
+				auto &gate_second = ev_second.resource_use[fake_id];
+				gate_second.resize(static_cast<size_t>(ev_second.duration) + 1, 0);
+				gate_second[0] += 1;
+			}
 		}
 
 		return true;

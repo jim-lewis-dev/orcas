@@ -158,7 +158,42 @@ int main() {
 	expect(err.empty() && model.maps.x_vars[0][1].idx < 0, "model also forbids touching-boundary start");
 	changed = EventTimeline(3);
 	changed.starts[2] = {1};
-	expect(validate(problem, changed), "retain existing instantaneous endpoint behavior");
+	expect(validate(problem, changed), "instantaneous start at the excluded window's end remains legal");
+
+	// Check both construction and independent replay against occupied integer times.
+	const std::vector<std::vector<std::pair<int,int>>> windows = {
+		{}, {{2,4}}, {{0,6}}, {{0,1}}, {{5,6}}, {{1,3},{3,5}}, {{4,6},{1,2},{2,5}}
+	};
+	for (int duration : {0,1,2,4}) {
+		for (const auto &restrictions : windows) {
+			ProblemStatement timed;
+			timed.simulation_duration = 6;
+			timed.event_dictionary.events.emplace_back(1, "timed", duration, 1);
+			timed.event_time_restrictions[1] = restrictions;
+			expect(timed.is_valid(err), "valid half-open forbidden windows");
+			const auto formulation = ModelBuilder::build_formulation_A(timed, err);
+			expect(err.empty(), "construct timed model");
+			for (int start = 0; start <= 6 - duration; ++start) {
+				bool forbidden = false;
+				for (int tick = start; tick < start + std::max(1, duration); ++tick) {
+					for (const auto &[begin, end] : restrictions) {
+						if (tick >= begin && tick < end) forbidden = true;
+					}
+				}
+				EventTimeline schedule(6);
+				schedule.starts[start] = {1};
+				expect(validate(timed, schedule) == !forbidden, "replay respects point/run window membership");
+				expect((formulation.maps.x_vars[0][start].idx < 0) == forbidden,
+					"builder respects point/run window membership");
+			}
+		}
+	}
+	for (const auto &interval : std::vector<std::pair<int,int>>{{0,0},{1,1},{3,3},{2,1}}) {
+		problem = base();
+		problem.event_time_restrictions[1] = {interval};
+		expect(!problem.is_valid(err), "reject empty and reversed forbidden intervals");
+		expect(err.find("start < end") != std::string::npos, "invalid interval explains endpoint ordering");
+	}
 
 	problem = base();
 	problem.event_maximum_occurrences[999] = 0;

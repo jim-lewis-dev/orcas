@@ -486,9 +486,7 @@ private:
 			return true;
 		}
 
-		// Match the model's existing union of overlapping/touching windows.
-		// In particular, an instantaneous event at a touching boundary is
-		// evaluated against that union, not against each original window.
+		// Normalize overlapping/touching windows after model validation.
 		std::map<int, std::vector<std::pair<int,int>>> merged_restrictions;
 		for (const auto &kv : event_time_restrictions) {
 			auto intervals = kv.second;
@@ -512,8 +510,9 @@ private:
 				for (const auto &iv : rit->second) {
 					int a = iv.first;
 					int b = iv.second;
-					// overlap test for half-open intervals
-					if (start_t < b && a < end_t) {
+					// A point event is forbidden exactly when a <= t < b.
+					// Positive-duration events are forbidden on any running overlap.
+					if (d == 0 ? a <= start_t && start_t < b : start_t < b && a < end_t) {
 						err = "EventTimeline::validate_time_restrictions(..):  event id " +
 							  std::to_string(id) + " starts at t=" +
 							  std::to_string(t) +

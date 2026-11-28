@@ -23,7 +23,6 @@ using resources
 
 occurrences "Event #1" at least 0
 occurrences "Event #1" at most 2
-forbid "Event #1" during [0, 0)
 forbid "Event #3" during [1, 2)
 forbid "Event #3" during [9, 10)
 require "Event #1" after "Event #1" starts delay 0

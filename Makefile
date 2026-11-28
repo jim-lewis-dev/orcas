@@ -14,7 +14,8 @@ ORTOOLS_BUILD := $(ORTOOLS_DIR)/build
 CXXFLAGS += -I$(ORTOOLS_DIR) \
             -I$(ORTOOLS_BUILD) \
             -I$(ORTOOLS_BUILD)/_deps/protobuf-src/src \
-            -I$(ORTOOLS_BUILD)/_deps/absl-src
+            -I$(ORTOOLS_BUILD)/_deps/absl-src \
+            -I$(ORTOOLS_BUILD)/_deps/glpk-src/src
 
 # Required because cp_model.pb.h uses OR_PROTO_DLL for DLL exports.
 # When we build OR-Tools ourselves like this, that macro is normally
@@ -32,7 +33,7 @@ LDFLAGS  := -L$(ORTOOLS_LIBDIR) -Wl,-rpath,'$$ORIGIN/../$(ORTOOLS_LIBDIR):$$ORIG
 
 # Link against libortools (shared), plus the usual deps
 # CBC backend pulls Abseil symbols directly
-LIBS     := -lortools -labsl_status -labsl_log_internal_check_op -labsl_log_internal_message -labsl_log_internal_nullguard -labsl_time -lprotobuf -lpthread -lz -ldl
+LIBS     := -lortools -lGLPK -labsl_status -labsl_log_internal_check_op -labsl_log_internal_message -labsl_log_internal_nullguard -labsl_time -lprotobuf -lpthread -lz -ldl
 
 # === Outputs ===
 OBJDIR   := build

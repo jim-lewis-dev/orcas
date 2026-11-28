@@ -20,6 +20,12 @@ solve or the [Echo reference](echo_design.txt) for every authoring statement.
 - Constraints include forbidden run intervals, individual/event-set occurrence
   bounds, committed starts, final resource levels, precedence, batch starts/ends, and sequences.
   Batch relationships expand into synthetic resource gates.
+- Forbidden intervals are nonempty and half-open: `[a,b)` requires `a < b`.
+  Positive-duration events cannot overlap the forbidden window. An instantaneous
+  event is blocked when its occurrence time is in the window, so `[2,4)` blocks
+  times 2 and 3 but permits 4. Empty or reversed intervals are invalid input.
+  Remove empty-interval placeholders from older models. Omit a restriction or
+  use an empty interval list when there are no forbidden times.
 - An explicit precedence `delay` is measured from the antecedent's **start**.
   Omitting it waits for completion; `delay: 0` permits simultaneous starts.
   The default counts eligible antecedent occurrences; `one_time_gate: true`
@@ -87,6 +93,12 @@ explicit seeds rather than pretend to apply them. CBC and GLPK reject explicit
 thread overrides. The bundled HiGHS adapter uses OR-Tools' proto solve entry point
 because its MPSolver interface does not forward all requested parameters.
 
+GLPK uses its native API with an objective comparison tolerance of `1e-20`
+and a zero relative MIP gap. This prevents its default relative objective
+tolerance from discarding small integer improvements at large utility totals.
+Its time limit must fit a signed 32-bit millisecond count; larger limits are
+rejected with a diagnostic.
+
 ## Results and validation
 
 Outcomes are `optimal`, `feasible`, `infeasible`, `unbounded`, `unknown`,
@@ -96,10 +108,6 @@ returned. `infeasible` requires the solver to report that no feasible assignment
 exists. Invalid input and solver failures have separate diagnostics. Solver
 proofs retain each backend's numerical tolerances; the integer assignment is
 checked exactly before it is accepted.
-
-The supplied GLPK wrapper reports some infeasible models as `ABNORMAL`; ORCAS
-reports those as `error`, since the wrapper has not supplied an infeasibility
-proof. CP-SAT, CBC, HiGHS, and SCIP distinguished the infeasible test cases.
 
 Only validated feasible or optimal schedules are saved. ORCAS checks each new
 solver assignment against every integer model row, independently checks the
@@ -222,8 +230,8 @@ assignment is excluded, and hinting it has no demonstrated speed benefit.
 
 Auxiliary variable changes do not make a schedule different. A one-tick shift of
 an event does. This finds one alternative, without enumerating all schedules or
-optimizing how similar the alternative is. The bundled GLPK adapter may report
-an error rather than proven infeasibility; that cannot establish uniqueness.
+optimizing how similar the alternative is. A solver error cannot establish
+uniqueness; that requires a proof that no alternative exists.
 
 When requested, the completed report is saved as `solution.uniqueness`:
 
@@ -270,7 +278,9 @@ this does not turn the underlying JSON library into arbitrary-precision arithmet
 
 An optional event longer than the horizon has no available starts. Requiring
 it makes the scheduling problem infeasible; its duration alone is not a malformed
-model. Repeated IDs in sequences retain the existing end/start equality semantics,
+model. Batch expansion does not allocate resource profiles for that inactive
+event; its synchronized partners still cannot run without it. Repeated IDs in
+sequences retain the existing end/start equality semantics,
 including a zero-duration event sequenced with itself.
 
 Saved `solution` metadata is not a model requirement. ORCAS automatically checks
@@ -371,6 +381,10 @@ and a saved solution adds a red route. Add `--grid` for cell lines or
 `--out build/demo/maze.png` to save an image. Parameters contain exact dimensions;
 for other problem statements, use `--rows`/`--cols` if inference is insufficient.
 Sonar plots timelines, not the spatial maze.
+
+The maze viewer recognizes moves from occupancy-resource effects, including
+delayed arrivals, even when event names change. A saved route with disconnected
+or conflicting moves is rejected rather than displayed as a guessed path.
 
 For a small optimization example:
 

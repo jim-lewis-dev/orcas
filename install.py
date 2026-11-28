@@ -317,6 +317,7 @@ def native_ready(source):
         "ortools/sat/cp_model.h", "build/ortools/sat/cp_model.pb.h",
         "build/_deps/protobuf-src/src/google/protobuf/message.h",
         "build/_deps/absl-src/absl/base/config.h", "build/lib/libortools.so",
+        "build/_deps/glpk-src/src/glpk.h", "build/lib/libGLPK.so",
     )
     return all((source / name).is_file() for name in required)
 

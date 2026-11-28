@@ -31,7 +31,8 @@ class InstallTests(unittest.TestCase):
     def native_tree(self, version="9.14.6213", missing_flag=None):
         files = ["ortools/sat/cp_model.h", "build/ortools/sat/cp_model.pb.h",
                  "build/_deps/protobuf-src/src/google/protobuf/message.h",
-                 "build/_deps/absl-src/absl/base/config.h", "build/lib/libortools.so"]
+                 "build/_deps/absl-src/absl/base/config.h", "build/lib/libortools.so",
+                 "build/_deps/glpk-src/src/glpk.h", "build/lib/libGLPK.so"]
         for name in files:
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,8 +62,12 @@ class InstallTests(unittest.TestCase):
                 self.assertFalse(install.native_ready(self.source))
         self.native_tree()
         self.assertTrue(install.native_ready(self.source))
-        (self.source / "build/ortools/sat/cp_model.pb.h").unlink()
-        self.assertFalse(install.native_ready(self.source))
+        for name in ("build/ortools/sat/cp_model.pb.h",
+                     "build/_deps/glpk-src/src/glpk.h", "build/lib/libGLPK.so"):
+            with self.subTest(missing=name):
+                self.native_tree()
+                (self.source / name).unlink()
+                self.assertFalse(install.native_ready(self.source))
 
     def test_incomplete_archive_is_preserved(self):
         self.source.mkdir(parents=True)

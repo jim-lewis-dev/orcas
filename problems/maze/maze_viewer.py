@@ -167,31 +167,33 @@ def parse_event_move_from_name(e: dict):
 
 
 def parse_event_move_from_resource_use(e: dict, cells: dict):
-    # Fallback if name isn't parseable.
-    # Interpret resource_use deltas: from cell has -1, to cell has +1.
+    # Occupancy leaves at the start and arrives at the end of generated moves.
+    # Inspect the full profiles, including a self-move's [-1, 1] profile.
     ru = e.get("resource_use", {})
-    from_id = None
-    to_id = None
+    departures = []
+    arrivals = []
 
     for rid_s, arr in ru.items():
         try:
             rid = int(rid_s)
-        except Exception:
+        except (ValueError, TypeError):
             continue
         if rid not in cells:
             continue
         if not isinstance(arr, list) or len(arr) < 1:
-            continue
-        delta = arr[0]
-        if delta == -1:
-            from_id = rid
-        elif delta == 1:
-            to_id = rid
+            return None
+        for delta in arr:
+            if delta == -1:
+                departures.append(rid)
+            elif delta == 1:
+                arrivals.append(rid)
+            elif delta != 0:
+                return None
 
-    if from_id is None or to_id is None:
+    if len(departures) != 1 or len(arrivals) != 1:
         return None
 
-    return cells[from_id], cells[to_id]
+    return cells[departures[0]], cells[arrivals[0]]
 
 
 def build_event_move_map(problem: dict, cells: dict):
@@ -200,20 +202,25 @@ def build_event_move_map(problem: dict, cells: dict):
         die("no events found at event_dictionary.events")
 
     id_to_move = {}  # event_id -> ((x0,y0),(x1,y1)) in JSON coords
+    cell_coordinates = set(cells.values())
     for e in events:
         if "id" not in e:
             continue
         eid = int(e["id"])
 
-        mv = parse_event_move_from_name(e)
+        named_move = parse_event_move_from_name(e)
+        resource_move = parse_event_move_from_resource_use(e, cells)
+        cell_profiles = [profile for rid, profile in e.get("resource_use", {}).items()
+                         if str(rid).isdigit() and int(rid) in cells]
+        if cell_profiles and resource_move is None:
+            die("event %d does not describe one unambiguous cell-to-cell move" % eid)
+        if named_move is not None and resource_move is not None and named_move != resource_move:
+            die("event %d move name disagrees with its cell resource effects" % eid)
+        mv = resource_move if resource_move is not None else named_move
         if mv is not None:
+            if mv[0] not in cell_coordinates or mv[1] not in cell_coordinates:
+                die("event %d move references a cell outside the maze" % eid)
             id_to_move[eid] = mv
-            continue
-
-        mv = parse_event_move_from_resource_use(e, cells)
-        if mv is not None:
-            id_to_move[eid] = mv
-            continue
 
     if not id_to_move:
         die("no move events found (expected names like: 'Move (0, 1) -> (1, 1)')")
@@ -232,50 +239,32 @@ def extract_event_starts(problem: dict):
 
 
 def follow_path(starts, id_to_move, start_xy):
-    # Single-mover assumption: at each timestep, pick the move whose FROM matches current cell.
+    # A single mover can start at most one move at each timestep.
     cur = start_xy
     path = [cur]
 
     for t, evs in enumerate(starts):
-        if not evs:
-            # no move selected; stay put
-            path.append(cur)
-            continue
         if not isinstance(evs, list):
             die("solution.event_timeline.starts[%d] is not a list" % t)
 
-        chosen = None
+        moves = []
         for eid in evs:
             try:
                 eid_i = int(eid)
-            except Exception:
-                continue
+            except (ValueError, TypeError):
+                die("solution.event_timeline.starts[%d] contains an invalid event id" % t)
             mv = id_to_move.get(eid_i)
-            if mv is None:
-                continue
-            if mv[0] == cur:
-                chosen = eid_i
-                break
+            if mv is not None:
+                moves.append((eid_i, mv))
 
-        if chosen is None:
-            # Fallback: pick first move id in this bucket.
-            picked = None
-            for eid in evs:
-                try:
-                    eid_i = int(eid)
-                except Exception:
-                    continue
-                if eid_i in id_to_move:
-                    picked = eid_i
-                    break
-            if picked is None:
-                path.append(cur)
-                continue
-            cur = id_to_move[picked][1]
-            path.append(cur)
-            continue
-
-        cur = id_to_move[chosen][1]
+        if len(moves) > 1:
+            die("multiple move events at time %d; cannot draw a single path" % t)
+        if moves:
+            eid, mv = moves[0]
+            if mv[0] != cur:
+                die("disconnected move event %d at time %d: starts at %s, current cell is %s"
+                    % (eid, t, mv[0], cur))
+            cur = mv[1]
         path.append(cur)
 
     return path

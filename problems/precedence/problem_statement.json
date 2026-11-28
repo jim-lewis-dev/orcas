@@ -36,9 +36,7 @@
   },
   "event_time_restrictions": {
     "2": {
-      "forbidden_run_intervals": [
-        [ 0, 0 ]
-      ]
+      "forbidden_run_intervals": []
     }
   },
   "initial_resource_levels": {

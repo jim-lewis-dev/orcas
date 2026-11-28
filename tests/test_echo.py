@@ -164,7 +164,10 @@ class EchoTests(unittest.TestCase):
 
     def test_existing_fixture_families_roundtrip_without_solver(self):
         paths = [path for directory in ("problems", "psplib", "tests/AI")
-                 for path in sorted((ROOT / directory).rglob("problem_statement.json"))]
+                 for path in sorted((ROOT / directory).rglob("problem_statement.json"))
+                 if directory == "tests/AI" or path.with_suffix(".echo").is_file()]
+        # Exercise maintained model pairs and dedicated test fixtures, not
+        # arbitrary local JSON inputs that may deliberately be invalid.
         self.assertGreaterEqual(len(paths), 15)
         for path in paths:
             with self.subTest(fixture=str(path.relative_to(ROOT))):
@@ -383,6 +386,14 @@ class EchoTests(unittest.TestCase):
         for text in cases:
             with self.subTest(text=text):
                 self.failed(self.cli("-", text=text), position=True)
+
+    def test_empty_and_reversed_forbidden_intervals_are_rejected(self):
+        base = 'simulation duration 5 add event "A" duration 0 utility 1 '
+        for interval in ("[0,0)", "[1,1)", "[5,5)", "[5,3)"):
+            with self.subTest(interval=interval):
+                result = self.cli("-", text=base + 'forbid "A" during ' + interval)
+                self.failed(result, position=True)
+                self.assertIn("start < end", result.stderr)
 
     def test_unknown_json_model_fields_and_comments_fail(self):
         for location in ("root", "resource", "event"):

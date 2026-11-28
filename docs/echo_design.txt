@@ -131,12 +131,13 @@ FORBID RUNNING DURING AN INTERVAL
 
   forbid "Wash" during [4, 6)
 
-Intervals are absolute simulation times, 0 <= start <= end <= horizon.
+Intervals are absolute simulation times, 0 <= start < end <= horizon.
+Empty intervals such as [1,1) and reversed intervals such as [5,3) are errors.
 They prohibit running overlap, not merely starting within the interval.
 A duration-2 event may end at 4 or start at 6, but cannot start at 3, 4, or 5.
-For a duration-0 event, ORCAS blocks a start strictly inside a forbidden
-interval; the interval endpoints remain legal. Overlapping/touching
-intervals are merged before this test. Prefer explicit nonempty intervals.
+For a duration-0 event, its occurrence time must be outside the forbidden
+interval: [2,4) blocks times 2 and 3, and permits time 4. Overlapping/touching
+intervals are merged before this test.
 
 DECLARE PREREQUISITES
 

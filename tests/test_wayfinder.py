@@ -1,5 +1,8 @@
-"""Focused generator regressions. Run after `make bin/wayfinder`."""
+"""Focused generator and maze viewer regressions. Run after `make bin/wayfinder`."""
 
+import contextlib
+import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -8,6 +11,10 @@ import unittest
 
 
 generator = Path(__file__).resolve().parents[1] / "bin/wayfinder"
+viewer_path = generator.parent.parent / "problems/maze/maze_viewer.py"
+viewer_spec = importlib.util.spec_from_file_location("maze_viewer", viewer_path)
+viewer = importlib.util.module_from_spec(viewer_spec)
+viewer_spec.loader.exec_module(viewer)
 
 
 class wayfinder_tests(unittest.TestCase):
@@ -110,6 +117,71 @@ class wayfinder_tests(unittest.TestCase):
                 else:
                     params.setdefault(location, {})[key] = value
                 self.generate(params, error="unknown " + location + " field: " + key)
+
+    def test_viewer_follows_renamed_moves_and_self_moves_with_delayed_arrivals(self):
+        parameters = {
+            "grid": {"rows": 2, "cols": 2},
+            "simulation": {"simulation_duration": 3, "starting_cell_number": 0,
+                           "ending_cell_number": 3},
+            "cell_weight": [1, 1, 1, 1],
+            "cell_constraints": [{"cell_number": 3, "max_total_utility": 1}]
+        }
+        problem = self.generate(parameters)
+        cells = viewer.parse_cells(problem)
+        named_moves = viewer.build_event_move_map(problem, cells)
+        route = [((0, 0), (1, 0)), ((1, 0), (1, 1)), ((1, 1), (1, 1))]
+        starts = [[next(eid for eid, move in named_moves.items() if move == step)]
+                  for step in route] + [[]]
+        for event in problem["event_dictionary"]["events"]:
+            event["name"] = "Renamed action %d" % event["id"]
+        resource_moves = viewer.build_event_move_map(problem, cells)
+        self.assertEqual(resource_moves, named_moves)
+        self.assertEqual(viewer.follow_path(starts, resource_moves, (0, 0)),
+                         [(0, 0), (1, 0), (1, 1), (1, 1), (1, 1)])
+
+        problem["solution"] = {"event_timeline": {"starts": starts}}
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "renamed.json"
+            output = Path(directory) / "maze.png"
+            source.write_text(json.dumps(problem))
+            viewer.render(str(source), str(output), 2, 60, True, None, None, True)
+            self.assertTrue(output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def viewer_error(self, message, operation):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as raised:
+            operation()
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn(message, errors.getvalue())
+
+    def test_viewer_rejects_disconnected_and_ambiguous_scheduled_moves(self):
+        moves = {1: ((8, 8), (9, 8)), 2: ((0, 0), (1, 0)), 3: ((0, 0), (0, 1))}
+        self.viewer_error("disconnected move event 1 at time 0",
+                          lambda: viewer.follow_path([[1]], moves, (0, 0)))
+        for bucket in ([2, 3], [2, 1], [2, 2]):
+            with self.subTest(bucket=bucket):
+                self.viewer_error("multiple move events at time 0",
+                                  lambda: viewer.follow_path([bucket], moves, (0, 0)))
+        self.assertEqual(viewer.follow_path([[], [2], []], moves, (0, 0)),
+                         [(0, 0), (0, 0), (1, 0), (1, 0)])
+
+    def test_viewer_rejects_ambiguous_resource_moves_and_incorrect_names(self):
+        cells = {0: (0, 0), 1: (1, 0), 2: (0, 1)}
+        event = {"id": 4, "name": "Renamed action", "duration": 1,
+                 "resource_use": {"0": [-1, 0], "1": [0, 1], "2": [0, 1]}}
+        problem = {"event_dictionary": {"events": [event]}}
+        self.viewer_error("does not describe one unambiguous cell-to-cell move",
+                          lambda: viewer.build_event_move_map(problem, cells))
+        del event["resource_use"]["2"]
+        event["name"] = "Move (0, 0) -> (0, 1)"
+        self.viewer_error("move name disagrees with its cell resource effects",
+                          lambda: viewer.build_event_move_map(problem, cells))
+
+    def test_viewer_rejects_non_list_timeline_buckets(self):
+        for bucket in (None, 0, ""):
+            with self.subTest(bucket=bucket):
+                self.viewer_error("starts[0] is not a list",
+                                  lambda: viewer.follow_path([bucket], {}, (0, 0)))
 
 
 if __name__ == "__main__":

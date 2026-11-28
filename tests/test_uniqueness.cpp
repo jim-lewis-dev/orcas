@@ -49,17 +49,12 @@ Outcome check(SolverBackend backend, NeutralModel model, std::int64_t objective)
     const auto result = solve(backend, second);
     error = result.error;
     const auto outcome = schedule_uniqueness::classify_unique_check(second, result.okay, result.solution, error);
-    if (outcome == Outcome::Error) {
-        require(!error.empty(), "check errors must have a diagnostic");
-        require(backend == SolverBackend::GLPK && result.solution.status == SolveStatus::Error,
-                "only the documented pinned GLPK infeasibility error is permitted");
-    }
+    require(outcome != Outcome::Error, "uniqueness check failed: " + error);
     return outcome;
 }
 
-void unique_or_pinned_error(Outcome outcome, SolverBackend backend) {
-    require(outcome == Outcome::Unique || (backend == SolverBackend::GLPK && outcome == Outcome::Error),
-            "unique projection needs an infeasibility proof; GLPK error must not be upgraded");
+void require_unique(Outcome outcome) {
+    require(outcome == Outcome::Unique, "unique projection needs an infeasibility proof");
 }
 
 void backend_tests(SolverBackend backend) {
@@ -73,13 +68,13 @@ void backend_tests(SolverBackend backend) {
 
     model = two_starts();
     model.constraints.push_back({{{{0}, 1}}, 1, '='}); // An explicit committed start.
-    unique_or_pinned_error(check(backend, model, 5), backend);
+    require_unique(check(backend, model, 5));
 
     model = two_starts();
     model.var_domain.push_back(Domain::Int);
     model.var_bounds.push_back({0, 3}); // Free auxiliary has four possible values.
     model.constraints.push_back({{{{0}, 1}}, 1, '='});
-    unique_or_pinned_error(check(backend, model, 5), backend);
+    require_unique(check(backend, model, 5));
 
     model = two_starts();
     model.constraints = {{{{{0}, 1}}, 1, '='}};
@@ -92,13 +87,13 @@ void backend_tests(SolverBackend backend) {
     model.T = 1;
     model.var_domain = {Domain::Int};
     model.var_bounds = {{0, 3}};
-    unique_or_pinned_error(check(backend, model, 0), backend);
+    require_unique(check(backend, model, 0));
 
     // Pruned starts are constant zeros and must not turn an auxiliary into a start.
     model.E = 1;
     model.maps.evt_ids = {99};
     model.maps.x_vars = {{{-1}, {-1}}};
-    unique_or_pinned_error(check(backend, model, 0), backend);
+    require_unique(check(backend, model, 0));
 }
 
 void validation_tests() {

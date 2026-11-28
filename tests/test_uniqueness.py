@@ -133,8 +133,7 @@ class UniquenessCLI(unittest.TestCase):
             for backend in BACKENDS:
                 with self.subTest(backend=backend, empty=empty):
                     result = self.run_solver(backend, ("--uniqueness",))
-                    expected = {"unique", "error"} if backend == "glpk" and not empty else "unique"
-                    solution = self.check_saved(result, expected)["solution"]
+                    solution = self.check_saved(result, "unique")["solution"]
                     self.assertEqual(solution["objective"], 0 if empty else 10)
                     self.assertEqual(solution["event_timeline"]["starts"],
                                      [[], [], [], []] if empty else [[], [1], [], []])
@@ -145,9 +144,7 @@ class UniquenessCLI(unittest.TestCase):
         for backend in BACKENDS:
             with self.subTest(backend=backend):
                 result = self.run_solver(backend, ("--uniqueness-time-limit=2",))
-                # Pinned GLPK can return ABNORMAL instead of an infeasibility proof.
-                expected = {"unique", "error"} if backend == "glpk" else "unique"
-                saved = self.check_saved(result, expected)
+                saved = self.check_saved(result, "unique")
                 self.assertEqual(saved["solution"]["event_timeline"]["starts"], [[], [1], [], []])
                 self.assertEqual(saved["solution"]["objective"], 10)
                 self.assertEqual(saved["event_start_locks"], {"1": [1]})
