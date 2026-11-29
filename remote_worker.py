@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 
 
 BACKENDS = {"cp_sat", "cbc", "highs", "glpk", "scip"}
@@ -29,6 +32,56 @@ LOG_LIMIT = 8192
 PRIMARY_POLL_SECONDS = 0.1
 INT_MAX = 2147483647
 COPY_RETENTION_SECONDS = 120
+
+
+def _worker_lock_key(server, name):
+    """Normalize spelling and remove credentials from a local broker identity."""
+    address = urlsplit(server if "://" in server else "nats://" + server)
+    scheme = address.scheme.lower()
+    host = address.hostname.lower().rstrip(".")
+    # Native NATS and TLS URLs identify the same subject namespace. Host aliases
+    # are checked by the live probe; DNS lookup must not stall acquiring a lock.
+    transport = "nats" if scheme in {"nats", "tls"} else "websocket"
+    port = address.port or {"nats": 4222, "tls": 4222, "ws": 80, "wss": 443}[scheme]
+    path = address.path.rstrip("/") if transport == "websocket" else ""
+    identity = json.dumps((transport, host, port, path, name), separators=(",", ":"))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def worker_identity_lock(server, name):
+    """Serialize this user's local starts; the network probe checks live peers."""
+    # A fixed host-local location works for both an interactive shell and a user
+    # service even when their TMPDIR/XDG_RUNTIME_DIR environments differ.
+    directory = _worker_lock_directory()
+    directory.mkdir(mode=0o700, exist_ok=True)
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    lock = None
+    try:
+        info = os.fstat(descriptor)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise ValueError("Worker lock directory must be private and owned by the current user")
+        lock = os.open(_worker_lock_key(server, name) + ".lock",
+                       os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+                       0o600, dir_fd=descriptor)
+        info = os.fstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError("Worker lock must be a regular file owned by the current user")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError(f"Worker name {name!r} is already in use by another local worker for this broker. "
+                             "Stop the existing worker or choose a distinct --name.") from None
+        yield
+    finally:
+        if lock is not None:
+            os.close(lock)
+        os.close(descriptor)
+        # Never unlink a lock inode: another starter may already have opened it.
+
+
+def _worker_lock_directory():
+    return Path("/tmp") / f"orcas-worker-locks-{os.getuid()}"
 
 
 class _RequestError(Exception):
@@ -61,6 +114,7 @@ class _Job:
     ready: bool = False
     stop_requested: bool = False
     keep_best_requested: bool = False
+    stop_reason: str | None = None
     cancel_deadline: float | None = None
     exit_seen: float | None = None
     folder: tempfile.TemporaryDirectory | None = None
@@ -128,8 +182,6 @@ def _settings(value):
             if type(number) is not int or not 0 <= number <= INT_MAX:
                 raise _RequestError("invalid_request", f"{name} must be an integer from 0 to {INT_MAX}")
             result[name] = number
-    if result["time_limit"] != 0:
-        raise _RequestError("invalid_request", "Remote pause/resume requires time_limit=0; use cancel to stop a job")
     if backend in {"cbc", "glpk"} and result.get("threads", 0) > 0:
         raise _RequestError("invalid_request", f"{backend} does not support a threads override")
     if backend != "cp_sat" and "seed" in result:
@@ -339,6 +391,8 @@ class SolveWorker:
         }
         if job.keep_best_requested:
             result["keep_best_requested"] = True
+        if job.stop_reason is not None:
+            result["stop_reason"] = job.stop_reason
         if job.state not in TERMINAL and job.primary is None:
             result.update(_live_progress(job, now))
         elif job.settings["backend"] == "cp_sat" and job.objective is not None:
@@ -424,19 +478,11 @@ class SolveWorker:
                     return self._reply(acknowledged=job_id)
                 job = self._find_job(request)
                 if op == "stop" and job.state not in TERMINAL:
-                    if job.settings["backend"] != "cp_sat":
-                        raise _RequestError("unsupported_backend", "Stopping with the best schedule requires CP-SAT")
                     if job.state == "cancelling":
                         raise _RequestError("job_cancelling", "Cancellation is already in progress")
                     if job.process is None:
                         raise _RequestError("job_not_started", "This job has not started a search yet")
-                    if not job.keep_best_requested:
-                        try:
-                            (Path(job.folder.name) / "stop").touch()
-                        except OSError as error:
-                            raise _RequestError("stop_failed", f"Could not request an orderly stop: {error}") from error
-                        job.keep_best_requested = True
-                        job.held = False
+                    self._request_keep_best(job)
                 if op in {"pause", "resume", "priority"}:
                     if job.state in TERMINAL | {"cancelling"} or job.keep_best_requested:
                         raise _RequestError("job_finished", "This job is finished or stopping")
@@ -679,6 +725,30 @@ class SolveWorker:
         if self._active == job.job_id:
             self._active = None
 
+    @staticmethod
+    def _request_keep_best(job, reason=None):
+        """Request normal native validation/delivery, without a kill deadline."""
+        if job.keep_best_requested:
+            return
+        try:
+            (Path(job.folder.name) / "stop").touch()
+        except OSError as error:
+            raise _RequestError("stop_failed", f"Could not request an orderly stop: {error}") from error
+        job.keep_best_requested = True
+        job.stop_reason = reason
+        job.held = False
+
+    def _check_time_limit(self, job, now):
+        # This clock covers the entire native child, including uniqueness, while
+        # queueing and acknowledged SIGSTOP intervals consume no budget. Keep the
+        # native limit disabled: its elapsed clock would count paused time.
+        limit = job.settings["time_limit"]
+        if (limit and job.active_since is not None and not job.keep_best_requested
+                and job.state != "cancelling" and _active_seconds(job, now) >= limit
+                # Completion seen at the boundary wins over a timeout request.
+                and job.process.poll() is None):
+            self._request_keep_best(job, "time_limit")
+
     def _launch(self, job):
         try:
             job.folder = tempfile.TemporaryDirectory(prefix="orcas-solve-")
@@ -690,14 +760,15 @@ class SolveWorker:
             job.original_fd = os.open(job.model, os.O_RDONLY | os.O_CLOEXEC)
             identity = os.fstat(job.original_fd)
             job.original_identity = (identity.st_dev, identity.st_ino)
-            argv = [str(self.executable), str(job.model), "--backend", job.settings["backend"], "--time-limit", "0"]
+            argv = [str(self.executable), str(job.model), "--backend", job.settings["backend"],
+                    "--time-limit", "0", "--stop-file", "stop"]
             for key, flag in (("threads", "--threads"), ("seed", "--seed")):
                 if key in job.settings:
                     argv += [flag, str(job.settings[key])]
             if job.settings.get("uniqueness"):
                 argv.append("--uniqueness")
             if job.settings["backend"] == "cp_sat":
-                argv += ["--progress-file", "progress.json", "--stop-file", "stop",
+                argv += ["--progress-file", "progress.json",
                          "--incumbent-file", "incumbent.json"]
             job.process = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).resolve()), "--run-child", str(os.getpid()), *argv],
@@ -772,9 +843,10 @@ class SolveWorker:
                     outcome = match.group(1) if match else "error"
                     error = "ORCAS did not return a validated result"
                     if job.keep_best_requested and outcome == "unknown":
-                        error = "Stopped before a feasible schedule was available; no result was saved."
+                        reason = "Time limit reached" if job.stop_reason == "time_limit" else "Stopped"
+                        error = f"{reason} before a feasible schedule was available; no result was saved."
                     elif any(f"Error: unknown option: {flag}" in job.stderr
-                             for flag in ("--progress-file", "--incumbent-file")):
+                             for flag in ("--progress-file", "--incumbent-file", "--stop-file")):
                         error = "The worker's bin/orcas is older than remote_worker.py; rebuild bin/orcas on the worker."
                 else:
                     saved = self._saved_output(job)
@@ -846,6 +918,7 @@ class SolveWorker:
                     job.stop_requested = False
                     self._deactivate(job)
                     job.state = "paused"
+            self._check_time_limit(job, time.monotonic())
 
     def _schedule(self):
         eligible = [job for job in self._jobs.values()

@@ -26,6 +26,7 @@ int fault_backend_calls = 0;
 std::optional<std::filesystem::path> inspect_saved_primary;
 std::string primary_saved_before_check;
 std::function<void(const NeutralModel &, const SolveOptions &, Solution &)> during_primary;
+std::function<void(const NeutralModel &, const SolveOptions &, Solution &)> during_check;
 
 void require(bool condition, const std::string &message) {
 	if (!condition) throw std::runtime_error(message);
@@ -77,6 +78,7 @@ public:
 		if (edit_during_solve && (!edit_only_during_check || secondary)) put(*edit_during_solve, edited_input);
 		if (secondary && !check_ok) err = "injected uniqueness backend failure";
 		if (!secondary && during_primary) during_primary(model, options, sol);
+		if (secondary && during_check) during_check(model, options, sol);
 		return !secondary || check_ok;
 	}
 };
@@ -256,6 +258,130 @@ void uniqueness_save_checks(const std::filesystem::path &input) {
 	edit_only_during_check = false;
 	inspect_saved_primary.reset();
 	primary_status = SolveStatus::Feasible;
+}
+
+void job_budget_checks(const std::filesystem::path &folder, const std::filesystem::path &input) {
+    std::string error;
+    auto object = Json::parse(fixture, error).object_items();
+    auto event = object.at("event_dictionary")["events"][0].object_items();
+    event["utility"] = 0;
+    object["event_dictionary"] = Json::object{{"events", Json::array{event}}};
+    const auto zero_fixture = Json(object).dump();
+    const auto stop_path = folder / "job-stop";
+    auto await_stop = [](const SolveOptions &options) {
+        const auto until = Clock::now() + std::chrono::seconds(3);
+        while (!options.stop_token.stop_requested() && Clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        require(options.stop_token.stop_requested(), "job stop did not reach an active solve");
+    };
+    auto primary_retained = [&](const Run &run) {
+        require(run.code == 0, "stopped uniqueness lost the primary: " + run.error);
+        const auto saved = saved_json(input)["solution"];
+        require(saved["status"].string_value() == "optimal" && saved["objective"] == Json(0) &&
+                saved["event_timeline"]["starts"] == Json::array{Json::array{}, Json::array{}} &&
+                saved["uniqueness"]["status"].string_value() == "undetermined",
+                "stopped uniqueness changed the primary or claimed uniqueness");
+    };
+
+    // An already exhausted deadline must remain stopped; zero is unlimited.
+    SolverJobControl expired(1, Clock::now() - std::chrono::seconds(2));
+    require(expired.stop_requested() && expired.remaining_seconds() == 0,
+            "expired job deadline was interpreted as unlimited");
+    SolverJobControl unlimited(0, Clock::now() - std::chrono::hours(1));
+    require(!unlimited.stop_requested() && !unlimited.remaining_seconds() &&
+            !unlimited.stop_token().stop_possible(),
+            "zero job budget without a stop marker must preserve unrestricted backend search");
+
+    primary_status = SolveStatus::Optimal;
+    check_status = SolveStatus::Unknown;
+    inspect_saved_primary = input;
+    for (const std::string backend : {"cp_sat", "cbc", "highs", "glpk", "scip"}) {
+        double primary_budget = 0;
+        during_primary = [&](const NeutralModel &, const SolveOptions &options, Solution &) {
+            primary_budget = options.time_limit_seconds;
+            require(primary_budget > 0 && primary_budget <= 1,
+                    "primary solve did not receive the remaining whole-job budget");
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        };
+        during_check = [&](const NeutralModel &, const SolveOptions &options, Solution &solution) {
+            require(!primary_saved_before_check.empty(), "primary was not saved before timed analysis");
+            require(options.time_limit_seconds > 0 && options.time_limit_seconds < primary_budget - 0.08,
+                    "uniqueness received a fresh budget instead of the primary's remainder");
+            require(!options.on_incumbent && !options.on_best_bound && !options.on_solution,
+                    "uniqueness inherited primary progress observers");
+            await_stop(options);
+            solution = Solution{};
+        };
+        put(input, zero_fixture);
+        const auto timed = run_cli(input, false,
+            {"--backend", backend, "--time-limit", "1", "--uniqueness-time-limit", "2"});
+        primary_retained(timed);
+        require(fault_backend_calls == 2, "shared-budget test did not reach both phases");
+        require(saved_json(input)["solution"]["settings"]["time_limit_seconds"] == Json(1),
+                "saved settings must retain the requested total budget");
+
+        // Remote workers use an unlimited native clock and one external stop
+        // marker. The same marker must reach secondary search for every backend.
+        during_primary = [&](const NeutralModel &, const SolveOptions &options, Solution &) {
+            require(options.time_limit_seconds == 0 && !options.stop_token.stop_requested(),
+                    "default job budget is not unlimited");
+            require(!options.on_incumbent && !options.on_best_bound && !options.on_solution,
+                    "a stop-only run enabled unsupported live observers");
+        };
+        during_check = [&](const NeutralModel &, const SolveOptions &options, Solution &solution) {
+            require(options.time_limit_seconds == 0, "unlimited uniqueness acquired a hidden time limit");
+            put(stop_path, "stop\n");
+            await_stop(options);
+            solution = Solution{};
+        };
+        put(input, zero_fixture);
+        primary_retained(run_cli(input, false,
+            {"--backend", backend, "--stop-file", stop_path.string(), "--uniqueness"}));
+        during_primary = {};
+        during_check = {};
+
+        put(input, fixture);
+        const auto no_candidate = run_cli(input, false,
+            {"--backend", backend, "--stop-file", stop_path.string()});
+        require(no_candidate.code != 0 && fault_backend_calls == 0 && get(input) == fixture &&
+                no_candidate.error.find("unknown") != std::string::npos,
+                "stop before any candidate must report unknown and retain the input bytes");
+        auto seeded = object;
+        seeded["solution"] = Json::object{{"event_timeline", Json::object{
+            {"simulation_duration", 1}, {"starts", Json::array{Json::array{}, Json::array{}}}}}};
+        put(input, Json(seeded).dump());
+        const auto retained = run_cli(input, false,
+            {"--backend", backend, "--stop-file", stop_path.string(), "--uniqueness"});
+        require(retained.code == 0 && fault_backend_calls == 0 &&
+                saved_json(input)["solution"]["status"].string_value() == "feasible" &&
+                saved_json(input)["solution"]["uniqueness"]["status"].string_value() == "not_checked",
+                "a stopped job discarded its validated embedded candidate or retained its old proof");
+        std::filesystem::remove(stop_path);
+    }
+
+    // A smaller explicit analysis cap stays inside the larger total budget.
+    during_check = [&](const NeutralModel &, const SolveOptions &options, Solution &) {
+        require(options.time_limit_seconds > 0 && options.time_limit_seconds <= 1,
+                "uniqueness cap was replaced by the larger overall budget");
+    };
+    put(input, zero_fixture);
+    primary_retained(run_cli(input, true, {"--time-limit", "10"}));
+    during_check = {};
+
+    // Expiry after a valid primary is returned must still allow replay and both
+    // atomic saves. It cannot start another search with zero meaning unlimited.
+    during_primary = [&](const NeutralModel &, const SolveOptions &options, Solution &) { await_stop(options); };
+    put(input, zero_fixture);
+    primary_retained(run_cli(input, false, {"--time-limit", "1", "--uniqueness"}));
+    require(fault_backend_calls == 1, "expired job started secondary search");
+    primary_status = SolveStatus::Unknown;
+    put(input, fixture);
+    const auto empty = run_cli(input, false, {"--time-limit", "1"});
+    require(empty.code != 0 && get(input) == fixture && empty.error.find("unknown") != std::string::npos,
+            "budget expiry without a candidate changed the input or claimed a result");
+    during_primary = {};
+    primary_status = SolveStatus::Feasible;
+    inspect_saved_primary.reset();
 }
 
 // Control the two solve stages independently. This verifies the provenance of
@@ -619,6 +745,7 @@ int main() {
         bound_checks(input);
         embedded_candidate_checks(input);
         incumbent_snapshot_checks(folder, input);
+        job_budget_checks(folder, input);
 		put(input, fixture);
 		corrupt_assignment = true;
 		const auto rejected = run_cli(input);

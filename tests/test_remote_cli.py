@@ -1,14 +1,18 @@
 """Client-side safety checks without optional messaging packages or a broker."""
 
 import contextlib
+from concurrent.futures import Future
 import io
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +40,157 @@ class FakeMessenger:
 
     def discover(self, *, timeout, group):
         return ()
+
+    def close(self):
+        self.closed = True
+
+
+class WorkerIdentityConnectionTests(unittest.TestCase):
+    class NetworkError(Exception):
+        pass
+
+    class RequestTimeout(NetworkError):
+        pass
+
+    @contextlib.contextmanager
+    def probe_context(self, request_error="timeout", reply="{}", discovered=(), discovery_error=None,
+                      close_error=None, timeout=5):
+        events, transports, messengers = [], [], []
+        case = self
+        args = remote.argparse.Namespace(command="worker", name="solver-one", worker="solver-one",
+                                         server="nats://broker.example:4222", request_timeout=timeout)
+
+        @contextlib.contextmanager
+        def lock(server, name):
+            events.append("lock acquired")
+            try:
+                yield
+            finally:
+                events.append("lock released")
+
+        class Transport:
+            def __init__(self, server, **options):
+                self.number = len(transports)
+                self.options = options
+                transports.append(self)
+                events.append(f"transport {self.number} opened")
+
+            def close(self):
+                events.append(f"transport {self.number} closed")
+
+        class Messenger:
+            def __init__(self, name, transport, **options):
+                self.name, self.transport, self.options = name, transport, options
+                self.role = "worker" if name == args.name else "probe"
+                messengers.append(self)
+                events.append(f"{self.role} registered")
+
+            def request(self, recipient, payload, *, timeout):
+                events.append("probe ping")
+                case.assertEqual(recipient, args.name)
+                case.assertEqual(remote.decode(payload), {"op": "ping"})
+                case.assertEqual(timeout, min(args.request_timeout, 0.5))
+                if request_error == "timeout":
+                    raise case.RequestTimeout("no reply")
+                if request_error is not None:
+                    raise request_error
+                return reply
+
+            def discover(self, *, timeout, group):
+                events.append("probe discovery")
+                case.assertEqual(group, "orcas-workers")
+                case.assertEqual(timeout, min(args.request_timeout, 0.5))
+                if discovery_error is not None:
+                    raise discovery_error
+                return discovered
+
+            def close(self):
+                events.append(f"{self.role} closed")
+                self.transport.close()
+                if self.role == "probe" and close_error is not None:
+                    raise close_error
+
+        with patch.object(remote, "worker_identity_lock", lock), \
+                patch.object(remote, "messaging", return_value=(Messenger, Transport, (self.NetworkError,), self.RequestTimeout)), \
+                patch.object(remote, "NETWORK_ERRORS", (OSError, TimeoutError, self.NetworkError)):
+            yield args, events, transports, messengers
+
+    def test_worker_probes_under_lock_before_registration_and_closes_before_unlock(self):
+        for timeout in (5, 0.05):
+            with self.subTest(timeout=timeout), self.probe_context(timeout=timeout) as (args, events, transports, messengers):
+                with remote.connection(args) as (worker, transport):
+                    self.assertEqual(worker.name, args.name)
+                    self.assertIs(transport, transports[1])
+                    self.assertEqual(messengers[0].options["discovery_groups"], ())
+                    self.assertEqual(messengers[1].options["discovery_groups"], ("orcas-workers",))
+                    self.assertEqual(transports[0].options["connect_timeout"], min(timeout, 0.5))
+                    events.append("worker body")
+                self.assertEqual(events, ["lock acquired", "transport 0 opened", "probe registered", "probe ping",
+                                          "probe discovery", "probe closed", "transport 0 closed",
+                                          "transport 1 opened", "worker registered", "worker body", "worker closed",
+                                          "transport 1 closed", "lock released"])
+
+    def test_any_ping_reply_rejects_duplicate_even_if_malformed(self):
+        for reply in ("{}", "not JSON", ""):
+            with self.subTest(reply=reply), self.probe_context(request_error=None, reply=reply) as (args, events, transports, _):
+                with self.assertRaisesRegex(remote.RemoteError, "already in use.*distinct --name"):
+                    with remote.connection(args):
+                        self.fail("duplicate worker was registered")
+                self.assertEqual(len(transports), 1)
+                self.assertNotIn("probe discovery", events)
+                self.assertNotIn("worker registered", events)
+                self.assertEqual(events[-2:], ["transport 0 closed", "lock released"])
+
+    def test_discovery_rejects_registered_worker_when_application_ping_times_out(self):
+        with self.probe_context(discovered=("solver-one", "other-worker")) as (args, events, transports, _):
+            with self.assertRaisesRegex(remote.RemoteError, "already in use"):
+                with remote.connection(args):
+                    self.fail("duplicate worker was registered")
+            self.assertEqual(len(transports), 1)
+            self.assertNotIn("worker registered", events)
+            self.assertEqual(events[-1], "lock released")
+
+    def test_transport_errors_and_generic_timeouts_do_not_mean_worker_absence(self):
+        wrapped_timeout = self.RequestTimeout("publish exceeded deadline")
+        wrapped_timeout.__cause__ = OSError("transport disconnected")
+        for error in (OSError("disconnected"), TimeoutError("transport timed out"),
+                      self.NetworkError("publish failed"), wrapped_timeout):
+            with self.subTest(error=type(error).__name__), self.probe_context(request_error=error) as (args, events, transports, _):
+                with self.assertRaises(remote.ConnectionFailure):
+                    with remote.connection(args):
+                        self.fail("worker started after failed probe")
+                self.assertEqual(len(transports), 1)
+                self.assertNotIn("worker registered", events)
+                self.assertEqual(events[-1], "lock released")
+
+    def test_discovery_errors_and_invalid_names_abort_worker_startup(self):
+        cases = [{"discovery_error": OSError("disconnected")}, {"discovered": None}, {"discovered": ("bad/name",)}]
+        for options in cases:
+            with self.subTest(options=options), self.probe_context(**options) as (args, events, transports, _):
+                with self.assertRaises((remote.RemoteError, ValueError)):
+                    with remote.connection(args):
+                        self.fail("worker started after failed discovery")
+                self.assertEqual(len(transports), 1)
+                self.assertNotIn("worker registered", events)
+                self.assertEqual(events[-1], "lock released")
+
+    def test_probe_shutdown_failure_aborts_before_worker_registration(self):
+        with self.probe_context(close_error=self.NetworkError("shutdown failed")) as (args, events, transports, _):
+            with self.assertRaises(remote.ConnectionFailure):
+                with remote.connection(args):
+                    self.fail("worker started after failed probe shutdown")
+            self.assertEqual(len(transports), 1)
+            self.assertNotIn("worker registered", events)
+            self.assertEqual(events[-1], "lock released")
+
+    def test_client_connections_do_not_take_worker_locks_or_probe(self):
+        with self.probe_context() as (args, events, transports, _):
+            args.command = "status"
+            with remote.connection(args):
+                pass
+            self.assertEqual(len(transports), 1)
+            self.assertNotIn("lock acquired", events)
+            self.assertNotIn("probe ping", events)
 
 
 class RemoteClientTests(unittest.TestCase):
@@ -141,6 +296,118 @@ class RemoteClientTests(unittest.TestCase):
         self.assertEqual(submitted["settings"], {"backend": "cp_sat", "time_limit": 0, "seed": 7})
         self.assertIn("Accepted by", self.stdout.getvalue())
         self.assertIn("State: queued", self.stdout.getvalue())
+
+    def test_worker_with_explicit_destination_ignores_unrelated_client_defaults(self):
+        path = remote.config_path()
+        path.parent.mkdir(parents=True)
+        path.write_text("not JSON")
+        with patch.dict(os.environ, {"ORCAS_WORKER": "invalid client/name", "ORCAS_NATS_SERVER": "invalid server"}), \
+                patch.object(remote, "run_worker", return_value=0) as worker, \
+                contextlib.redirect_stderr(self.stderr):
+            code = remote.main(["worker", "--server", "nats://broker.example:4222", "--name", "solver-one"])
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        args = worker.call_args.args[0]
+        self.assertEqual((args.server, args.name), ("nats://broker.example:4222", "solver-one"))
+
+    def test_worker_still_validates_its_explicit_destination(self):
+        for options in (["--server", "bad URL"], ["--name", "bad/name"]):
+            with self.subTest(options=options), patch.object(remote, "run_worker") as worker, \
+                    contextlib.redirect_stderr(self.stderr):
+                self.assertEqual(remote.main(["worker", *options]), 1)
+                worker.assert_not_called()
+
+    def test_worker_without_explicit_server_uses_server_defaults(self):
+        with patch.dict(os.environ, {"ORCAS_NATS_SERVER": "nats://configured.example:4222"}), \
+                patch.object(remote, "run_worker", return_value=0) as worker:
+            self.assertEqual(remote.main(["worker", "--name", "solver-two"]), 0)
+        args = worker.call_args.args[0]
+        self.assertEqual((args.server, args.name), ("nats://configured.example:4222", "solver-two"))
+
+    def test_whole_job_time_limit_is_submitted_for_every_backend(self):
+        for backend in ("cp_sat", "cbc", "highs", "glpk", "scip"):
+            with self.subTest(backend=backend):
+                code, messenger = self.run_client(
+                    ["run", str(self.source), "--backend", backend, "--time-limit", "15", "-o", str(self.output)],
+                    lambda request: self.reply(request, text=self.solved()))
+                self.assertEqual(code, 0, self.stderr.getvalue())
+                self.assertEqual(messenger.requests[1]["settings"], {"backend": backend, "time_limit": 15})
+        self.assertEqual(remote.parser().parse_args(["run", str(self.source)]).time_limit, 0)
+        self.assertEqual(remote.parser().parse_args(["run", str(self.source), "--time-limit", "0"]).time_limit, 0)
+
+    def test_time_budget_and_expiry_are_shown_without_changing_terminal_outcome(self):
+        reply = self.reply({"op": "result"}, text=self.solved())
+        reply["job"].update(settings={"time_limit": 15}, stop_reason="time_limit", keep_best_requested=True)
+        code, messenger = self.run_client(["result", "1", "-o", str(self.output)], lambda _: reply)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        output = self.stdout.getvalue()
+        self.assertIn("Time limit: 15 s active (whole job)", output)
+        self.assertEqual(output.count("Time limit reached (15 s active)."), 1)
+        self.assertIn("optimal: utility 26", output)
+        self.assertEqual(self.output.read_text(), self.solved())
+        self.assertEqual(messenger.requests[-1]["op"], "ack")
+        self.assertIn("15s expired", remote.list_text([reply["job"]]))
+        running = dict(reply["job"], state="running", phase="solving", primary_available=False)
+        self.assertEqual(remote.state_label(running), "stopping (time limit)")
+
+    def test_invalid_time_budget_and_stop_metadata_are_rejected(self):
+        invalid = [{"settings": {"time_limit": limit}} for limit in (-1, True, 0.1, "5", 2147483648)]
+        invalid += [{"stop_reason": "timeout"}, {"stop_reason": "time_limit"},
+                    {"settings": {"time_limit": 0}, "stop_reason": "time_limit", "keep_best_requested": True},
+                    {"settings": {"time_limit": 5}, "stop_reason": "time_limit", "keep_best_requested": False}]
+        for metadata in invalid:
+            with self.subTest(metadata=metadata):
+                job = self.reply({"op": "status"}, "running")["job"]
+                job.update(metadata)
+                with self.assertRaises(remote.RemoteError):
+                    remote.validate_job(job)
+
+    def test_color_is_terminal_only_and_respects_no_color_with_aligned_columns(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        jobs = [self.reply({"op": "status"}, state)["job"] for state in ("running", "paused", "succeeded")]
+        jobs[0]["settings"] = {"time_limit": 3}
+        jobs[1]["settings"] = {"time_limit": 0}
+        jobs[2].update(settings={"time_limit": 3}, keep_best_requested=True, stop_reason="time_limit")
+        with contextlib.redirect_stdout(io.StringIO()):
+            plain = remote.list_text(jobs)
+        terminal = Terminal()
+        with contextlib.redirect_stdout(terminal), patch.dict(os.environ):
+            os.environ.pop("NO_COLOR", None)
+            colored = remote.list_text(jobs)
+            remote.Progress().show({"job": jobs[0]})
+            self.assertIn("\x1b[36m", colored)
+            self.assertIn("\x1b[36m", terminal.getvalue())
+            self.assertEqual(re.sub(r"\x1b\[[0-9;]*m", "", colored), plain)
+            os.environ["NO_COLOR"] = ""
+            self.assertEqual(remote.list_text(jobs), plain)
+            quiet = Terminal()
+            with contextlib.redirect_stdout(quiet):
+                remote.Progress().show({"job": jobs[0]})
+            self.assertNotIn("\x1b", quiet.getvalue())
+        self.assertNotIn("\x1b", plain)
+        self.assertIn("unlimited", plain)
+
+    def test_colored_live_table_uses_visible_width_and_clears_previous_rows(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        job = self.reply({"op": "status"}, "running")["job"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            width = max(map(len, remote.list_text([job]).splitlines())) + 3
+        stream = Terminal()
+        with contextlib.redirect_stdout(stream), patch.dict(os.environ), \
+                patch.object(remote.shutil, "get_terminal_size", return_value=os.terminal_size((width, 24))):
+            os.environ.pop("NO_COLOR", None)
+            display = remote.QueueDisplay()
+            display.show([job])
+            job["active_seconds"] = 1.5
+            display.show([job])
+        rendered = stream.getvalue()
+        self.assertIn("\x1b[36m", rendered)
+        self.assertIn("\x1b[2A", rendered)
+        self.assertIn("\x1b[2K", rendered)
+        self.assertIn("1.5s", rendered)
 
     def test_input_filename_is_preserved_in_the_public_job_name(self):
         source = self.folder / "Camera mission α.json"
@@ -947,7 +1214,7 @@ class RemoteClientTests(unittest.TestCase):
         arguments += [["stop", "1", "--keep-best"], ["status", "1", "--watch"], ["list", "--watch"]]
         arguments += [["result", "1", option, "-o", str(self.output)] for option in ("--wait", "--primary")]
         arguments += [["run", str(self.source), "-o", str(self.output), option, value]
-                      for option, value in (("--prefix", "custom"), ("--name", "client"), ("--time-limit", "0"))]
+                      for option, value in (("--prefix", "custom"), ("--name", "client"))]
         arguments += [["worker", "--max-document-bytes", "1000"], ["worker", "--prefix", "custom"]]
         for args in arguments:
             with self.subTest(args=args), patch.object(remote, "connection") as connection, \
@@ -1092,7 +1359,7 @@ class RemoteClientTests(unittest.TestCase):
 
     def test_invalid_numeric_options_fail_before_connecting(self):
         for option, values in (("--request-timeout", ["0", "-1", "nan", "inf"]),
-                               ("--time-limit", ["-1", "1", "1.5", "2147483648"]),
+                               ("--time-limit", ["-1", "nan", "inf", "1.5", "2147483648"]),
                                ("--priority", ["-1", "1.5", "2147483648"]),
                                ("--threads", ["-1", "1.5", "2147483648"])):
             for value in values:
@@ -1153,18 +1420,24 @@ class RemoteClientTests(unittest.TestCase):
         def respond(request):
             nonlocal polls
             polls += 1
-            if polls == 2:
+            if polls in (2, 3):
                 raise TimeoutError("worker did not reply")
             return self.reply(request, "running" if polls == 1 else "succeeded")
 
         with patch.object(remote.time, "sleep"):
             code, messenger = self.run_client(["status", "1", "--live"], respond)
         self.assertEqual(code, 0, self.stderr.getvalue())
-        self.assertEqual([r["op"] for r in messenger.requests], ["ping", "status", "status", "ping", "status"])
+        self.assertEqual([r["op"] for r in messenger.requests],
+                         ["ping", "status", "status", "ping", "status", "ping", "status"])
         self.assertEqual(messenger.requests[2], messenger.requests[4])
-        self.assertEqual(self.stderr.getvalue().count("Connection lost:"), 1)
+        self.assertEqual(messenger.requests[2], messenger.requests[6])
+        self.assertEqual(self.stderr.getvalue().count("Monitoring interrupted:"), 1)
         self.assertIn("Last-known state is stale", self.stderr.getvalue())
-        self.assertEqual(self.stdout.getvalue().count("Connection restored:"), 1)
+        self.assertEqual(self.stdout.getvalue().count("Monitoring resumed:"), 1)
+        self.assertRegex(self.stderr.getvalue(), r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\]")
+        self.assertIn("same worker session", self.stdout.getvalue())
+        self.assertIn("s of retries", self.stdout.getvalue())
+        self.assertNotIn("Connection lost", self.stderr.getvalue())
 
     def test_live_monitor_reconnect_stops_if_worker_restarted(self):
         pings = 0
@@ -1310,6 +1583,94 @@ class RemoteClientTests(unittest.TestCase):
                 else:
                     self.assertEqual(self.stdout.getvalue().count(JOB), 2)
 
+    def test_discovery_accepts_a_reply_after_the_former_half_second_window(self):
+        arrived = threading.Event()
+        reply = threading.Timer(0.65, arrived.set)
+        reply.start()
+        self.addCleanup(reply.join)
+
+        def discover(*, timeout, group):
+            return ("late-worker",) if arrived.wait(timeout) else ()
+
+        with patch.object(FakeMessenger, "discover", side_effect=discover) as discovery:
+            code, messenger = self.run_client(["workers"],
+                lambda _: {"ok": True, "instance": INSTANCE, "jobs": []})
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertIn("late-worker", self.stdout.getvalue())
+        self.assertEqual(discovery.call_args.kwargs["timeout"], 5)
+        self.assertEqual(messenger.recipients, ["late-worker", "late-worker"])
+
+    def test_discovery_uses_explicit_allowance_including_short_completion_probes(self):
+        messenger = FakeMessenger(lambda _: None)
+        for allowance in (0.2, 0.5, 30):
+            with self.subTest(allowance=allowance), patch.object(messenger, "discover", return_value=()) as discover:
+                args = remote.parser().parse_args(["workers", "--request-timeout", str(allowance)])
+                self.assertEqual(remote.discovery_names(messenger, args), [])
+                discover.assert_called_once_with(timeout=allowance, group="orcas-workers")
+
+    def test_live_discovery_does_not_block_known_queues_and_shutdown_wakes_scan(self):
+        started = threading.Event()
+        released = threading.Event()
+        scans = 0
+        ticks = 0
+
+        def discover(*, timeout, group):
+            nonlocal scans
+            scans += 1
+            if scans == 1:
+                return ("alpha",)
+            started.set()
+            released.wait(timeout)
+            return ()
+
+        def pause(_seconds):
+            nonlocal ticks
+            self.assertTrue(started.wait(1), "Background discovery did not start")
+            self.assertFalse(released.is_set())
+            ticks += 1
+            if ticks == 3:
+                raise KeyboardInterrupt
+
+        before = time.monotonic()
+        with patch.object(FakeMessenger, "discover", side_effect=discover), \
+                patch.object(FakeMessenger, "close", side_effect=released.set), \
+                patch.object(remote.time, "sleep", side_effect=pause):
+            code, messenger = self.run_client(["list", "--all", "--live", "--request-timeout", "30"],
+                lambda _: {"ok": True, "instance": INSTANCE, "jobs": []})
+        self.assertEqual(code, 130, self.stderr.getvalue())
+        self.assertEqual(messenger.recipients, ["alpha"] * 6)
+        self.assertEqual(scans, 2, "Only one background discovery should be outstanding")
+        self.assertTrue(released.is_set(), "Closing the monitor must wake discovery before joining")
+        self.assertLess(time.monotonic() - before, 2)
+
+    def test_known_worker_is_polled_when_discovery_misses_it_and_new_names_are_merged(self):
+        class ImmediateExecutor:
+            def __init__(self, **options):
+                pass
+
+            def submit(self, operation, *args):
+                result = Future()
+                result.set_result(operation(*args))
+                return result
+
+            def shutdown(self, **options):
+                pass
+
+        snapshots = []
+        with patch.object(FakeMessenger, "discover", side_effect=[("alpha",), (), ("beta",), ()]), \
+                patch.object(remote, "ThreadPoolExecutor", ImmediateExecutor), \
+                patch.object(remote.QueueDisplay, "render", side_effect=lambda text, _: snapshots.append(text)), \
+                patch.object(remote.time, "sleep", side_effect=[None, None, KeyboardInterrupt]):
+            code, messenger = self.run_client(["list", "--all", "--live"],
+                lambda _: {"ok": True, "instance": INSTANCE, "jobs": []})
+        self.assertEqual(code, 130, self.stderr.getvalue())
+        self.assertEqual(messenger.recipients, ["alpha"] * 6 + ["beta"] * 2)
+        self.assertIn("Worker: alpha", snapshots[1])
+        self.assertNotIn("stale", snapshots[1])
+        self.assertIn("Worker: alpha", snapshots[2])
+        self.assertIn("Worker: beta", snapshots[2])
+        self.assertFalse(any(request["op"] not in {"ping", "list"} for request in messenger.requests))
+
     def test_saved_defaults_environment_and_flags_have_explicit_precedence(self):
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.folder / "config")}, clear=True):
             with patch.object(remote, "connection") as connection, \
@@ -1384,7 +1745,7 @@ class RemoteClientTests(unittest.TestCase):
             display.show([job])
         self.assertEqual(stream.getvalue(), first)
         self.assertIn(job["name"], first)
-        self.assertNotIn("\x1b", first)
+        self.assertNotIn("\x1b", re.sub(r"\x1b\[[0-9;]*m", "", first))
 
     def test_live_all_workers_ignores_clock_only_changes(self):
         job = self.reply({"op": "status"}, "running")["job"]
@@ -1404,7 +1765,7 @@ class RemoteClientTests(unittest.TestCase):
             display = remote.QueueDisplay()
             display.show([job])
             display.show([job])
-        self.assertNotIn("\x1b", stream.getvalue())
+        self.assertNotIn("\x1b", re.sub(r"\x1b\[[0-9;]*m", "", stream.getvalue()))
         self.assertEqual(stream.getvalue().count(JOB), 2)
 
     def test_automatic_output_trims_long_utf8_model_prefix_and_preserves_job_number(self):

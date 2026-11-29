@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -8,6 +10,69 @@
 #include "solver_scip.hpp"
 #include "ortools/base/version.h"
 #include "ortools/linear_solver/linear_solver.h"
+#include "scip/pub_event.h"
+#include "scip/scip_event.h"
+#include "scip/scip_general.h"
+#include "scip/scip_solve.h"
+
+namespace {
+struct ScipStopState {
+    std::stop_token token;
+    std::atomic<bool> interrupted{false};
+};
+
+constexpr SCIP_EVENTTYPE stop_events = SCIP_EVENTTYPE_PRESOLVEROUND | SCIP_EVENTTYPE_NODEEVENT |
+    SCIP_EVENTTYPE_ROWEVENT | SCIP_EVENTTYPE_LPEVENT | SCIP_EVENTTYPE_SOLFOUND;
+
+SCIP_RETCODE install_stop_handler(SCIP *scip, ScipStopState *state);
+
+ScipStopState *stop_state(SCIP_EVENTHDLR *handler) {
+    return reinterpret_cast<ScipStopState *>(SCIPeventhdlrGetData(handler));
+}
+
+SCIP_RETCODE poll_stop(SCIP *scip, SCIP_EVENTHDLR *handler) {
+    auto *state = stop_state(handler);
+    if (!state->token.stop_requested()) return SCIP_OKAY;
+    const auto stage = SCIPgetStage(scip);
+    if (stage == SCIP_STAGE_INIT || stage == SCIP_STAGE_FREE || stage == SCIP_STAGE_INITSOLVE)
+        return SCIP_OKAY;
+    // Each callback interrupts its own native SCIP instance on that instance's
+    // solving thread, including copied concurrent workers and subproblems.
+    const auto code = SCIPinterruptSolve(scip);
+    if (code == SCIP_OKAY) state->interrupted.store(true);
+    return code;
+}
+
+SCIP_DECL_EVENTCOPY(copy_stop_handler) {
+    return install_stop_handler(scip, stop_state(eventhdlr));
+}
+
+SCIP_DECL_EVENTINIT(init_stop_handler) {
+    const auto code = SCIPcatchEvent(scip, stop_events, eventhdlr, nullptr, nullptr);
+    return code == SCIP_OKAY ? poll_stop(scip, eventhdlr) : code;
+}
+
+SCIP_DECL_EVENTEXIT(exit_stop_handler) {
+    return SCIPdropEvent(scip, stop_events, eventhdlr, nullptr, -1);
+}
+
+SCIP_DECL_EVENTEXEC(execute_stop_handler) {
+    (void)event;
+    (void)eventdata;
+    return poll_stop(scip, eventhdlr);
+}
+
+SCIP_RETCODE install_stop_handler(SCIP *scip, ScipStopState *state) {
+    SCIP_EVENTHDLR *handler = nullptr;
+    auto code = SCIPincludeEventhdlrBasic(scip, &handler, "orcas_cooperative_stop",
+        "Poll the job stop token during presolve and search", execute_stop_handler,
+        reinterpret_cast<SCIP_EVENTHDLRDATA *>(state));
+    if (code == SCIP_OKAY) code = SCIPsetEventhdlrCopy(scip, handler, copy_stop_handler);
+    if (code == SCIP_OKAY) code = SCIPsetEventhdlrInit(scip, handler, init_stop_handler);
+    if (code == SCIP_OKAY) code = SCIPsetEventhdlrExit(scip, handler, exit_stop_handler);
+    return code;
+}
+}
 
 bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
                   Solution &sol, std::string &err)
@@ -18,15 +83,22 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
 
     sol = Solution{};
     err.clear();
+    const auto started = std::chrono::steady_clock::now();
     auto fail = [&](SolveStatus status, const std::string &message) {
         sol.status = status;
         err = message;
         return false;
     };
+    auto stopped = [&](const std::string &message) {
+        sol.status = SolveStatus::Unknown;
+        err = message;
+        return true;
+    };
     if (opts.threads < 0 || !std::isfinite(opts.time_limit_seconds) || opts.time_limit_seconds < 0 ||
         (opts.random_seed && *opts.random_seed < 0)) {
         return fail(SolveStatus::Error, "Invalid solver option: values must be finite and nonnegative");
     }
+    if (opts.stop_token.stop_requested()) return stopped("Stopped before SCIP search");
     if (opts.random_seed) {
         return fail(SolveStatus::Error, "SCIP adapter does not support an explicit random seed");
     }
@@ -36,6 +108,8 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     }
     if (!validate_solution_hint(model, err)) return fail(SolveStatus::InvalidModel, err);
 
+    // The native instances are destroyed before their shared callback state.
+    ScipStopState stopping{opts.stop_token};
     std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("SCIP"));
     if (!solver) {
         return fail(SolveStatus::Error, "SCIP solver not available in this OR-Tools build");
@@ -51,13 +125,6 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     if (!solver->SetSolverSpecificParametersAsString("limits/absgap = 0")) {
         return fail(SolveStatus::Error, "SCIP rejected exact stopping parameters");
     }
-    if (opts.time_limit_seconds > 0) {
-        const long double milliseconds = std::ceil(static_cast<long double>(opts.time_limit_seconds) * 1000);
-        if (milliseconds > std::numeric_limits<std::int64_t>::max()) {
-            return fail(SolveStatus::Error, "Time limit is too large for the SCIP interface");
-        }
-        solver->set_time_limit(std::max<std::int64_t>(1, static_cast<std::int64_t>(milliseconds)));
-    }
     if (opts.log_to_stdout) solver->EnableOutput();
 
     const int n = static_cast<int>(model.var_domain.size());
@@ -69,6 +136,7 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         return value >= -exact_integer_limit && value <= exact_integer_limit;
     };
     for (int i = 0; i < n; ++i) {
+        if (opts.stop_token.stop_requested()) return stopped("Stopped while preparing SCIP model");
         auto [lb, ub] = model.var_bounds[i];
         if (model.var_domain[i] == Domain::Binary) {
             lb = std::max(0LL, lb);
@@ -84,6 +152,7 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     }
 
     for (const auto &c : model.constraints) {
+        if (opts.stop_token.stop_requested()) return stopped("Stopped while preparing SCIP model");
         if (!exact_integer(c.rhs)) {
             return fail(SolveStatus::InvalidModel, "Constraint rhs is outside the MIP exact integer range");
         }
@@ -133,6 +202,23 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
 
     MPSolverParameters params;
     params.SetDoubleParam(MPSolverParameters::RELATIVE_MIP_GAP, 0.0);
+    // Keep the native instance on which the event handler is installed. The
+    // pinned interface recreates it only if incrementality is disabled or its
+    // MPSolver callback/branching priorities change; neither changes here.
+    params.SetIntegerParam(MPSolverParameters::INCREMENTALITY, MPSolverParameters::INCREMENTALITY_ON);
+    if (opts.stop_token.stop_possible() &&
+        install_stop_handler(static_cast<SCIP *>(solver->underlying_solver()), &stopping) != SCIP_OKAY)
+        return fail(SolveStatus::Error, "SCIP could not install cooperative stopping");
+    if (opts.stop_token.stop_requested()) return stopped("Stopped before SCIP search");
+    if (opts.time_limit_seconds > 0) {
+        const double remaining = opts.time_limit_seconds - std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - started).count();
+        if (remaining <= 0) return stopped("SCIP time limit reached while preparing model");
+        const long double milliseconds = std::ceil(static_cast<long double>(remaining) * 1000);
+        if (milliseconds > std::numeric_limits<std::int64_t>::max())
+            return fail(SolveStatus::Error, "Time limit is too large for the SCIP interface");
+        solver->set_time_limit(std::max<std::int64_t>(1, static_cast<std::int64_t>(milliseconds)));
+    }
     const auto status = solver->Solve(params);
     switch (status) {
         case MPSolver::OPTIMAL: sol.status = SolveStatus::Optimal; break;
@@ -146,6 +232,12 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         case MPSolver::MODEL_INVALID:
             return fail(SolveStatus::InvalidModel, "SCIP rejected the model");
         case MPSolver::ABNORMAL:
+            // The pinned adapter maps SCIP's USERINTERRUPT without an
+            // incumbent to ABNORMAL. Only normalize our actual interruption.
+            if (stopping.interrupted.load() && opts.stop_token.stop_requested() &&
+                SCIPgetStatus(static_cast<SCIP *>(solver->underlying_solver())) == SCIP_STATUS_USERINTERRUPT) {
+                return stopped("SCIP stopped without an integer solution");
+            }
             return fail(SolveStatus::Error, "SCIP reported ABNORMAL");
         default:
             // Proto based interfaces can return statuses outside ResultStatus.

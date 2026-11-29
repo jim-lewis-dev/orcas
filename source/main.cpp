@@ -30,6 +30,7 @@
 #include "schedule_guidance.hpp"
 #include "schedule_uniqueness.hpp"
 #include "search_progress.hpp"
+#include "solver_progress.hpp"
 #include "incumbent_snapshot.hpp"
 
 using json11::Json;
@@ -183,7 +184,7 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
         if (!model.objective.empty())
             model.constraints.push_back({model.objective, saved_candidate->objective,
                                          model.maximize ? '>' : '<'});
-    } else if (!model.solution_hint.empty()) {
+    } else if (!model.solution_hint.empty() && !options.stop_token.stop_requested()) {
         NeutralModel seed_model = model;
         for (const auto &[variable, value] : model.solution_hint)
             seed_model.constraints.push_back({{{variable, 1}}, value, '='});
@@ -235,21 +236,21 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
     };
 
     SolveOptions remaining = options;
-    if (options.time_limit_seconds > 0) {
+    if (options.time_limit_seconds > 0)
         remaining.time_limit_seconds = options.time_limit_seconds - seconds_since(started);
-        if (remaining.time_limit_seconds <= 0) {
-            if (saved_candidate) {
-                retain_saved();
-                return true;
-            }
-            if (incumbent.has_solution()) {
-                solution = std::move(incumbent);
-                return true;
-            }
-            solution.status = SolveStatus::Unknown;
-            err = "Time limit reached before the main solve; no validated incumbent";
+    if (options.stop_token.stop_requested() ||
+        (options.time_limit_seconds > 0 && remaining.time_limit_seconds <= 0)) {
+        if (saved_candidate) {
+            retain_saved();
             return true;
         }
+        if (incumbent.has_solution()) {
+            solution = std::move(incumbent);
+            return true;
+        }
+        solution.status = SolveStatus::Unknown;
+        err = "Stopped before the main solve; no validated incumbent";
+        return true;
     }
     const bool solved = backend.Solve(model, remaining, solution, err);
     if (!solved) return false;
@@ -322,7 +323,8 @@ static bool finalize_solution_bound(Solution &solution, long long objective, boo
 static Json::object report_uniqueness(const ProblemStatement &problem, const NeutralModel &model,
                               const Solution &optimum, long long objective,
                               const EventTimeline &original, const SolveOptions &options,
-                              int time_limit, ISolverBackend &backend) {
+                              int time_limit, ISolverBackend &backend,
+                              SolverJobControl *job = nullptr) {
     const auto started = Clock::now();
     auto report = [&](const char *status, const char *explanation = "",
                       const EventTimeline *alternative = nullptr) {
@@ -337,7 +339,7 @@ static Json::object report_uniqueness(const ProblemStatement &problem, const Neu
     if (optimum.status != SolveStatus::Optimal) {
         return report("not_checked", "the primary optimum is not proved");
     }
-    if (options.stop_token.stop_requested()) {
+    if ((job && job->stop_requested()) || options.stop_token.stop_requested()) {
         return report("undetermined", "stop requested before uniqueness proof");
     }
     std::string error;
@@ -360,6 +362,15 @@ static Json::object report_uniqueness(const ProblemStatement &problem, const Neu
     if (time_limit > 0 && analysis_options.time_limit_seconds <= 0) {
         return report("undetermined", "analysis budget exhausted");
     }
+    if (job) {
+        const auto remaining = job->remaining_seconds();
+        if (job->stop_requested()) return report("undetermined", "job budget exhausted or stop requested");
+        if (remaining)
+            analysis_options.time_limit_seconds = analysis_options.time_limit_seconds > 0
+                ? std::min(analysis_options.time_limit_seconds, *remaining) : *remaining;
+    }
+    if (analysis_options.stop_token.stop_requested())
+        return report("undetermined", "stop requested before uniqueness proof");
     Solution alternative;
     const bool solved = backend.Solve(check, analysis_options, alternative, error);
     auto outcome = schedule_uniqueness::classify_unique_check(check, solved, alternative, error);
@@ -543,14 +554,15 @@ static void print_usage(const char *prog) {
 		<< "Options:\n"
 		<< "  --backend cp_sat|cbc|highs|glpk|scip     Select solver backend (default: cp_sat)\n"
 		<< "  --threads N                              Override solver threads (0 = default, not supported by CBC or GLPK)\n"
-		<< "  --time-limit S                           Time limit in seconds (0 = unlimited)\n"
+		<< "  --time-limit S                           Total job budget, including uniqueness (0 = unlimited, default)\n"
 		<< "  An embedded solution.event_timeline is used automatically as a starting schedule.\n"
 		<< "  Omit solution to solve from scratch.\n"
 		<< "  --lock FILE                              Require listed starts; save these model constraints\n"
-		<< "  --uniqueness                             Optional uniqueness check without a time limit\n"
-		<< "  --uniqueness-time-limit S                 Optional uniqueness check with its own positive time budget\n"
+		<< "  --uniqueness                             Check uniqueness within the remaining job budget\n"
+		<< "  --uniqueness-time-limit S                 Also cap uniqueness at S seconds within the job budget\n"
 		<< "  --seed N                                 CP-SAT random seed (default: 1)\n"
-		<< "  --progress-file FILE --stop-file FILE    CP-SAT progress snapshot and cooperative stop marker\n"
+		<< "  --stop-file FILE                         Cooperatively stop any backend when this marker exists\n"
+		<< "  --progress-file FILE                     CP-SAT progress snapshot (requires --stop-file)\n"
 		<< "  --incumbent-file FILE                    Retain live CP-SAT answers (requires progress/stop files)\n"
 		<< "  --export-incumbent ORIGINAL CANDIDATE OUTPUT  Validate and export a retained answer without solving\n"
 		<< "  --log-search                             Enable CP-SAT search progress logging\n"
@@ -585,6 +597,7 @@ static bool parse_backend(const std::string &s, SolverBackend &out) {
 }
 
 int main(int argc, char** argv) {
+    const auto job_started = Clock::now();
 	std::cout<<"ORCAS -- Killer Scheduling"<<std::endl;
 	if (argc < 2) {
 		print_usage(argv[0]);
@@ -800,8 +813,8 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 
-    if (progress_path.empty() != stop_path.empty() || (!progress_path.empty() && opts.backend != SolverBackend::CP_SAT)) {
-        std::cerr << "Error: --progress-file and --stop-file must be used together with CP-SAT\n";
+    if (!progress_path.empty() && (stop_path.empty() || opts.backend != SolverBackend::CP_SAT)) {
+        std::cerr << "Error: --progress-file requires --stop-file and CP-SAT\n";
         return 2;
     }
     if (!incumbent_path.empty() && progress_path.empty()) {
@@ -855,6 +868,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    SolverJobControl job(opts.time_limit_seconds, job_started, stop_path);
+    opts.stop_token = job.stop_token();
 	const Json root = Json::parse(original, err);
 	ProblemStatement init;
 	if (!err.empty() || !ProblemStatement::from_json(root, init, err)) {
@@ -897,7 +912,6 @@ int main(int argc, char** argv) {
             std::cerr << "Status: error\n" << failure.what() << "\n";
             return 1;
         }
-        opts.stop_token = progress->stop_token();
         opts.on_incumbent = [&](double value) { progress->incumbent(value); };
         opts.on_best_bound = [&](double value) { progress->bound(value); };
     }
@@ -1063,7 +1077,9 @@ int main(int argc, char** argv) {
         }
     }
     bool used_saved_candidate = false;
-	const bool solved = solve_with_guidance(init, model, opts, *backend, sol, err,
+    SolveOptions primary_options = opts;
+    if (const auto remaining = job.remaining_seconds()) primary_options.time_limit_seconds = *remaining;
+	const bool solved = solve_with_guidance(init, model, primary_options, *backend, sol, err,
                                            saved_candidate ? &*saved_candidate : nullptr,
                                            &used_saved_candidate);
 	const double solve_seconds = seconds_since(solve_start);
@@ -1167,7 +1183,7 @@ int main(int argc, char** argv) {
         Json::object analysis;
         try {
             analysis = report_uniqueness(init, model, sol, schedule_objective, et, opts,
-                                         uniqueness_time_limit, *backend);
+                                         uniqueness_time_limit, *backend, &job);
         } catch (const std::exception &exception) {
             const double elapsed = seconds_since(analysis_started);
             analysis = {{"status", "error"}, {"elapsed_seconds", rounded_seconds(elapsed)}};

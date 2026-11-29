@@ -60,6 +60,24 @@ void require_unique(Outcome outcome) {
 void backend_tests(SolverBackend backend) {
     // These are the two final-boundary slots of one instantaneous public event.
     auto model = two_starts();
+    {
+        const auto primary = solve(backend, model);
+        require(primary.okay && primary.solution.status == SolveStatus::Optimal,
+                "stopped uniqueness fixture must have a proven primary optimum");
+        NeutralModel second;
+        std::string error;
+        require(schedule_uniqueness::build_unique_check(model, primary.solution, 5, second, error), error);
+        std::stop_source stopped;
+        stopped.request_stop();
+        SolveOptions options;
+        options.stop_token = stopped.get_token();
+        Solution alternative;
+        const bool solved = make_solver(backend)->Solve(second, options, alternative, error);
+        require(schedule_uniqueness::classify_unique_check(second, solved, alternative, error) == Outcome::Undetermined,
+                "Stopped uniqueness search must remain undetermined for every backend");
+        require(primary.solution.status == SolveStatus::Optimal && primary.solution.objective_value == 5,
+                "Interrupted analysis must retain the primary optimum");
+    }
     require(check(backend, model, 5) == Outcome::Multiple,
             "different equal-value start times must be recognized");
     model.maximize = false;

@@ -32,7 +32,18 @@ class InstallTests(unittest.TestCase):
         files = ["ortools/sat/cp_model.h", "build/ortools/sat/cp_model.pb.h",
                  "build/_deps/protobuf-src/src/google/protobuf/message.h",
                  "build/_deps/absl-src/absl/base/config.h", "build/lib/libortools.so",
-                 "build/_deps/glpk-src/src/glpk.h", "build/lib/libGLPK.so"]
+                 "build/_deps/glpk-src/src/glpk.h", "build/lib/libGLPK.so",
+                 "build/_deps/highs-src/highs/interfaces/highs_c_api.h",
+                 "build/_deps/highs-build/HConfig.h", "build/lib/libhighs.so",
+                 "build/_deps/cbc-src/Cbc/src/CbcModel.hpp",
+                 "build/_deps/clp-src/Clp/src/ClpSimplex.hpp",
+                 "build/_deps/clp-src/Clp/src/OsiClp/OsiClpSolverInterface.hpp",
+                 "build/_deps/osi-src/Osi/src/Osi/OsiSolverInterface.hpp",
+                 "build/_deps/coinutils-src/CoinUtils/src/CoinModel.hpp",
+                 "build/lib/libCbcSolver.so", "build/lib/libCbc.so", "build/lib/libClp.so",
+                 "build/lib/libOsiClp.so", "build/lib/libOsi.so", "build/lib/libCoinUtils.so",
+                 "build/_deps/scip-src/src/scip/scip.h", "build/_deps/scip-build/scip/config.h",
+                 "build/lib/libscip.so"]
         for name in files:
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -63,7 +74,18 @@ class InstallTests(unittest.TestCase):
         self.native_tree()
         self.assertTrue(install.native_ready(self.source))
         for name in ("build/ortools/sat/cp_model.pb.h",
-                     "build/_deps/glpk-src/src/glpk.h", "build/lib/libGLPK.so"):
+                     "build/_deps/glpk-src/src/glpk.h", "build/lib/libGLPK.so",
+                     "build/_deps/highs-src/highs/interfaces/highs_c_api.h",
+                     "build/_deps/highs-build/HConfig.h", "build/lib/libhighs.so",
+                     "build/_deps/cbc-src/Cbc/src/CbcModel.hpp",
+                     "build/_deps/clp-src/Clp/src/ClpSimplex.hpp",
+                     "build/_deps/clp-src/Clp/src/OsiClp/OsiClpSolverInterface.hpp",
+                     "build/_deps/osi-src/Osi/src/Osi/OsiSolverInterface.hpp",
+                     "build/_deps/coinutils-src/CoinUtils/src/CoinModel.hpp",
+                     "build/lib/libCbcSolver.so", "build/lib/libCbc.so", "build/lib/libClp.so",
+                     "build/lib/libOsiClp.so", "build/lib/libOsi.so", "build/lib/libCoinUtils.so",
+                     "build/_deps/scip-src/src/scip/scip.h", "build/_deps/scip-build/scip/config.h",
+                     "build/lib/libscip.so"):
             with self.subTest(missing=name):
                 self.native_tree()
                 (self.source / name).unlink()
@@ -263,6 +285,9 @@ class InstallTests(unittest.TestCase):
                 self.assertIn(name, str(error.exception))
 
     def installed_commands(self):
+        (self.root / "completions").mkdir(exist_ok=True)
+        (self.root / "completions/orcas.bash").write_text("# completion fixture\n")
+        (self.root / "completion.py").write_text("# completion fixture\n")
         venv = self.root / ".venv"
         (venv / "bin").mkdir(parents=True)
         (venv / "pyvenv.cfg").write_text("home = test\n")
@@ -358,9 +383,9 @@ class InstallTests(unittest.TestCase):
         args = Namespace(remote_server=None, remote_worker=None, remote_only=False, install_command=False)
         with patch.dict(os.environ, {"HOME": str(home)}, clear=True), \
                 patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True):
-            with patch("builtins.input", side_effect=["y", "nats://example:4222", "worker-2", "n"]) as ask:
+            with patch("builtins.input", side_effect=["y", "nats://example:4222", "worker-2", "n", "n"]) as ask:
                 install.setup_remote(self.root, args, first_install=True)
-                self.assertEqual(ask.call_count, 4)
+                self.assertEqual(ask.call_count, 5)
             self.assertEqual(remote_config.resolve_remote(), ("nats://example:4222", "worker-2"))
             with patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
                 install.setup_remote(self.root, args, first_install=False)
@@ -370,6 +395,29 @@ class InstallTests(unittest.TestCase):
                     install.setup_remote(self.root, args, first_install=True)
             self.assertFalse((home / ".local/bin/orcas").exists())
             self.assertEqual(remote_config.resolve_remote(), ("nats://example:4222", "worker-2"))
+
+    def test_first_remote_setup_offers_service_even_with_explicit_client_settings(self):
+        from argparse import Namespace
+
+        self.installed_commands()
+        args = Namespace(remote_server="nats://example:4222", remote_worker="client-target",
+                         remote_only=False, install_command=True)
+        with patch.dict(os.environ, {"HOME": str(self.root / "home")}, clear=True), \
+                patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch.object(install, "install_worker_service") as service, \
+                patch("builtins.input", side_effect=["yes", "this-machine"]):
+            install.setup_remote(self.root, args, first_install=True)
+        service.assert_called_once_with(self.root, "this-machine", "nats://example:4222",
+                                        environment_file=None, no_system_packages=False)
+
+    def test_service_options_require_explicit_remote_mode_and_service_name(self):
+        for args in (["--worker-service", "machine"], ["--worker-service-env-file", "/private/env"],
+                     ["--remote", "--worker-service-env-file", "/private/env"]):
+            with self.subTest(args=args), patch.object(install, "check_platform") as check, \
+                    self.assertRaises(SystemExit) as failure:
+                install.main(args)
+            self.assertEqual(failure.exception.code, 2)
+            check.assert_not_called()
 
     def test_failure_is_nonzero_and_never_reports_ready(self):
         with patch.object(install, "check_platform", side_effect=install.InstallError("stop")), \

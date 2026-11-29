@@ -162,6 +162,12 @@ if `~/.local/bin` needs adding to your PATH. Without the
 optional command links, use `bin/orcas` and `.venv/bin/orcas-remote` from the
 project directory.
 
+Command installation also adds Bash tab completion for both commands. It
+completes options, input files, solver backends, discovered workers, and jobs
+on the selected worker. Open a new terminal, or enable it immediately with
+`source completions/orcas.bash` from the project directory. Completion stays
+quiet when a worker is unavailable.
+
 The remote worker does the solving. The NATS broker carries messages between
 clients and workers; it can run on the same computer as a worker. Remote installation adds
 [Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger) for communication
@@ -170,6 +176,18 @@ and uses an existing NATS broker. On the solving computer:
 ```bash
 orcas-remote worker --name orcas-dibbles --server nats://BROKER_HOST:4222
 ```
+
+For optional startup after reboot, configure a worker service on the solving
+computer instead:
+
+```bash
+./install.py --remote-only --worker-service orcas-dibbles \
+  --remote-server nats://BROKER_HOST:4222
+```
+
+This runs the worker as your user. Ordinary installer reruns do not restart
+an active worker. The [installation guide](docs/install.md) explains service
+control and broker authentication.
 
 On the client:
 
@@ -187,9 +205,16 @@ you specify it, for example `--threads 8`.
 Use `workers` to discover solving computers, `list --live` to watch the selected
 queue, and `status JOB --live` to follow a job. Ctrl-C detaches without cancelling
 accepted work. `get JOB` copies the best available checked answer while search
-continues; `result JOB` reattaches for final delivery. For CP-SAT, `stop JOB`
-finishes early and retains its best schedule. Pause, resume, and priority changes
+continues; `result JOB` reattaches for final delivery. `stop JOB` finishes early
+and retains the best schedule on all five backends. Pause, resume, and priority changes
 control which job runs. Paused searches retain RAM and do not survive worker exit.
+
+Add `--time-limit 60` to `run` for a 60-second active job budget, including any
+requested uniqueness check. Waiting and paused time do not count. The default
+is unlimited. At expiry, the worker stops gracefully and delivers its best
+validated answer; with no feasible answer, it reports that no result was saved.
+Validation and saving can take a little extra time. Local `orcas --time-limit`
+also shares its budget across solving and uniqueness.
 
 The [remote execution guide](docs/remote_execution.md) explains setup, all
 commands, multiple workers, result delivery, and connection recovery.

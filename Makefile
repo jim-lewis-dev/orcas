@@ -15,7 +15,16 @@ CXXFLAGS += -I$(ORTOOLS_DIR) \
             -I$(ORTOOLS_BUILD) \
             -I$(ORTOOLS_BUILD)/_deps/protobuf-src/src \
             -I$(ORTOOLS_BUILD)/_deps/absl-src \
-            -I$(ORTOOLS_BUILD)/_deps/glpk-src/src
+            -I$(ORTOOLS_BUILD)/_deps/glpk-src/src \
+            -I$(ORTOOLS_BUILD)/_deps/highs-src/highs \
+            -I$(ORTOOLS_BUILD)/_deps/highs-build \
+            -I$(ORTOOLS_BUILD)/_deps/cbc-src/Cbc/src \
+            -I$(ORTOOLS_BUILD)/_deps/clp-src/Clp/src \
+            -I$(ORTOOLS_BUILD)/_deps/clp-src/Clp/src/OsiClp \
+            -I$(ORTOOLS_BUILD)/_deps/osi-src/Osi/src/Osi \
+            -I$(ORTOOLS_BUILD)/_deps/coinutils-src/CoinUtils/src \
+            -I$(ORTOOLS_BUILD)/_deps/scip-src/src \
+            -I$(ORTOOLS_BUILD)/_deps/scip-build
 
 # Required because cp_model.pb.h uses OR_PROTO_DLL for DLL exports.
 # When we build OR-Tools ourselves like this, that macro is normally
@@ -32,8 +41,8 @@ ORTOOLS_LIBDIR := $(ORTOOLS_BUILD)/lib
 LDFLAGS  := -L$(ORTOOLS_LIBDIR) -Wl,-rpath,'$$ORIGIN/../$(ORTOOLS_LIBDIR):$$ORIGIN/../../$(ORTOOLS_LIBDIR)'
 
 # Link against libortools (shared), plus the usual deps
-# CBC backend pulls Abseil symbols directly
-LIBS     := -lortools -lGLPK -labsl_status -labsl_log_internal_check_op -labsl_log_internal_message -labsl_log_internal_nullguard -labsl_time -lprotobuf -lpthread -lz -ldl
+# Adapters use the pinned native APIs for cooperative stopping.
+LIBS     := -lortools -lGLPK -lhighs -lCbcSolver -lCbc -lOsiClp -lClp -lOsi -lCoinUtils -lscip -labsl_status -labsl_log_internal_check_op -labsl_log_internal_message -labsl_log_internal_nullguard -labsl_time -lprotobuf -lpthread -lz -ldl
 
 # === Outputs ===
 OBJDIR   := build

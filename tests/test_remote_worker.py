@@ -12,7 +12,8 @@ import time
 import unittest
 from unittest import mock
 
-from remote_worker import COPY_RETENTION_SECONDS, LOG_LIMIT, SolveWorker, _Job, _live_progress
+from remote_worker import (COPY_RETENTION_SECONDS, LOG_LIMIT, SolveWorker, _Job, _live_progress,
+                           _worker_lock_key, worker_identity_lock)
 
 
 FAKE = '''#!/usr/bin/env python3
@@ -52,13 +53,18 @@ if mode == "gated":
         temporary.replace(heartbeat)
         time.sleep(0.005)
 if mode == "cooperative":
-    progress = Path(sys.argv[sys.argv.index("--progress-file") + 1])
     stop = Path(sys.argv[sys.argv.index("--stop-file") + 1])
-    progress.write_text(json.dumps({"objective": None if problem.get("no_answer") else 21,
-                                   "best_bound": 35,
-                                   "last_improvement_monotonic": None if problem.get("no_answer") else time.monotonic()}))
+    if "--progress-file" in sys.argv:
+        progress = Path(sys.argv[sys.argv.index("--progress-file") + 1])
+        progress.write_text(json.dumps({"objective": None if problem.get("no_answer") else 21,
+                                       "best_bound": 35,
+                                       "last_improvement_monotonic": None if problem.get("no_answer") else time.monotonic()}))
     while not stop.exists():
         time.sleep(0.005)
+    if "stop_seen" in problem:
+        Path(problem["stop_seen"]).touch()
+        while not Path(problem["finish_release"]).exists():
+            time.sleep(0.005)
     if problem.get("no_answer"):
         print("Status: unknown", file=sys.stderr)
         sys.exit(1)
@@ -136,6 +142,81 @@ if mode in ("double_replace", "primary_gate"):
 replacement.write_text(json.dumps(problem))
 replacement.replace(path)
 '''
+
+
+@unittest.skipUnless(sys.platform == "linux", "Remote worker identity locking requires Linux")
+class WorkerIdentityTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+        patcher = mock.patch("remote_worker._worker_lock_directory", return_value=self.folder)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_lock_key_normalizes_broker_spelling_and_excludes_credentials(self):
+        key = _worker_lock_key("nats://broker.example", "solver")
+        for address in ("broker.example:4222", "nats://BROKER.EXAMPLE.:4222/",
+                        "tls://broker.example:4222", "nats://alice:secret@broker.example:4222"):
+            with self.subTest(address=address):
+                self.assertEqual(_worker_lock_key(address, "solver"), key)
+        for address, name in (("nats://broker.example:4223", "solver"),
+                              ("nats://other.example:4222", "solver"),
+                              ("nats://broker.example:4222", "different")):
+            self.assertNotEqual(_worker_lock_key(address, name), key)
+        self.assertNotIn("secret", key)
+
+    def test_same_identity_conflicts_but_other_names_and_brokers_are_independent(self):
+        with worker_identity_lock("nats://broker.example", "solver"):
+            with self.assertRaisesRegex(ValueError, "already in use"):
+                with worker_identity_lock("nats://BROKER.EXAMPLE:4222", "solver"):
+                    self.fail("Duplicate worker acquired the lock")
+            with worker_identity_lock("nats://broker.example", "other"):
+                with worker_identity_lock("nats://different.example", "solver"):
+                    pass
+        with worker_identity_lock("nats://broker.example", "solver"):
+            pass
+
+    def test_lock_blocks_another_process_and_releases_after_failure(self):
+        script = """from pathlib import Path
+import sys
+from unittest.mock import patch
+from remote_worker import worker_identity_lock
+with patch('remote_worker._worker_lock_directory', return_value=Path(sys.argv[1])):
+    try:
+        with worker_identity_lock('nats://broker.example', 'solver'):
+            print('acquired')
+    except ValueError as error:
+        print(error)
+        sys.exit(3)
+"""
+        def attempt():
+            return subprocess.run([sys.executable, "-c", script, str(self.folder)],
+                                  capture_output=True, text=True, timeout=5)
+        with self.assertRaisesRegex(RuntimeError, "startup failed"):
+            with worker_identity_lock("nats://broker.example", "solver"):
+                blocked = attempt()
+                self.assertEqual(blocked.returncode, 3, blocked.stdout + blocked.stderr)
+                self.assertIn("already in use", blocked.stdout)
+                raise RuntimeError("startup failed")
+        available = attempt()
+        self.assertEqual(available.returncode, 0, available.stdout + available.stderr)
+        self.assertEqual(available.stdout.strip(), "acquired")
+
+    def test_unsafe_directory_and_symlink_lock_fail_closed(self):
+        self.folder.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "private"):
+            with worker_identity_lock("nats://broker.example", "solver"):
+                self.fail("Accepted an unsafe lock directory")
+        self.folder.chmod(0o700)
+        target = self.folder / "target"
+        target.write_text("untouched")
+        lock = self.folder / (_worker_lock_key("nats://broker.example", "solver") + ".lock")
+        lock.symlink_to(target)
+        with self.assertRaises(OSError):
+            with worker_identity_lock("nats://broker.example", "solver"):
+                self.fail("Followed a lock symlink")
+        self.assertEqual(target.read_text(), "untouched")
 
 
 @unittest.skipUnless(sys.platform == "linux", "Remote workers currently require Linux")
@@ -491,16 +572,146 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(final["job"]["uniqueness"], "undetermined")
         self.assertEqual(final["job"]["objective"], 26)
 
-    def test_keep_best_before_launch_and_on_unsupported_backend_leaves_jobs_untouched(self):
+    def test_keep_best_before_launch_leaves_queued_job_untouched(self):
         self.submit("slow", job_id="first", settings={"backend": "cbc"})
-        before = self.wait_state("running", "first")
+        self.wait_state("running", "first")
         self.submit(job_id="queued")
-        for job_id, error in (("first", "unsupported_backend"), ("queued", "job_not_started")):
-            with self.subTest(job_id=job_id):
-                self.assertEqual(self.request("stop", job_id)["error"], error)
-                self.assertFalse(self.state(job_id).get("keep_best_requested"))
-        self.assertEqual(self.state("first")["pid"], before["pid"])
+        self.assertEqual(self.request("stop", "queued")["error"], "job_not_started")
+        self.assertFalse(self.state("queued").get("keep_best_requested"))
         self.assertEqual(self.state("queued")["state"], "queued")
+
+    def test_all_backends_stop_with_best_and_native_clock_disabled(self):
+        for backend in ("cp_sat", "cbc", "highs", "glpk", "scip"):
+            with self.subTest(backend=backend):
+                args_file = self.folder / backend
+                accepted = self.submit("cooperative", job_id=backend,
+                                       settings={"backend": backend, "time_limit": 30},
+                                       args_file=str(args_file))
+                self.assertEqual(accepted["job"]["settings"]["time_limit"], 30)
+                args = json.loads(self.wait_file(args_file))
+                self.assertEqual(args[args.index("--time-limit") + 1], "0")
+                self.assertEqual(args[args.index("--stop-file") + 1], "stop")
+                self.assertEqual("--progress-file" in args, backend == "cp_sat")
+                self.assertEqual("--incumbent-file" in args, backend == "cp_sat")
+                self.assertTrue(self.request("stop", backend)["ok"])
+                final = self.done(backend)
+                self.assertEqual(final["job"]["state"], "succeeded")
+                self.assertEqual(final["job"]["outcome"], "feasible")
+                self.assertNotIn("stop_reason", final["job"])
+
+    def test_time_limit_uses_active_clock_and_counts_uniqueness(self):
+        job = _Job("clock", "fingerprint", {"backend": "cp_sat", "time_limit": 5},
+                   "{}", 0, 1, "clock.json", "clock-00001")
+        job.folder = self.temporary
+        job.process = mock.Mock()
+        job.process.poll.return_value = None
+        with mock.patch("remote_worker.time.time", side_effect=AssertionError("wall clock used")):
+            self.worker._check_time_limit(job, 10000)
+            self.assertFalse(job.keep_best_requested)  # Never-started queue time is free.
+            job.state, job.active_seconds = "paused", 2
+            self.worker._check_time_limit(job, 10000)
+            self.assertFalse(job.keep_best_requested)  # Paused time is free.
+            job.state, job.active_since = "running", 100
+            job.phase, job.progress_active_end = "uniqueness", 2
+            self.worker._check_time_limit(job, 102.99)
+            self.assertFalse(job.keep_best_requested)
+            self.worker._check_time_limit(job, 103)
+        self.assertTrue(job.keep_best_requested)
+        self.assertEqual(job.stop_reason, "time_limit")
+        self.assertTrue((self.folder / "stop").is_file())
+        self.assertIsNone(job.cancel_deadline)
+        with mock.patch.object(Path, "touch", side_effect=AssertionError("duplicate stop")):
+            self.worker._check_time_limit(job, 200)
+
+    def test_time_limit_natural_exit_cancel_and_manual_stop_win_races(self):
+        for state, returned, manual in (("running", 0, False), ("cancelling", None, False),
+                                         ("running", None, True)):
+            with self.subTest(state=state, exited=returned, manual=manual):
+                job = _Job("clock", "fingerprint", {"backend": "cbc", "time_limit": 1},
+                           "{}", 0, 1, "clock.json", "clock-00001")
+                job.state, job.active_since = state, 100
+                job.process = mock.Mock()
+                job.process.poll.return_value = returned
+                job.keep_best_requested = manual
+                with mock.patch.object(self.worker, "_request_keep_best") as stop:
+                    self.worker._check_time_limit(job, 200)
+                    stop.assert_not_called()
+                self.assertIsNone(job.stop_reason)
+
+    def test_expiry_waits_for_orderly_save_without_a_kill_deadline(self):
+        seen, release = self.folder / "stop-seen", self.folder / "finish-release"
+        self.submit("cooperative", settings={"time_limit": 1},
+                    stop_seen=str(seen), finish_release=str(release))
+        self.wait_file(seen)
+        expired = self.state()
+        self.assertEqual(expired["state"], "running")
+        self.assertEqual(expired["stop_reason"], "time_limit")
+        self.assertTrue(expired["keep_best_requested"])
+        self.assertGreaterEqual(expired["active_seconds"], 1)
+        # Cancellation escalates after one second; budget expiry must not do so.
+        time.sleep(1.1)
+        self.assertEqual(self.state()["pid"], expired["pid"])
+        self.assertEqual(self.state()["state"], "running")
+        release.touch()
+        final = self.done()
+        self.assertEqual(final["job"]["state"], "succeeded")
+        self.assertEqual(final["job"]["outcome"], "feasible")
+        self.assertEqual(final["job"]["objective"], 21)
+        self.assertEqual(final["result_kind"], "final")
+
+    def test_time_limit_before_first_answer_preserves_input_and_reports_reason(self):
+        self.submit("cooperative", settings={"time_limit": 1}, no_answer=True,
+                    solution={"status": "optimal", "objective": 999})
+        final = self.done()
+        self.assertEqual(final["job"]["state"], "failed")
+        self.assertEqual(final["job"]["outcome"], "unknown")
+        self.assertEqual(final["job"]["stop_reason"], "time_limit")
+        self.assertIn("Time limit reached before", final["job"]["message"])
+        self.assertNotIn("problem_json", final)
+
+    def test_budget_excludes_real_queue_manual_pause_and_preemption(self):
+        self.gated("blocker", priority=10)
+        self.wait_state("running", "blocker")
+        args_file = self.folder / "budget-args"
+        self.submit("cooperative", settings={"time_limit": 1}, args_file=str(args_file))
+        time.sleep(1.1)
+        queued = self.state()
+        self.assertEqual(queued["state"], "queued")
+        self.assertEqual(queued["active_seconds"], 0)
+        self.assertNotIn("stop_reason", queued)
+        self.request("pause", "blocker")
+        self.wait_file(args_file)
+        self.request("pause")
+        paused = self.wait_state("paused")
+        time.sleep(1.1)
+        self.assertEqual(self.state()["active_seconds"], paused["active_seconds"])
+        self.assertNotIn("stop_reason", self.state())
+        self.request("resume")
+        self.wait_state("running")
+        self.request("resume", "blocker")
+        preempted = self.wait_state("paused")
+        time.sleep(0.1)
+        self.assertEqual(self.state()["active_seconds"], preempted["active_seconds"])
+        self.assertNotIn("stop_reason", self.state())
+        self.request("cancel", "blocker")
+        final = self.done()["job"]
+        self.assertEqual(final["state"], "succeeded")
+        self.assertEqual(final["stop_reason"], "time_limit")
+        self.assertGreaterEqual(final["active_seconds"], 1)
+        self.assertGreater(final["elapsed_seconds"], final["active_seconds"] + 2)
+
+    def test_time_limit_during_uniqueness_preserves_completed_optimum(self):
+        between, release = self.folder / "between", self.folder / "release"
+        self.submit("primary_gate", settings={"uniqueness": True, "time_limit": 1},
+                    between_file=str(between), release=str(release))
+        primary = self.wait_primary()
+        self.assertEqual(primary["job"]["phase"], "uniqueness")
+        final = self.done()
+        self.assertEqual(final["job"]["stop_reason"], "time_limit")
+        self.assertEqual(final["job"]["outcome"], "optimal")
+        self.assertEqual(final["job"]["objective"], 26)
+        self.assertEqual(final["job"]["uniqueness"], "undetermined")
+        self.assertEqual(final["result_kind"], "final")
 
     def test_queued_duplicate_and_conflict_do_not_start_another_solve(self):
         pid_file = self.folder / "pid"
@@ -987,7 +1198,8 @@ class RemoteWorkerTests(unittest.TestCase):
             self.assertEqual(self.worker.handle(request)["error"], "invalid_request")
         self.assertEqual(self.worker.handle({"op": "submit", "instance": "old", "job_id": "old", "problem_json": self.model()})["error"], "worker_restarted")
         for settings in ({"backend": []}, {"threads": True}, {"time_limit": 0.5},
-                         {"time_limit": -1}, {"time_limit": 1}, {"seed": 2 ** 31}, {"arbitrary_arg": 1},
+                         {"time_limit": -1}, {"time_limit": True}, {"time_limit": 2 ** 31},
+                         {"seed": 2 ** 31}, {"arbitrary_arg": 1},
                          {"backend": "cbc", "threads": 1}, {"backend": "glpk", "threads": 1},
                          {"backend": "glpk", "seed": 1}):
             with self.subTest(settings=settings):

@@ -4,6 +4,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,13 @@ struct terminal_output_guard {
         : previous(glp_term_out(enabled ? GLP_ON : GLP_OFF)) {}
     ~terminal_output_guard() { glp_term_out(previous); }
 };
+
+void stop_integer_search(glp_tree *tree, void *context)
+{
+    // GLPK APIs, including termination, must stay on the solving thread.
+    const auto &token = *static_cast<const std::stop_token *>(context);
+    if (token.stop_requested()) glp_ios_terminate(tree);
+}
 }
 
 bool GlpkBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
@@ -33,6 +41,12 @@ bool GlpkBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         (opts.random_seed && *opts.random_seed < 0)) {
         return fail(SolveStatus::Error, "Invalid solver option: values must be finite and nonnegative");
     }
+    auto stopped = [&]() {
+        sol.status = SolveStatus::Unknown;
+        err = "GLPK stopped without an integer solution";
+        return true;
+    };
+    if (opts.stop_token.stop_requested()) return stopped();
     if (opts.random_seed) {
         return fail(SolveStatus::Error, "GLPK adapter does not support an explicit random seed");
     }
@@ -85,6 +99,7 @@ bool GlpkBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         return value >= -exact_integer_limit && value <= exact_integer_limit;
     };
     for (int i = 0; i < n; ++i) {
+        if (opts.stop_token.stop_requested()) return stopped();
         auto [lower, upper] = model.var_bounds[i];
         if (model.var_domain[i] == Domain::Binary) {
             lower = std::max(0LL, lower);
@@ -119,6 +134,7 @@ bool GlpkBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     std::vector<int> indices;
     std::vector<double> values;
     for (int row = 0; row < rows; ++row) {
+        if (opts.stop_token.stop_requested()) return stopped();
         const auto &constraint = model.constraints[row];
         if (!exact_integer(constraint.rhs)) {
             return fail(SolveStatus::InvalidModel, "Constraint rhs is outside the MIP exact integer range");
@@ -147,15 +163,28 @@ bool GlpkBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     }
 
     // Solve the root LP explicitly so it and the integer search share one budget.
+    if (opts.stop_token.stop_requested()) return stopped();
     glp_scale_prob(native, GLP_SF_AUTO);
     glp_smcp lp_parameters;
     glp_init_smcp(&lp_parameters);
     lp_parameters.msg_lev = opts.log_to_stdout ? GLP_MSG_ALL : GLP_MSG_OFF;
-    lp_parameters.presolve = GLP_ON;
-    lp_parameters.tm_lim = remaining_ms();
-    if (lp_parameters.tm_lim == 0) return timed_out();
-    const int lp_result = glp_simplex(native, &lp_parameters);
+    // Simplex has no stop callback. Short native time slices let us poll the
+    // token without touching GLPK from another thread. Retain the native basis
+    // between slices: the presolver discards its partial basis on timeout and
+    // would restart the same work on every slice.
+    lp_parameters.presolve = opts.stop_token.stop_possible() ? GLP_OFF : GLP_ON;
+    int lp_result;
+    do {
+        if (opts.stop_token.stop_requested()) return stopped();
+        lp_parameters.tm_lim = remaining_ms();
+        if (lp_parameters.tm_lim == 0) return timed_out();
+        if (opts.stop_token.stop_possible()) {
+            lp_parameters.tm_lim = std::min(lp_parameters.tm_lim, 50);
+        }
+        lp_result = glp_simplex(native, &lp_parameters);
+    } while (lp_result == GLP_ETMLIM && opts.stop_token.stop_possible());
     if (lp_result == GLP_ETMLIM) return timed_out();
+    if (opts.stop_token.stop_requested()) return stopped();
     if (lp_result == GLP_ENOPFS || (lp_result == 0 && glp_get_status(native) == GLP_NOFEAS)) {
         sol.status = SolveStatus::Infeasible;
         return true;
@@ -172,7 +201,11 @@ bool GlpkBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     // utility. Keep this allowance below 0.1 throughout signed 64-bit totals.
     mip_parameters.tol_obj = 1e-20;
     mip_parameters.mip_gap = 0.0;
+    auto stop_token = opts.stop_token;
+    mip_parameters.cb_func = &stop_integer_search;
+    mip_parameters.cb_info = &stop_token;
     mip_parameters.tm_lim = remaining_ms();
+    if (opts.stop_token.stop_requested()) return stopped();
     if (mip_parameters.tm_lim == 0) return timed_out();
     const int mip_result = glp_intopt(native, &mip_parameters);
     const int status = glp_mip_status(native);

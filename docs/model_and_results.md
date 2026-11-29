@@ -96,8 +96,9 @@ to request that many threads. Use `--threads 1 --seed 1` for controlled CP-SAT e
 does not guarantee identical schedules: parallel scheduling, wall-clock limits,
 solver versions, and multiple optima can change the result. Other adapters reject
 explicit seeds rather than pretend to apply them. CBC and GLPK reject positive
-thread overrides. The bundled HiGHS adapter uses OR-Tools' proto solve entry point
-because its MPSolver interface does not forward all requested parameters.
+thread overrides. CBC, HiGHS, and GLPK use their native APIs so a stop request
+can interrupt search cooperatively and retain an available incumbent. SCIP uses
+its OR-Tools adapter with native stop callbacks.
 
 GLPK uses its native API with an objective comparison tolerance of `1e-20`
 and a zero relative MIP gap. This prevents its default relative objective
@@ -215,15 +216,18 @@ optimum:
 bin/orcas build/replan.json --uniqueness
 ```
 
-This check has no time limit. For a bounded local check, use a separate positive
-integer budget instead:
+Without an overall job budget, this check has no time limit. To allow at most
+30 seconds for the complete local job and at most 5 of those seconds for
+uniqueness, use:
 
 ```bash
 bin/orcas build/replan.json --time-limit 30 --uniqueness-time-limit 5
 ```
 
-The main solve keeps its own time limit. Choose one uniqueness option; the
-check runs only after the main optimum is proved and its validated result saved.
+`--time-limit` covers preparation, hint completion, the main solve, and uniqueness
+together. `--uniqueness-time-limit` adds a smaller cap for the analysis; it does
+not extend the overall budget. Choose one uniqueness option. The check runs only
+after the main optimum is proved and its validated result saved.
 It holds that score fixed and excludes the original event/start decisions.
 Existing locks remain in force. The check clears solver hints: the original
 assignment is excluded, and hinting it has no demonstrated speed benefit.
@@ -259,9 +263,13 @@ the other. It is evidence of non-uniqueness, not a replacement for the selected
 schedule. Its objective and resource timeline are not duplicated: the objective
 is unchanged and resource levels can be replayed from its starts.
 
-The uniqueness budget is a command-line control and is not stored. The existing
-`solution.settings.time_limit_seconds` applies only to the primary solve; it
-records that solve's stopping limit, separately from its actual runtime.
+The separate uniqueness cap is a command-line control and is not stored.
+`solution.settings.time_limit_seconds` records the local whole-job budget,
+separately from actual runtime. Remote workers enforce their own active-time
+budget, excluding queue and pause time; their child process has no native time
+limit, so this saved native setting is null. The requested remote budget appears
+in the job status. Budget expiry requests a cooperative stop: validation and
+saving can finish afterward, and an already saved primary result is retained.
 
 The primary result is saved before analysis. Adding the report rechecks the file
 contents before a second atomic replacement and aborts on detected edits. A backend

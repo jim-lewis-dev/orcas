@@ -13,8 +13,9 @@ From a complete ORCAS checkout, run:
 ./install.py
 ```
 
-Run it as your normal user. The installer uses `sudo` only when Ubuntu system
-packages are missing. A fresh installation needs internet access to download
+Run it as your normal user. The installer uses `sudo` when Ubuntu system
+packages are missing, or to enable boot startup when you explicitly request a
+worker service and user lingering is not already enabled. A fresh installation needs internet access to download
 Python packages and native dependencies. No Docker, virtual-environment
 activation, or manual OR-Tools setup is needed.
 
@@ -65,8 +66,9 @@ do not skip the project tests.
 | `build/` | ORCAS build files, tests, install log and generated example results |
 
 The installer leaves example source files intact. It does not change shell
-profiles or PATH, install global Python packages, start services, or install a
-NATS broker. System prerequisites installed by apt remain system-managed.
+profiles or PATH, install global Python packages, or install a NATS broker.
+Services are installed and started only when you opt in to worker startup.
+System prerequisites installed by apt remain system-managed.
 For remote solving, use an existing reachable NATS server and install the optional
 remote support described below. A plain local install does not install messaging
 packages, create a remote launcher, or ask for a broker address.
@@ -97,10 +99,28 @@ The installer reports if `~/.local/bin` is missing from PATH; it does not edit
 shell profiles. Without command links, use `bin/orcas` and, after enabling remote
 support, `.venv/bin/orcas-remote` from the project directory.
 
+`--install-command` also installs Bash completion for the commands being linked.
+It completes options, paths, backends, remote worker names, and job numbers or
+names on the selected worker. Live lookups are read-only and bounded; static
+completion still works offline. The loaders live under
+`${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions` and preserve
+unrelated completion files. A normal full installation includes the Ubuntu
+`bash-completion` package for automatic loading in new Bash terminals.
+
+For the current shell, or a system without automatic Bash completion loading:
+
+```bash
+source completions/orcas.bash
+```
+
+This works with the command links and explicit project paths. No shell profile
+edits or aliases are added.
+
 A first interactive installation with `--remote` can offer optional remote
-defaults and command links. Local-only installation never asks broker questions.
-Existing installations, noninteractive runs, CI and explicit setup options do
-not prompt.
+defaults and command links. It also offers automatic worker startup, defaulting
+to No, including when client settings or command links were requested explicitly.
+Local-only installation never asks broker questions. Existing installations,
+noninteractive runs and CI do not prompt; use the explicit options below.
 
 Save the client's broker address and default worker once:
 
@@ -134,6 +154,93 @@ A worker's registration name is selected separately with
 start a worker or change another computer's name. Each worker has its own queue;
 all clients and workers should use the same ORCAS version. Follow the
 [remote guide](remote_execution.md) to start workers, inspect them, and run jobs.
+
+## Optional automatic worker startup
+
+Manual startup remains available. To run a worker now and automatically after
+reboot and logout, use a normal login session on a systemd host:
+
+```bash
+./install.py --remote-only --worker-service orcas-dibbles \
+  --remote-server nats://BROKER_HOST:4222
+```
+
+For a fresh installation, replace `--remote-only` with `--remote`. The service
+runs as your normal user and uses absolute paths into this project. Keep that
+directory, its virtual environment and its native dependencies in place.
+Project paths must not contain spaces, quotes or backslashes.
+
+The service name is `orcas-worker-orcas-dibbles.service`. Choose a unique worker
+registration name for each machine; it is separate from `--remote-worker`, which
+selects a client's default target. The installer pins the resolved broker in the
+unit: an explicit `--remote-server` wins over `ORCAS_NATS_SERVER`, saved settings,
+and finally `nats://127.0.0.1:4222`. Later changes to client defaults do not redirect
+the service. The broker URL must not contain credentials, a query or a fragment.
+
+The user unit is saved under `$XDG_CONFIG_HOME/systemd/user`, normally
+`~/.config/systemd/user`. Opting in enables user lingering so the user service
+manager starts at boot and survives logout. This is a per-user systemd setting
+that also applies to that user's other services. If enabling it needs privilege,
+the installer uses `sudo loginctl enable-linger` for your account.
+With `--no-system-packages`, the installer never invokes sudo: lingering must
+already be enabled, or an administrator must enable it before you rerun.
+A system without systemd or an available user manager gets a diagnostic; use
+manual worker startup there.
+
+Shell authentication does not survive reboot. For an authenticated broker,
+create a file outside the project, owned by you with mode `600`, and explicitly
+pass its path:
+
+```bash
+./install.py --remote-only --worker-service orcas-dibbles \
+  --remote-server nats://BROKER_HOST:4222 \
+  --worker-service-env-file "$HOME/.config/orcas/worker.env"
+```
+
+This is a systemd `EnvironmentFile`, not a shell script. Its contents can be
+`NATS_CREDS=/absolute/path/to/private.creds` or `NATS_TOKEN=your-token`, one
+assignment per line. Use absolute paths; `$HOME`, `~` and shell commands are not
+expanded. Protect the credentials file too. The installer checks the environment
+file's owner and permissions, references its path, and never copies shell secrets
+into the unit or `remote.json`. If `NATS_TOKEN` or `NATS_CREDS` is present only in
+the installing shell, service setup refuses to guess a boot configuration.
+
+Check the service and its worker connection:
+
+```bash
+systemctl --user status orcas-worker-orcas-dibbles.service
+journalctl --user -u orcas-worker-orcas-dibbles.service -n 30 --no-pager
+.venv/bin/orcas-remote workers --server nats://BROKER_HOST:4222
+```
+
+The installer requests startup; that does not prove broker connectivity. Look
+for the worker's ready message and its appearance in discovery. Failed starts
+retry every five seconds, including when the broker is unavailable during boot.
+Boot before login also requires the project and credentials to be accessible;
+a home directory unlocked only at login cannot supply those files at boot.
+
+Ordinary installer reruns leave active workers running. Repeating the same
+service configuration does not restart it. Changing an active service's broker
+or environment-file path is refused. Retrieve wanted results and stop
+the worker explicitly before reconfiguring it. Following a source update, restart
+it explicitly when it is safe to discard the old process. Worker queues and
+undelivered results are in memory: stopping, restarting, crashing or rebooting
+loses them; automatic startup begins with a new queue.
+
+To stop and disable the service:
+
+```bash
+systemctl --user disable --now orcas-worker-orcas-dibbles.service
+```
+
+Keep using manual startup after disabling it, or remove the unit file and run
+`systemctl --user daemon-reload` before removing the project. Disable lingering
+with `loginctl disable-linger "$USER"` only if you no longer need any user
+services to run without login. Logout and reboot acceptance still need checking
+on the destination machine; automated tests mock service-management commands.
+When moving the project, disable its old service and remove the old unit before
+creating the service from the new location. A unit owned by another installation
+is never replaced automatically, even when stopped.
 
 ## Check the result
 
@@ -183,7 +290,9 @@ make -j2 test PYTHON=.venv/bin/python
 Pull published updates in a clean checkout with `git pull --ff-only`.
 After updates that change dependencies or installation requirements, rerun
 `./install.py`, including `--remote` if remote support is enabled. It checks the
-selected dependencies and reuses compatible native dependencies. Do not delete the project to update it.
+selected dependencies and reuses compatible native dependencies. Keep a Git
+checkout in place when updating it. See the worker instructions above before
+restarting a service after updates.
 
 Echo and Wayfinder can be built independently of OR-Tools:
 
@@ -194,10 +303,12 @@ make bin/echo bin/wayfinder
 ## Install from a source archive
 
 Copy a complete `ORCAS-source.tar.gz` to `~/Downloads` on the destination
-computer, then run:
+computer. Use a new or empty destination. If `~/projects/orcas` does not already
+exist, run:
 
 ```bash
 mkdir -p "$HOME/projects" &&
+test ! -e "$HOME/projects/orcas" &&
 tar -xzf "$HOME/Downloads/ORCAS-source.tar.gz" -C "$HOME/projects" &&
 cd "$HOME/projects/orcas" &&
 ./install.py
@@ -205,10 +316,13 @@ cd "$HOME/projects/orcas" &&
 
 The archive contains an `orcas/` directory and preserves executable permissions.
 Extract the whole archive: `install.py` builds the ORCAS files beside it and
-downloads dependencies, not missing ORCAS source files. Extracting over an
-existing installation replaces matching source files but does not remove
-files retired from an older release. Preserve local edits first and follow any
-release-specific removal instructions when updating an archive installation.
+downloads dependencies, not missing ORCAS source files. If the destination
+already exists, preserve it and choose a new parent directory for extraction.
+Install source archives fresh rather than overlaying an earlier installation.
+Keep authored models and wanted results, then copy those into the new tree.
+Recreate optional command links or a stopped worker service explicitly if the
+project location changes; the installer preserves destinations owned by another
+installation. Do not delete an existing tree until its wanted files are safe.
 
 A source-archive installation has no Git history. To move to a clone later,
 keep authored models and wanted results, clone into a new directory, and copy
@@ -291,6 +405,8 @@ measurement of peak compiler memory use.
 | `./install.py --remote --install-command` | Include remote support and both command links |
 | `./install.py --remote --remote-server URL --remote-worker NAME` | Include remote support and save client defaults |
 | `./install.py --remote-only` | Add or update remote support in an installed project without a native rebuild |
+| `./install.py --remote-only --worker-service NAME` | Start a named per-user worker now and at boot/logout |
+| `--worker-service-env-file PATH` | Reference a protected boot authentication file with `--worker-service` |
 
 Compile parallelism does not change solver thread settings. The Ubuntu package
 list is `build-essential git cmake pkg-config patch python3-venv python3-tk
@@ -299,7 +415,7 @@ managers are not automated.
 
 | Symptom | Action |
 |---|---|
-| Incomplete ORCAS source tree | Restore missing files from the checkout or extract the complete source archive. |
+| Incomplete ORCAS source tree | Restore the checkout, or extract the complete source archive into a new or empty directory. |
 | Archive cannot be opened | Check its downloaded path and filename. |
 | `./install.py: Permission denied` | Run `chmod u+x install.py` in the complete source directory. |
 | Build or test failure | Read the error and `build/install.log`, fix the cause, then rerun `./install.py`. |
@@ -320,11 +436,12 @@ To discard ORCAS build files, use `make clean`. This removes `bin/` and `build/`
 including results stored there. The Python environment and downloaded OR-Tools
 tree can be removed separately to reclaim their space.
 
-To remove ORCAS completely, preserve wanted models/results and remove its
+If you enabled a worker service, retrieve wanted results and disable it before
+removing files, using the commands above. To remove ORCAS completely, preserve wanted models/results and remove its
 project directory. If you installed the optional command links, remove those
 links from `~/.local/bin` as well. Saved remote defaults can be removed from
 `$XDG_CONFIG_HOME/orcas/remote.json` or `~/.config/orcas/remote.json`. ORCAS does
-not install a service or change shell profiles. Apt prerequisites remain
+not change shell profiles. Apt prerequisites remain
 available to other software, and Ubuntu manages its own package caches. Python
 and Matplotlib may also create normal user cache files.
 

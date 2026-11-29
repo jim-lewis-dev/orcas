@@ -63,8 +63,13 @@ until selected. Active time excludes paused time; elapsed time includes it.
 The age of the last score improvement uses active time, derived from monotonic
 publication timestamps and the worker's active intervals. Queue waits and pauses
 cannot inflate it, and it stops advancing after the primary search completes.
-The remote interface uses unlimited native solver time limits because backend
-timers can count time spent paused.
+The remote interface keeps native solver timers unlimited because those timers
+can count time spent paused. An optional `run --time-limit N` is enforced by the
+worker using the same active clock. It covers the whole running job, including
+uniqueness; queue and pause time do not consume it. Expiry requests orderly stop
+on all five backends and uses ordinary result delivery, without a new job status.
+Validation and saving finish safely after the budget, rather than being killed
+at an exact deadline. Omitted or zero means unlimited.
 
 The retained-job limit counts queued, running, paused, and undelivered terminal
 jobs. It limits job count, not bytes. The worker rejects new work when full and
@@ -89,8 +94,8 @@ and reconstructs the ordinary saved result without continuing the search.
 job, change priority, release a hold, acknowledge delivery, or remove the job.
 A snapshot is a reusable solution, not a checkpoint of the solver's internal
 search. It is reported as feasible unless optimality has actually been proved.
-Live incumbent copying and graceful early finish are CP-SAT capabilities;
-completed answers remain available across the supported backends.
+Live incumbent copying is a CP-SAT capability. Graceful early finish and
+completed answers are available across all five supported backends.
 
 The worker does not mistake a submitted hint for a newly completed result.
 Normal completion still requires the current process to produce a new saved
@@ -123,7 +128,7 @@ a completed primary answer is retained. Failed acknowledgement does not
 invalidate an already saved local answer; the client reports that the worker
 record may remain.
 
-`stop` asks CP-SAT to finish and retain its best answer. An attached delivery
+`stop` asks the selected backend to finish and retain its best answer. An attached delivery
 client saves it; otherwise it remains available for `result`. `stop -o FILE`
 requests early finish and attaches to save the answer. `cancel` ends the search
 without requesting a current incumbent.
@@ -158,6 +163,9 @@ Use an isolated real NATS broker for integration tests. The checks should cover:
   validation failures, and completion during a copy request.
 - Strict priority preemption, FIFO selection, manual holds, priority changes,
   stable process identity across pause/resume, and child cleanup.
+- Whole-job budget expiry across all five backends, pauses that consume no
+  budget, requested uniqueness within the same budget, and both incumbent and
+  no-incumbent outcomes. Natural completion must win an expiry race.
 - Reconnection without resubmission, an uncertain acceptance, and a worker
   restart that reuses a short job number.
 - Unique automatic output paths, explicit destinations, failed saves, final

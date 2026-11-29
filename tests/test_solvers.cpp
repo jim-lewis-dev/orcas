@@ -1,10 +1,12 @@
 #include "solver_api.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -29,6 +31,64 @@ NeutralModel tiny() {
     model.var_bounds = {{0, 1}};
     model.objective = {{{0}, 3}, {{0}, 2}};
     return model;
+}
+
+void check_cooperative_stop(SolverBackend backend, int threads = 1, int variables = 260) {
+    SolveOptions options;
+    std::stop_source already_stopped;
+    already_stopped.request_stop();
+    options.stop_token = already_stopped.get_token();
+    auto result = solve(backend, tiny(), options);
+    require(result.ok && result.sol.status == SolveStatus::Unknown &&
+            result.sol.var_values.empty() && !result.sol.best_bound,
+            "An already requested stop must return unknown without inventing an incumbent");
+
+    // This deterministic maximum-independent-set instance remains difficult
+    // beyond the stop request, without relying on a solver progress callback.
+    // In particular, the non-CP-SAT adapters do not support those observers.
+    NeutralModel hard;
+    hard.var_domain.assign(variables, Domain::Binary);
+    hard.var_bounds.assign(variables, {0, 1});
+    unsigned state = 9137;
+    for (int i = 0; i < variables; ++i) {
+        hard.objective.push_back({{i}, 1});
+        for (int j = 0; j < i; ++j) {
+            state = state * 1664525u + 1013904223u;
+            if (state % 5 == 0)
+                hard.constraints.push_back({{{{i}, 1}, {{j}, 1}}, 1, '<'});
+        }
+    }
+    std::stop_source stop;
+    options.stop_token = stop.get_token();
+    options.time_limit_seconds = 10; // Bounds a regression; it must not be the stopping mechanism.
+    if (backend != SolverBackend::CBC && backend != SolverBackend::GLPK) options.threads = threads;
+    const auto started = std::chrono::steady_clock::now();
+    std::jthread request([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        stop.request_stop();
+    });
+    result = solve(backend, hard, options);
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    require(stop.stop_requested() && result.ok && elapsed < 5,
+            "A stop during active search must finish cooperatively before the fallback time limit: " + result.err);
+    require(result.sol.status == SolveStatus::Unknown || result.sol.status == SolveStatus::Feasible,
+            "Interrupted search must report an unproved result");
+    if (result.sol.has_solution()) {
+        require(result.sol.var_values.size() == static_cast<std::size_t>(variables),
+                "Stopped incumbent has incomplete values");
+        long long objective = 0;
+        for (const auto value : result.sol.var_values) {
+            require(value == 0 || value == 1, "Stopped incumbent is not integral");
+            objective += value;
+        }
+        for (const auto &row : hard.constraints)
+            require(result.sol.var_values[row.terms[0].v.idx] + result.sol.var_values[row.terms[1].v.idx] <= 1,
+                    "Stopped incumbent violates an edge constraint");
+        require(result.sol.objective_value == objective,
+                "Stopped incumbent objective differs from its assignment");
+    } else {
+        require(result.sol.var_values.empty(), "Unknown interruption must not expose candidate values");
+    }
 }
 void check_glpk_integer_objectives() {
     // Enumerating these choices proves a gain of 54. With its default native
@@ -296,6 +356,13 @@ void check_backend(SolverBackend backend, const std::string &name) {
         check_glpk_time_limits();
         check_glpk_large_signed_terms();
         check_glpk_native_boundaries();
+    }
+    check_cooperative_stop(backend);
+    if (backend == SolverBackend::SCIP) {
+        // Exercise a concurrent configuration while presolve is still active;
+        // stopping must not rely on single-thread MIP callbacks or restarting
+        // SCIPsolveConcurrent after a native timeout.
+        check_cooperative_stop(backend, 2, 520);
     }
     std::cout << name << ": solver smoke tests passed\n";
 }

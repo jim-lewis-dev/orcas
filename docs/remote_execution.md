@@ -64,6 +64,15 @@ unique name. Ctrl-C in the worker terminal stops the service and its running
 and paused solver processes. Save wanted results before updating and restarting
 workers. Source-archive installations do not need a Git checkout.
 
+Startup refuses a name already held by another local worker for the same user
+and broker, or answered by a live peer during a short network check. This also
+prevents starting a user service beside an existing manual worker under the same
+name. Stop the existing worker first or choose a distinct `--name`; ORCAS never
+silently renames a worker. The network check is not an atomic cross-computer
+registration: simultaneous starts on different computers or through different
+broker aliases, and network partitions, can evade it. Assign distinct names to
+different computers.
+
 ## Run and inspect a job
 
 On Custard, with the defaults saved above:
@@ -105,7 +114,7 @@ Numbers belong to the selected worker, so include `--worker NAME` when needed.
 | `pause JOB` | Hold the job until explicitly resumed. |
 | `resume JOB` | Release its hold; priority determines when it runs. |
 | `priority JOB N` | Change priority, including while running or paused. |
-| `stop JOB` | Finish a CP-SAT search early and retain its best answer. |
+| `stop JOB` | Finish a search early and retain its best checked answer, for every backend. |
 | `cancel JOB` | Cancel remaining work; live search improvements are discarded. |
 
 Use `orcas-remote` before each command. `workers --live` and `list --live` refresh
@@ -137,6 +146,27 @@ select its thread count **on the worker**. An explicit count such as
 Only CP-SAT accepts `--seed`. Saved settings distinguish automatic selection
 (`threads: null`) from an explicit count.
 
+Use `--time-limit SECONDS` to budget the whole job, including any requested
+uniqueness check:
+
+```bash
+orcas-remote run model.echo --backend highs --time-limit 600 --uniqueness
+```
+
+The limit is a nonnegative integer; the default `0` is unlimited for all five
+backends. It measures active elapsed time in the solver process, including model
+construction, search and uniqueness. Queue waits and acknowledged manual or
+priority pauses do not consume it. It is not CPU time summed across threads.
+`status`, attached result delivery and the queue's **LIMIT** column show the
+configured budget and whether it expired.
+
+Expiry requests the same orderly stop as `stop JOB`. The solver returns through
+normal validation and saves the best available answer; no answer means no new
+result file. A completed optimum stays optimal if the remaining uniqueness
+check is interrupted. There is a short polling delay, and solver shutdown,
+validation and saving can take additional time: the budget does not impose a
+hard kill deadline. The worker continues to deliver the final outcome normally.
+
 ## Progress and copying the best answer
 
 ORCAS maximizes utility. A feasible schedule's **Best** score is a lower bound
@@ -160,7 +190,8 @@ A copy is a schedule to inspect or reuse as a hint, not a resumable search
 checkpoint. Passing its JSON to a later `run` starts a new search with that hint;
 it does not continue the previous search's internal state.
 
-`stop JOB` asks CP-SAT to return through normal validation and answer delivery.
+`stop JOB` asks any of the five backends to return through normal validation and
+answer delivery.
 An attached `run` or `result` client saves the answer at its chosen destination.
 If no client is attached, stop and receive it in one command:
 
@@ -171,7 +202,7 @@ orcas-remote stop 5 -o build/roomba-final.json
 Without `-o`, `stop` leaves the outcome retained for `result JOB`. If there is no
 validated answer, no result file is fabricated. A completed optimum remains
 optimal when only its later uniqueness check is interrupted. `cancel` is the
-hard stop; use `stop` when the live CP-SAT answer matters.
+hard stop; use `stop` when the best available answer matters.
 
 ## Queues, memory and priorities
 
@@ -204,9 +235,11 @@ admission rule or eviction of paused jobs. Large models can use several GiB
 each. Watch available memory and save/finish unwanted searches before exhausting
 it. The saved scheduler state is in memory, not durable across a worker restart.
 
-Remote solves and uniqueness checks have unlimited engine time because backend
-wall-clock limits can expire while their processes are paused. Stop or cancel
-remote work deliberately; local ORCAS time-limit options are unchanged.
+The worker owns the remote budget and disables the native engine's own elapsed
+limit, since that clock would count paused time. The remote job's `settings`
+records the requested `time_limit`; the saved answer's native
+`time_limit_seconds: null` accurately records that its native clock was disabled.
+Use the worker's reported active time and budget when inspecting remote limits.
 
 ## Disconnects and answer delivery
 
@@ -226,6 +259,24 @@ and display that progress is temporarily unavailable. They retain the exact job
 and worker-session identity. If a worker restarts and reuses job number 5, the
 old client does not follow the new job. Restarting the worker loses its in-memory
 queue and undelivered answers; files already saved on a client remain intact.
+
+`Monitoring interrupted` means an observation failed, including a reply timeout;
+it does not assert that the broker disconnected or the solver stopped. Recovery
+messages include the interruption duration. Attached job monitoring confirms the
+same worker session before resuming.
+
+Worker discovery uses the configured request timeout for its initial scan.
+Live views continue discovery in the background while polling known workers,
+including those that missed a discovery reply. Known queues stay visible and
+are marked stale when their direct requests fail. Refreshes include request
+processing and a one-second pause; they are not guaranteed once per second.
+
+The worker automatically prints timestamped diagnostics when a request spends
+at least one second in its local queue, handling, and reply processing combined,
+or expires while queued. These show timing and backlog without model contents or
+credentials, and are limited to one warning per five seconds. They appear in
+the worker terminal or, for an installed user service, its journal. Timings begin
+at the ORCAS callback; earlier network or messaging delays are not measured.
 
 Submission and control commands are not blindly retried after an uncertain
 reply. If a `run` acceptance reply is lost, check `list` before submitting again.
@@ -248,8 +299,12 @@ queue, not a permanent result archive.
 ## Connections and limits
 
 `--server`, `--worker` and `--request-timeout` apply to an individual command.
-The request timeout defaults to five seconds per network operation; it does not
-limit a solve. Existing NATS authentication uses `NATS_TOKEN` or `NATS_CREDS`.
+The request timeout defaults to five seconds per request or discovery scan; it
+does not limit a solve. The native solver runs separately from worker request
+handling: normal search should not require status requests to wait for a new
+solution. Existing NATS authentication uses `NATS_TOKEN` or `NATS_CREDS`.
+Terminal status labels use restrained color. Redirected output is plain text;
+setting `NO_COLOR` disables color in a terminal as well.
 Credentials-file authentication also needs the optional signing dependency:
 
 ```bash

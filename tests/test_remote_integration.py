@@ -179,11 +179,11 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(response["error"], "unknown_job")
 
     def submit(self, worker, problem=None, backend="cp_sat", job_id=None, client=None, priority=0,
-               filename="camera.json", uniqueness=False):
+               filename="camera.json", uniqueness=False, time_limit=0):
         job_id = job_id or uuid.uuid4().hex
         request = self.job_request(worker, "submit", job_id,
                                    problem_json=self.camera_text if problem is None else problem,
-                                   settings={"backend": backend, "time_limit": 0, "uniqueness": uniqueness},
+                                   settings={"backend": backend, "time_limit": time_limit, "uniqueness": uniqueness},
                                    priority=priority, filename=filename)
         response = self.request(worker, request, client=client)
         self.assertTrue(response.get("ok"), response)
@@ -364,6 +364,38 @@ class RemoteIntegrationTests(unittest.TestCase):
                 return
             time.sleep(0.02)
         self.fail(f"Solver subprocess {pid} remained alive")
+
+    def test_budget_expiry_all_backends_delivers_native_checked_hint(self):
+        # The real child enters native ORCAS with an expired worker budget. This
+        # deterministically checks native stop handling for all five backends without requiring
+        # a machine-specific model that happens to remain searching for a second.
+        executable = self.folder / "wait-for-budget-orcas"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, time\nfrom pathlib import Path\n"
+            "assert sys.argv[sys.argv.index('--time-limit') + 1] == '0'\n"
+            "stop = Path(sys.argv[sys.argv.index('--stop-file') + 1])\n"
+            "while not stop.exists(): time.sleep(0.005)\n"
+            f"os.execv({str(ROOT / 'bin/orcas')!r}, [{str(ROOT / 'bin/orcas')!r}, *sys.argv[1:]])\n")
+        executable.chmod(0o755)
+        worker = self.start_worker(self.start_broker(), executable)
+        source = self.folder / "seeded-camera.json"
+        source.write_text(self.primary_text)
+        for backend in ("cp_sat", "cbc", "highs", "glpk", "scip"):
+            with self.subTest(backend=backend):
+                output = self.folder / (backend + ".json")
+                result = self.cli(worker, "run", source, "--backend", backend,
+                                  "--time-limit", "1", "--uniqueness", "-o", output)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Time limit reached", result.stdout)
+                self.assertNotIn("\x1b[", result.stdout)
+                saved = json.loads(output.read_text())["solution"]
+                self.assertEqual(saved["status"], "feasible")
+                self.assertEqual(saved["objective"], 26)
+                self.assertEqual(saved["backend"], backend)
+                self.assertEqual(saved["uniqueness"]["status"], "not_checked")
+                self.assertIsNone(saved["settings"]["time_limit_seconds"])
+                self.assertEqual(self.jobs(worker), [])
 
     def test_camera_all_backends_and_embedded_candidate_under_changed_requirements(self):
         worker = self.start_worker(self.start_broker())
@@ -914,6 +946,125 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.wait_state(first, first_id, "paused")
         self.assertEqual(self.wait_state(second, second_id, "running")["pid"], second_job["pid"])
 
+    def test_same_job_name_on_two_workers_has_isolated_controls_and_concurrent_outputs(self):
+        server = self.start_broker()
+        first_executable, first_stages = self.staged_executable()
+        second_executable, second_stages = self.staged_executable()
+        first = self.start_worker(server, first_executable, name="orcas-first")
+        second = self.start_worker(server, second_executable, name="orcas-second")
+        first_id, _, _ = self.submit(first, filename="camera.json")
+        second_id, _, _ = self.submit(second, filename="camera.json")
+        first_job = self.wait_state(first, first_id, "running")
+        second_job = self.wait_state(second, second_id, "running")
+        self.assertEqual(first_job["name"], "camera-00001")
+        self.assertEqual(second_job["name"], first_job["name"])
+        self.assertEqual((first_job["number"], second_job["number"]), (1, 1))
+        self.assertNotEqual(first_id, second_id)
+        self.assertNotEqual(first_job["pid"], second_job["pid"])
+
+        # The same short selector and public name resolve only on the explicitly
+        # selected worker; holding or reprioritizing one cannot touch the other.
+        paused = self.cli(first, "pause", "1")
+        self.assertEqual(paused.returncode, 0, paused.stdout + paused.stderr)
+        self.wait_state(first, first_id, "paused")
+        prioritized = self.cli(first, "priority", "camera-00001", "7")
+        self.assertEqual(prioritized.returncode, 0, prioritized.stdout + prioritized.stderr)
+        untouched = self.wait_state(second, second_id, "running")
+        self.assertEqual(untouched["pid"], second_job["pid"])
+        self.assertEqual(untouched["priority"], 0)
+        self.assertFalse(untouched["held"])
+        self.assertEqual([job["job_id"] for job in self.jobs(first)], [first_id])
+        self.assertEqual([job["job_id"] for job in self.jobs(second)], [second_id])
+
+        occupied = self.folder / "camera-00001.result.json"
+        occupied.write_text("previous answer\n")
+        first_client, first_log = self.start_cli(first, "result", "1")
+        second_client, second_log = self.start_cli(second, "result", "camera-00001")
+        planned = "Output (planned): " + str(self.folder / "camera-00001.2.result.json")
+        self.wait_log(first_client, first_log, planned)
+        self.wait_log(second_client, second_log, planned)
+        resumed = self.cli(first, "resume", "camera-00001")
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.wait_state(first, first_id, "running")
+        for stages in (first_stages, second_stages):
+            (stages / "publish-primary").touch()
+            (stages / "finish").touch()
+        for client, log in ((first_client, first_log), (second_client, second_log)):
+            self.assertEqual(client.wait(timeout=10), 0, log.read_text())
+        self.assertEqual(occupied.read_text(), "previous answer\n")
+        outputs = sorted(path for path in self.folder.glob("*.result.json") if path != occupied)
+        self.assertEqual([path.name for path in outputs],
+                         ["camera-00001.2.result.json", "camera-00001.3.result.json"])
+        for output in outputs:
+            self.assertEqual(json.loads(output.read_text())["solution"]["objective"], 26)
+        self.assertEqual(self.jobs(first), [])
+        self.assertEqual(self.jobs(second), [])
+
+    def test_duplicate_worker_start_preserves_existing_queue_and_process(self):
+        executable, stages = self.staged_executable()
+        worker = self.start_worker(self.start_broker(), executable, name="orcas-existing")
+        job_id, _, _ = self.submit(worker)
+        before = self.wait_state(worker, job_id, "running")
+        duplicate = subprocess.run(
+            [sys.executable, str(REMOTE), "worker", "--server", worker["server"],
+             "--name", worker["name"], "--executable", str(executable)],
+            cwd=self.folder, env=self.test_env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(duplicate.returncode, 1, duplicate.stdout + duplicate.stderr)
+        self.assertIn("already in use", duplicate.stderr)
+        self.assertNotIn("ready;", duplicate.stdout)
+        after = self.request(worker, self.job_request(worker, "status", job_id))
+        self.assertEqual(after["instance"], worker["instance"])
+        self.assertEqual(after["job"]["pid"], before["pid"])
+        self.assertEqual(after["job"]["state"], "running")
+        (stages / "publish-primary").touch()
+        (stages / "finish").touch()
+        self.assertEqual(self.result(worker, job_id)["job"]["state"], "succeeded")
+
+    def test_duplicate_worker_probe_rejects_live_peer_without_a_local_lock(self):
+        server = self.start_broker()
+        peer = self.messenger_type("orcas-peer", self.transport_type(server), prefix=self.prefix)
+        self.addCleanup(peer.close)
+        requests = []
+        def respond(event):
+            if event["type"] == "in_request":
+                requests.append(event["payload"])
+                # Any answer means the name is occupied, even an incompatible
+                # older application whose reply is not the current ORCAS schema.
+                peer.respond(event["request_id"], "occupied")
+        peer.listen(respond)
+        duplicate = subprocess.run(
+            [sys.executable, str(REMOTE), "worker", "--server", server, "--name", peer.name],
+            cwd=self.folder, env=self.test_env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(duplicate.returncode, 1, duplicate.stdout + duplicate.stderr)
+        self.assertIn("already in use", duplicate.stderr)
+        self.assertNotIn("ready;", duplicate.stdout)
+        self.assertTrue(requests)
+        self.assertEqual(self.client(server).request(peer.name, "{}", timeout=1), "occupied")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process signals")
+    def test_live_all_detaches_during_background_discovery_without_stopping_job(self):
+        executable, stages = self.staged_executable()
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        job_id, _, _ = self.submit(worker, priority=7)
+        pid = self.wait_for_pid(stages / "pid")
+        observer, log = self.start_cli(worker, "list", "--all", "--live")
+        # The first scan takes the configured two seconds. By the time this
+        # frame is flushed, another two-second scan is waiting in the background.
+        self.wait_log(observer, log, "camera-00001", timeout=5)
+        detached_at = time.monotonic()
+        observer.send_signal(signal.SIGINT)
+        self.assertEqual(observer.wait(timeout=1.5), 130, log.read_text())
+        self.assertLess(time.monotonic() - detached_at, 1.5)
+        self.assertIn("Stopped waiting", log.read_text())
+        current = self.request(worker, self.job_request(worker, "status", job_id))
+        self.assertTrue(current["ok"], current)
+        self.assertEqual((current["instance"], current["job"]["pid"],
+                          current["job"]["state"], current["job"]["priority"]),
+                         (worker["instance"], pid, "running", 7))
+        self.assertEqual([job["job_id"] for job in self.jobs(worker)], [job_id])
+        os.kill(pid, 0)
+        self.assertEqual(list(self.folder.glob("*.result.json")), [])
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process signals")
     def test_live_status_recovers_timeout_without_delivering_or_resubmitting(self):
         executable, stages = self.staged_executable()
@@ -924,11 +1075,11 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.wait_log(observer, log, "Phase: Solving")
         worker["process"].send_signal(signal.SIGSTOP)
         try:
-            self.wait_log(observer, log, "Connection lost:")
+            self.wait_log(observer, log, "Monitoring interrupted:")
             self.assertIsNone(observer.poll())
         finally:
             worker["process"].send_signal(signal.SIGCONT)
-        self.wait_log(observer, log, "Connection restored:")
+        self.wait_log(observer, log, "Monitoring resumed:")
         self.assertEqual([job["job_id"] for job in self.jobs(worker)], [job_id])
         (stages / "publish-primary").touch()
         (stages / "finish").touch()
@@ -997,11 +1148,11 @@ class RemoteIntegrationTests(unittest.TestCase):
         with self.assertLogs("nats_transport", level="WARNING") as diagnostics:
             try:
                 self.stop_process(broker)
-                self.wait_log(observer, log, "Connection lost:", timeout=10)
+                self.wait_log(observer, log, "Monitoring interrupted:", timeout=10)
                 replacement = subprocess.Popen([self.broker_binary, "-c", str(config)],
                                                stdout=broker_log, stderr=broker_log)
                 self.addCleanup(self.stop_process, replacement)
-                self.wait_log(observer, log, "Connection restored:", timeout=15)
+                self.wait_log(observer, log, "Monitoring resumed:", timeout=15)
                 current = self.request(worker, self.job_request(worker, "status", job_id))
                 self.assertEqual((current["instance"], current["job"]["pid"]), (worker["instance"], pid))
                 self.assertEqual([job["job_id"] for job in self.jobs(worker)], [job_id])
