@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 
 // Private CLI/worker channel. Solver callbacks only update scalars; a monitor
@@ -39,8 +40,12 @@ public:
         std::lock_guard lock(mutex_);
         if (objective_ && !(maximize_ ? value > *objective_ : value < *objective_)) return;
         objective_ = value;
-        improved_at_ = std::chrono::duration<double>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
+        // The Linux worker uses the same clock to exclude inactive process
+        // intervals. Wall-clock adjustments must not change the displayed age.
+        timespec now{};
+        if (::clock_gettime(CLOCK_MONOTONIC, &now) == 0)
+            improved_at_ = static_cast<double>(now.tv_sec) + static_cast<double>(now.tv_nsec) / 1e9;
+        else improved_at_.reset();
         dirty_ = true;
     }
 
@@ -63,7 +68,7 @@ private:
             return v ? json11::Json(*v) : json11::Json();
         };
         return json11::Json::object{{"objective", number(objective_)}, {"best_bound", number(bound_)},
-                                    {"last_improvement_at", number(improved_at_)}};
+                                    {"last_improvement_monotonic", number(improved_at_)}};
     }
 
     // link() for the initial publication refuses to overwrite an existing file.

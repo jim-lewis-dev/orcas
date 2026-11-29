@@ -1,346 +1,284 @@
-# Remote ORCAS execution
+# Remote ORCAS
 
-Start a solve on Dibbles, stay attached for the answer, and reattach if the client
-disconnects. The worker uses your existing NATS server through
-[Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger), pinned to
-`ec34a8cb25623a6b7675830d739fa82c4dcbf157` in `requirements-remote.txt`.
-Its transport dependency is also pinned by Agent Messenger. No copy of either
-library is bundled into ORCAS.
+`orcas` solves locally. `orcas-remote` sends work to a selected computer and
+manages its queue. Both use the same model, backends and checked result format.
+Install the same ORCAS version on every client and worker.
 
-## Prepare both computers
+A **worker** runs ORCAS and owns its queue. The **NATS broker** carries messages
+between clients and workers; it does not solve models. One broker can serve
+several workers, and it can run on one of those computers. Agent Messenger
+provides discovery and request/reply messaging over NATS. ORCAS uses the pinned
+[Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger) dependency in
+`requirements-remote.txt`; it does not bundle or start a broker.
 
-Install the same ORCAS source on the client and worker using the
-[installation guide](install.md). Run this from each complete source directory:
+## Set up once
 
-```bash
-./install.py
-```
-
-The installer prepares both local solving and remote messaging. It installs the
-pinned Agent Messenger dependency in `.venv`; it does not install or start a
-NATS server. Use an existing broker reachable from both computers.
-
-For an older ORCAS installation that already builds and runs locally, install
-just the remote Python dependency if it is missing:
+Follow the [installation guide](install.md) on each computer. Remote support is
+optional; a plain local installation does not need it. To include remote support,
+install both command names in `~/.local/bin` and save the client's default destination:
 
 ```bash
-.venv/bin/python -m pip install -r requirements-remote.txt
+./install.py --remote --install-command \
+  --remote-server nats://dibbles.local:4222 --remote-worker orcas-dibbles
 ```
 
-The examples below use Dibbles as both worker and broker host, and Custard as
-the client. The broker listens on port 4222, with `dibbles.local` reachable from
-Custard. Substitute your own reachable broker URL where necessary. A client's
-`127.0.0.1` refers to that client, not to the worker.
-
-Keep the client and worker on matching source versions. Stop and restart the
-worker after updating its code. For the local update/export workflow, see
-[maintainer updates](install.md#maintainer-updates-and-source-exports).
-
-## Start the worker on Dibbles
+For an existing installation that already builds and runs, add or update the remote
+dependencies and commands without rebuilding native dependencies:
 
 ```bash
-cd "$HOME/projects/orcas" &&
-.venv/bin/python remote.py worker --server nats://127.0.0.1:4222
+./install.py --remote-only --install-command \
+  --remote-server nats://dibbles.local:4222 --remote-worker orcas-dibbles
 ```
 
-Wait for `orcas-dibbles ready` and keep that terminal open. Ctrl-C stops the
-worker and all its running or paused solver processes. Each worker must have a
-unique Messenger name; worker `--name` changes the default `orcas-dibbles`.
-The client's `--worker` selects that worker. These names do not change job names.
-Client Messenger identities are assigned automatically.
-
-## Solve the camera mission from Custard
+The installer reports if `~/.local/bin` is not on PATH; it does not edit shell
+profiles. The project-local remote command is `.venv/bin/orcas-remote`.
+Change or inspect the saved defaults at any time:
 
 ```bash
-cd "$HOME/projects/orcas" &&
-.venv/bin/python remote.py solve docs/drafts/camera_mission_example.echo \
-  --server nats://dibbles.local:4222 --uniqueness -o build/remote-camera.json
+orcas-remote config --server nats://dibbles.local:4222 --worker orcas-dibbles
+orcas-remote config
 ```
 
-The client compiles Echo locally and starts the remote solve. It prints a job
-name such as `camera_mission_example-00001` after acceptance and stays attached.
-Expect `optimal: utility 26`, `Uniqueness: multiple`, and the saved file
-`build/remote-camera.json`. View it with:
+Settings are per user, in `$XDG_CONFIG_HOME/orcas/remote.json` or
+`~/.config/orcas/remote.json`. An explicit `--server` or `--worker` wins over
+`ORCAS_NATS_SERVER` or `ORCAS_WORKER`, which win over saved settings. Without
+any setting, the defaults are `nats://127.0.0.1:4222` and `orcas-dibbles`.
+`127.0.0.1` always refers to the computer running that command.
+
+On Dibbles, start the worker and keep its terminal open:
 
 ```bash
-.venv/bin/python sonar.py build/remote-camera.json
+orcas-remote worker --name orcas-dibbles --server nats://127.0.0.1:4222
 ```
 
-The attached flow is the same for a new solve and a reattached job:
-
-1. Show observed state and phase changes.
-2. Save the completed, validated schedule when it becomes available.
-3. If uniqueness was requested, stay attached for that analysis and update the
-   same output file with its completed report.
-4. After saving the final answer, automatically confirm delivery to the worker.
-   The worker removes the job and its retained answer.
-
-A short job may finish between polls, so not every state or phase necessarily
-appears. If the final report is already available, the client saves it directly.
-During CP-SAT optimization, `status` reports the best feasible score, the
-solver's upper bound, their absolute gap, and the age of the latest score
-improvement when available. Either score or bound can arrive first. The gap
-is measured in utility points. A long interval between score improvements
-can occur while the solver tightens the upper bound.
-
-The client input stays unchanged when a separate output path is used. Checked
-results replace the output atomically. If you edit the output while the client
-is waiting, your edit is preserved and the remote answer remains available for
-retrieval to another path. Raw JSON input and result numeric tokens are
-preserved; malformed input is left for ORCAS's strict validation.
-
-This mission schedules preparation, cooling, capture and downlink events under
-battery, camera and image-buffer constraints. At most two capture/downlink
-pairs fit its occurrence limits, and each pair is worth 13. A feasible two-pair
-schedule attains 26. Different optimal event starts are valid.
-
-Use a previously solved JSON as the input to make its embedded solution the
-hint for a new search:
+Wait for its ready message. On another solver computer, use a different name
+and a broker address that computer can reach:
 
 ```bash
-.venv/bin/python remote.py solve build/remote-camera.json \
-  --server nats://dibbles.local:4222 -o build/remote-camera-again.json
+orcas-remote worker --name orcas-second --server nats://dibbles.local:4222
 ```
 
-Omit `solution` for a fresh search. The default backend is CP-SAT. Omitting
-`--threads` or passing `--threads 0` lets the backend choose its thread count
-on the worker computer. For a specific count, pass a positive value such as
-`--threads 8` with CP-SAT, HiGHS or SCIP. CBC and GLPK use their own defaults.
-The saved `solution.settings.threads` is `null` for automatic selection and
-records an explicit count when applied. Only CP-SAT accepts `--seed`.
-Remote main solves and uniqueness checks use unlimited engine time
-because backend wall-clock timers can expire while a process is paused. Use
-`cancel` to stop unwanted work. Local ORCAS time-limit options are unchanged.
+A worker's `--name` is its registration identity. The client's saved worker
+selects a destination; it does not rename a service. Every worker needs a
+unique name. Ctrl-C in the worker terminal stops the service and its running
+and paused solver processes. Save wanted results before updating and restarting
+workers. Source-archive installations do not need a Git checkout.
 
-## Reattach and inspect jobs
+## Run and inspect a job
 
-Ctrl-C or closing an attached client stops waiting without cancelling its
-accepted job. Use `list` to find the name or number, then `result` to reattach:
+On Custard, with the defaults saved above:
 
 ```bash
-.venv/bin/python remote.py list --server nats://dibbles.local:4222
-.venv/bin/python remote.py status 1 --server nats://dibbles.local:4222
-.venv/bin/python remote.py result 1 --server nats://dibbles.local:4222 -o build/remote-camera.json
+orcas-remote run docs/drafts/camera_mission_example.echo --uniqueness
 ```
 
-Use the actual number shown by `list`. The full name, such as
-`camera_mission_example-00001`, works too. Numbers accept leading zeros.
-`result` attaches to the existing job; it does not start another solve. It saves
-an available completed answer, stays attached for requested uniqueness, then
-saves the final report and confirms delivery. Attaching does not release a
-manual pause; use `resume` when you want the held process to continue.
+The client compiles Echo locally, submits the model and stays attached. It prints
+the accepted name, such as `camera_mission_example-00001`, and the absolute
+output path. This example reaches optimal utility **26** and finds multiple
+optimal schedules. View its saved JSON with Sonar:
 
-| Command | When to use it |
+```bash
+.venv/bin/python sonar.py camera_mission_example-00001.result.json
+```
+
+By default, output is saved **on the client, in the directory where the command
+was invoked**, using `<job-name>.result.json`. An existing automatic filename is
+never overwritten; another unique filename is chosen. Use `-o FILE` for an
+explicit destination, such as `-o build/camera.json`. The displayed path is the
+one to use for Sonar. Generated `.result.json` files are ignored by Git and source
+exports. The authored input is unchanged unless you explicitly choose it as
+output.
+
+Only `run` creates a new job. Short numbers, padded numbers and exact full names
+all select an existing job: `5`, `00005` and `roomba_furniture_rewards_hint-00005`.
+Numbers belong to the selected worker, so include `--worker NAME` when needed.
+
+| Command | Behavior |
 |---|---|
-| `worker` | Start the solver service on Dibbles. |
-| `solve FILE -o OUTPUT` | Start a new solve and stay attached through all requested work. |
-| `list` | Find jobs, inspect the queue, or check that the worker responds. |
-| `status JOB` | Inspect one job immediately without consuming its answer. |
-| `result JOB -o OUTPUT` | Reattach to an existing job and receive its answer and requested uniqueness report. |
-| `pause JOB` | Hold a job until explicitly resumed. |
-| `resume JOB` | Release its manual hold; it runs when its priority wins. |
-| `priority JOB N` | Change its priority; higher numbers run first. |
-| `stop JOB --keep-best` | Finish an existing CP-SAT search early and keep the best schedule available for delivery. Add `-o FILE` to attach and save it here. |
-| `cancel JOB` | Stop its remaining work, including queued or paused work. |
+| `workers` | Discover responding workers and inspect their hardware, memory and queue information. |
+| `list` | Show the selected worker's jobs and live best scores, bounds and gaps. |
+| `list --all` | Show queues for discovered workers. |
+| `status JOB` | Show one snapshot of a job's state and progress. |
+| `status JOB --live` | Follow progress; Ctrl-C detaches. |
+| `get JOB` | Save the best available checked answer without changing the job. |
+| `result JOB` | Reattach for completed-answer delivery and any requested uniqueness analysis. |
+| `pause JOB` | Hold the job until explicitly resumed. |
+| `resume JOB` | Release its hold; priority determines when it runs. |
+| `priority JOB N` | Change priority, including while running or paused. |
+| `stop JOB` | Finish a CP-SAT search early and retain its best answer. |
+| `cancel JOB` | Cancel remaining work; live search improvements are discarded. |
 
-Run these commands with `.venv/bin/python remote.py` and the appropriate
-connection options. `solve` is the only command that starts a new job. Delivery
-cleanup is automatic; there is no separate submit, ping, or forget command.
-`list`, `status`, and control commands without an output path leave delivery
-to the attached client.
+Use `orcas-remote` before each command. `workers --live` and `list --live` refresh
+their displays until Ctrl-C. `list --all --live` monitors multiple queues.
+No command silently moves a job to another worker.
 
-### Finish a CP-SAT job early
-
-If the original `solve` or `result` client is still waiting, issue this from
-a second terminal. The waiting client writes the answer to its original path.
+For example:
 
 ```bash
-.venv/bin/python remote.py stop 1 --keep-best --server nats://dibbles.local:4222
+orcas-remote workers
+orcas-remote list --live
+orcas-remote status 5 --live
+orcas-remote get 5 -o build/roomba-progress.json
+orcas-remote pause 5
+orcas-remote priority 4 20
+orcas-remote resume 4
 ```
 
-If you have disconnected, request the stop and receive the answer in one command:
+Use numbers from your own queue. To send a separate job to the second computer:
 
 ```bash
-.venv/bin/python remote.py stop 1 --keep-best --server nats://dibbles.local:4222 -o build/best.json
+orcas-remote run docs/drafts/camera_mission_example.echo --worker orcas-second
 ```
 
-ORCAS lets CP-SAT return, validates the schedule, and uses its normal answer
-delivery. An unfinished proof yields `feasible` and the available upper bound.
-If the optimum has already been proved, it stays `optimal` even if uniqueness
-is still unresolved. If the solver has found no feasible schedule and there is
-no validated starting schedule, it leaves the output path untouched. A hard
-cancel or worker shutdown can discard improvements that exist only in memory.
+Each worker runs one solver process at a time; that process can use multiple
+threads. Omitting `--threads`, or specifying `--threads 0`, lets the backend
+select its thread count **on the worker**. An explicit count such as
+`--threads 8` applies to CP-SAT, HiGHS or SCIP. CBC and GLPK use their defaults.
+Only CP-SAT accepts `--seed`. Saved settings distinguish automatic selection
+(`threads: null`) from an explicit count.
 
-## Answer delivery and failures
+## Progress and copying the best answer
 
-The worker keeps a job until an attached client confirms the terminal outcome.
-For an answer, confirmation follows a successful local save, not just sending
-bytes. A disconnect or failed save before confirmation leaves the job available
-for reattachment. Saving the first answer does not remove a job whose requested
-uniqueness analysis is still running.
+ORCAS maximizes utility. A feasible schedule's **Best** score is a lower bound
+on the optimum. The **Upper** bound limits how good any schedule can be. Their
+difference is the absolute **Gap**, in utility points. Before the first schedule,
+Best and Gap are absent; zero is a real score. A falling upper bound is useful
+progress even when the best score is unchanged. Equal bounds establish
+optimality only when supported by the solver's completed proof and validation.
 
-If uniqueness is cancelled or fails after the primary schedule was completed,
-the attached client saves that schedule, reports the actual job state and any
-unfinished uniqueness, then confirms delivery and removes the worker record.
-A failed or cancelled job exits 1 even if it supplied a usable answer. A job
-ending without a validated answer leaves the output unchanged, reports its
-outcome, and is also removed after confirmation. An embedded input solution is
-never returned as this attempt's answer.
+For CP-SAT, every published best score has a complete candidate available for
+copying. `get` checks that candidate against the original model and saves a
+normal ORCAS JSON, including replayed resource levels. It also works while the
+search is paused. It neither resumes nor stops the job, changes its priority,
+releases a hold, nor removes it from the queue. A live copy is normally marked
+`feasible`; it does not invent an optimality or uniqueness claim. If no candidate
+exists, `get` explains that and leaves the destination untouched.
 
-A connection can fail after the final file was saved but before cleanup was
-confirmed. The client retries cleanup briefly and reports an unconfirmed cleanup
-without invalidating the saved answer. The job may still appear in `list`;
-reattach to finish delivery. Successful delivery removes it from `list`, and
-future inspection uses the saved JSON. The worker is not an answer archive.
+Live incumbent copying is available for CP-SAT. For every backend, `get` can
+copy an already completed primary or final answer that is still retained.
+A copy is a schedule to inspect or reuse as a hint, not a resumable search
+checkpoint. Passing its JSON to a later `run` starts a new search with that hint;
+it does not continue the previous search's internal state.
 
-## Check uniqueness
+`stop JOB` asks CP-SAT to return through normal validation and answer delivery.
+An attached `run` or `result` client saves the answer at its chosen destination.
+If no client is attached, stop and receive it in one command:
 
-`--uniqueness` asks ORCAS to look for another event schedule with the same utility
-after proving the optimum. The camera example returns optimal utility **26**
-and `Uniqueness: multiple` on all five backends. Its saved
-`solution.uniqueness.alternative_event_timeline` contains another checked
-schedule worth 26.
+```bash
+orcas-remote stop 5 -o build/roomba-final.json
+```
 
-The check fixes the proven utility and excludes the primary event/start
-assignment. It clears solver hints because that assignment is excluded;
-forwarding it has no demonstrated speed benefit.
+Without `-o`, `stop` leaves the outcome retained for `result JOB`. If there is no
+validated answer, no result file is fabricated. A completed optimum remains
+optimal when only its later uniqueness check is interrupted. `cancel` is the
+hard stop; use `stop` when the live CP-SAT answer matters.
 
-| Result | Meaning |
+## Queues, memory and priorities
+
+Higher nonnegative priorities run first; the default is 0. A strictly higher
+priority preempts the running job. Equal priority does not interrupt it; when
+selecting the next eligible job, original submission order breaks ties.
+Priority changes never release a manual hold. `resume` makes a held job eligible
+and reports whether it runs or is waiting behind another job.
+
+A manual pause remains held even if the worker would otherwise be idle. An
+automatically preempted job resumes when higher-priority work finishes, is
+paused, is cancelled or loses priority. Check `status` for the confirmed paused
+state. Active time excludes queued and paused time; elapsed time includes both.
+Last improvement uses that active clock too: ten seconds of search, an hour
+paused, and five more seconds of search means fifteen seconds since improvement.
+It freezes while paused and after the primary search finishes. This measures
+active elapsed seconds, not CPU seconds summed across solver threads.
+
+Pausing keeps the process and its internal search state in RAM. It does not
+free that memory. Queued jobs have no solver process until first selected.
+`workers` reports available system memory and current queue/load information;
+these are observations, not predicted solve speed or completion time. A worker
+missing from discovery did not reply within that discovery window; it is not
+proof that the machine has crashed.
+
+The worker defaults to a maximum of 16 retained jobs (`worker --max-jobs N`).
+Running, paused, queued and completed jobs awaiting delivery all count. This
+is a **job-count limit, not a RAM limit**. There is no automatic RAM-based
+admission rule or eviction of paused jobs. Large models can use several GiB
+each. Watch available memory and save/finish unwanted searches before exhausting
+it. The saved scheduler state is in memory, not durable across a worker restart.
+
+Remote solves and uniqueness checks have unlimited engine time because backend
+wall-clock limits can expire while their processes are paused. Stop or cancel
+remote work deliberately; local ORCAS time-limit options are unchanged.
+
+## Disconnects and answer delivery
+
+Ctrl-C in a client detaches without cancelling accepted work. `status --live`
+only observes; `get` only copies. Neither confirms delivery or removes a job.
+`result` attaches to the existing job, saves its completed answer, waits for any
+requested uniqueness check, then saves the final report and confirms delivery.
+The worker removes the delivered job. Attaching never releases a manual hold.
+An internal delivery receipt briefly lets other already-attached clients receive
+the same terminal outcome, including a stop before any answer was found. Receipts
+expire after two minutes without reads and are count-limited; they do not appear
+in the queue or provide a permanent result archive. Two clients saving the same
+answer to the same path are accepted; a different intervening edit is preserved.
+
+Live monitoring and attached answer delivery retry transient connection failures
+and display that progress is temporarily unavailable. They retain the exact job
+and worker-session identity. If a worker restarts and reuses job number 5, the
+old client does not follow the new job. Restarting the worker loses its in-memory
+queue and undelivered answers; files already saved on a client remain intact.
+
+Submission and control commands are not blindly retried after an uncertain
+reply. If a `run` acceptance reply is lost, check `list` before submitting again.
+For a timed-out pause/resume/priority request, inspect `status` before retrying.
+A timeout is not evidence that a solve failed.
+
+Explicit output files are atomically replaced. If a user edits an output while
+an attached client is waiting, ORCAS preserves the edit and leaves the answer
+available for retrieval to a different destination. Confirmation follows a
+successful final save. A failed save or disconnect before confirmation leaves
+the answer available. If saving succeeded but cleanup could not be confirmed,
+the client says so; the saved answer remains valid.
+
+If uniqueness fails or is cancelled after the primary schedule was completed,
+answer delivery saves that schedule and reports the actual failure or
+cancellation. A job with no answer leaves the destination untouched. Completed
+outcome delivery also removes failed/cancelled job records. The worker is a
+queue, not a permanent result archive.
+
+## Connections and limits
+
+`--server`, `--worker` and `--request-timeout` apply to an individual command.
+The request timeout defaults to five seconds per network operation; it does not
+limit a solve. Existing NATS authentication uses `NATS_TOKEN` or `NATS_CREDS`.
+Credentials-file authentication also needs the optional signing dependency:
+
+```bash
+.venv/bin/python -m pip install 'nats-py[nkeys]>=2.15,<3'
+```
+
+ORCAS uses the actual broker payload limit, including the Messenger envelope.
+Transfers are not split into chunks. A model can fit while its larger result
+does not. An oversized reply does not acknowledge or discard a retained answer;
+an oversized native output can prevent successful result capture. Increase the
+broker's configured limit before submitting workloads that need larger documents.
+
+| Symptom | Check |
 |---|---|
-| `unique` | ORCAS proved that no different event schedule attains the optimum. |
-| `multiple` | It found and checked a different schedule with the same optimum. |
-| `undetermined` | The analysis did not establish either conclusion. |
-| `not_checked` | The primary solve did not prove optimality, so uniqueness was not checked. |
-| `error` | The analysis failed; this does not invalidate the saved primary schedule. |
-
-The check can be paused with its job. An attached client saves the completed
-schedule even while uniqueness is paused, then waits for the requested report.
-`Uniqueness: pending` and `Uniqueness: unfinished` describe progress in the
-terminal; they are not uniqueness claims written into the JSON.
-The local executable accepts either `--uniqueness` for unlimited analysis or
-`--uniqueness-time-limit S` for a bounded check.
-
-For `multiple`, the existing Sonar command compares event schedules in aligned
-primary and alternative panels: shared starts are gray, primary-only starts
-orange, and alternative-only starts teal. The utility plot overlays both
-schedules and checks that their recomputed totals equal the saved optimum.
-The resource plot is explicitly primary-only. Other uniqueness outcomes keep
-the existing plots.
-
-## Queue, priorities and pause/resume
-
-Every accepted problem enters the worker's in-memory queue. Higher numeric
-priorities run first; `--priority` defaults to 0 and accepts nonnegative integers.
-When choosing the next job, equal priorities use original submission order.
-Only a strictly higher-priority eligible job preempts running work. The worker
-runs one solver at a time.
-
-Set the broker URL once in each client terminal to avoid repeating `--server`:
-
-```bash
-export ORCAS_NATS_SERVER=nats://dibbles.local:4222
-```
-
-To check preemption, start the larger route-planning example in one terminal:
-
-```bash
-mkdir -p build
-bin/wayfinder problems/roomba/weighted_obstacles.json > build/remote-route.json
-.venv/bin/python remote.py solve build/remote-route.json --priority 1 -o build/remote-route-answer.json
-```
-
-In a second client terminal:
-
-1. Run `list`, then `status JOB` for the route job's process ID once it is running.
-2. Run the camera `solve` command above with `--priority 10`. The route job pauses
-   while the camera job runs and returns optimal utility 26.
-3. Check the route job again: if unfinished, it resumes with the same process ID.
-4. Use `pause JOB` to hold it and `resume JOB` to release the hold, or `cancel JOB`
-   to stop it. The first terminal remains attached for its outcome.
-
-Use `.venv/bin/python remote.py` before each command. The camera example can
-finish too quickly to catch its running state in a separate status request.
-Priority changes execution order, not the problem's utility.
-
-A manually paused job stays held even when the worker would otherwise be idle.
-Pausing before it starts holds it without starting a process. Check `status`
-for `paused` to confirm that a running process has stopped. Status distinguishes
-manual holds from automatic preemption and reports active time separately from
-total elapsed time. Active time excludes time queued or paused.
-A preempted job remains eligible and resumes automatically when higher-priority
-work finishes, is paused, is cancelled, or loses priority.
-
-A waiting job has no solver process until first selected. Pausing an existing
-process keeps its internal search state in RAM; resume continues that search.
-Pausing does not create a saved candidate or checkpoint. Submitting an embedded
-solution starts a new search with that candidate.
-
-The worker retains at most 16 jobs by default (`--max-jobs` changes this).
-Queued, running, paused and terminal jobs awaiting delivery all count. Normal
-answer delivery frees the slot automatically. If full, retrieve completed
-outcomes or finish/cancel unwanted work and receive its outcome before starting
-more jobs. The limit bounds job count, not RAM usage. Paused processes retain
-memory, and one large problem can use more than several small ones. The worker
-does not discard paused search state to make room.
-
-## Session lifetime and retries
-
-The worker names jobs from the submitted filename plus an increasing number.
-For example, the first `camera_mission_example.echo` becomes
-`camera_mission_example-00001`. Simultaneous submissions cannot claim the same
-number. Numbers are never reused within a worker session, even after delivery
-cleanup. Five digits is the minimum padding; numbering does not wrap at 99999.
-
-If the acceptance reply is lost, run `list` before submitting again: the job
-may already be running. A new `solve` always creates a new job; `result` attaches
-to an existing one.
-
-Jobs and undelivered answers live in worker memory. Restarting the worker clears
-them and starts numbering again. Check `list` after a restart. The client detects
-a restart between lookup and action rather than applying a request to the new
-session. Stopping the worker loses unfinished searches and undelivered results;
-files already saved on the client remain available.
-
-## Connections and size limits
-
-Use `list` to check the worker without starting a problem:
-
-```bash
-.venv/bin/python remote.py list --server nats://dibbles.local:4222
-```
-
-| Message or symptom | Check |
-|---|---|
-| Cannot resolve `dibbles.local` | Use the broker's reachable LAN hostname or IP. |
-| Connection refused or connection timeout | Check the broker address, port and network. Client `127.0.0.1` means the client itself. |
-| Broker connects but worker does not reply | Confirm the ready message and matching worker `--name` and client `--worker`. |
-| Job capacity reached | Receive completed outcomes; finish/cancel unwanted work and receive its outcome. |
-| `worker_restarted` | The previous worker session is gone; deliberately start a new solve. |
-| Broker payload limit exceeded | The input, saved result, or encoded message is too large for the connection. This version does not split transfers. |
-
-`--request-timeout` defaults to five seconds per network operation. It does not
-limit the solve or cancel accepted work. ORCAS uses the actual NATS connection's
-payload limit, including the complete encoded Messenger envelope. There is no
-separate document-size option. An input fitting the limit does not guarantee its
-larger solved document will fit. An oversized encoded reply leaves the retained
-answer on the worker; a saved document exceeding the limit produces a job error
-instead of a deliverable answer.
-
-`ORCAS_NATS_SERVER` supplies the default broker URL. Existing authentication uses
-`NATS_TOKEN` or `NATS_CREDS`. Messenger's shared prefix is fixed to `agents`;
-there is no prefix option. Credentials-file authentication also needs the
-client's optional signing dependency:
-`.venv/bin/python -m pip install 'nats-py[nkeys]>=2.15,<3'`.
+| Hostname cannot resolve | Use the broker's reachable LAN hostname or IP. |
+| Connection refused or connection timeout | Broker address, port and network. |
+| Broker connects but worker does not reply | Worker ready message and exact registered name. |
+| Job capacity reached | Receive retained outcomes or finish/cancel unwanted jobs and receive their outcomes. |
+| Worker restarted | Previous session was lost; deliberately decide which jobs to run again. |
+| No best answer yet | Let the search continue, or provide a valid hint in a new run. |
 
 ## Run the integration checks
 
-With the remote dependencies and a `nats-server` executable available:
+With remote dependencies and a `nats-server` executable available:
 
 ```bash
 REQUIRE_NATS_SERVER=1 .venv/bin/python -m unittest discover -s tests -p 'test_remote*.py' -v
 ```
 
-These tests start their own isolated loopback broker and do not contact Dibbles.
-Set `NATS_SERVER_BIN` if its executable is not on PATH. Without the required flag,
-normal project tests skip broker integration when optional prerequisites are
-missing.
+The tests start isolated loopback brokers and do not contact Dibbles. Set
+`NATS_SERVER_BIN` if the executable is not on PATH. Without the required flag,
+normal project tests skip broker integration if prerequisites are unavailable.

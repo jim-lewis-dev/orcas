@@ -204,7 +204,7 @@ class InstallTests(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(marker.read_text(), "keep")
 
-    def test_fresh_python_environment_installs_plotting_and_remote_tools_together(self):
+    def test_fresh_python_environment_is_local_by_default(self):
         commands = []
         venv = self.root / ".venv"
         python = venv / "bin/python"
@@ -225,12 +225,12 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(commands[0], [sys.executable, "-m", "venv", venv])
         installs = [command for command in commands if command[1:4] == ["-m", "pip", "install"]]
         self.assertEqual(len(installs), 1)
-        self.assertEqual(installs[0][-4:], ["-r", self.root / "requirements.txt",
-                                         "-r", self.root / "requirements-remote.txt"])
+        self.assertEqual(installs[0][-2:], ["-r", self.root / "requirements.txt"])
+        self.assertNotIn(self.root / "requirements-remote.txt", installs[0])
         self.assertEqual(commands[-1][:2], [python, "-c"])
         self.assertIn("import matplotlib", commands[-1][2])
-        self.assertIn("from agent_messenger import AgentMessenger", commands[-1][2])
-        self.assertIn("from nats_transport import NatsTransport", commands[-1][2])
+        self.assertNotIn("agent_messenger", commands[-1][2])
+        self.assertNotIn("nats_transport", commands[-1][2])
         self.assertEqual(env["PATH"], str(venv / "bin") + os.pathsep + "/original/bin")
         self.assertEqual(env["MPLBACKEND"], "Agg")
 
@@ -241,22 +241,135 @@ class InstallTests(unittest.TestCase):
         python.write_text("existing interpreter")
         (venv / "pyvenv.cfg").write_text("existing environment")
         with patch.object(install, "run") as run:
-            actual_python, _env = install.ensure_python(self.root)
+            actual_python, _env = install.ensure_python(self.root, remote=True)
         self.assertEqual(actual_python, python)
         self.assertEqual(run.call_count, 2)
         self.assertTrue(all(call.args[0][0] == python for call in run.call_args_list))
+        self.assertEqual(run.call_args_list[0].args[0][-4:],
+                         ["-r", self.root / "requirements.txt", "-r", self.root / "requirements-remote.txt"])
+        self.assertIn("from agent_messenger import AgentMessenger", run.call_args_list[-1].args[0][2])
+        self.assertIn("from nats_transport import NatsTransport", run.call_args_list[-1].args[0][2])
         self.assertEqual(python.read_text(), "existing interpreter")
         self.assertEqual((venv / "pyvenv.cfg").read_text(), "existing environment")
 
     def test_source_preflight_requires_remote_files_before_installation(self):
         actual_is_file = Path.is_file
-        for name in ("requirements-remote.txt", "remote.py", "remote_worker.py"):
+        for name in ("requirements-remote.txt", "remote.py", "remote_worker.py", "remote_config.py"):
             with self.subTest(name=name), \
                     patch.object(Path, "is_file", autospec=True,
                                  side_effect=lambda path: path != install.ROOT / name and actual_is_file(path)):
                 with self.assertRaisesRegex(install.InstallError, "Missing required files") as error:
                     install.require_source_tree(install.ROOT)
                 self.assertIn(name, str(error.exception))
+
+    def installed_commands(self):
+        venv = self.root / ".venv"
+        (venv / "bin").mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = test\n")
+        (venv / "bin/python").symlink_to(sys.executable)
+        (self.root / "remote.py").write_text("import os, sys\nprint(os.getcwd(), *sys.argv[1:])\n")
+        native = self.root / "bin/orcas"
+        native.parent.mkdir()
+        native.write_text("#!/bin/sh\nexit 0\n")
+        native.chmod(0o755)
+
+    def test_remote_only_installs_links_and_selects_worker_without_native_build(self):
+        import remote_config
+
+        self.installed_commands()
+        home = self.root / "home"
+        home.mkdir()
+        environment = {"HOME": str(home), "PATH": os.defpath}
+        args = ["--remote-only", "--install-command", "--remote-server", "nats://dibbles:4222",
+                "--remote-worker", "worker-1"]
+        with patch.dict(os.environ, environment, clear=True), patch.object(install, "ROOT", self.root), \
+                patch.object(install, "check_platform"), patch.object(install, "build_resources") as build, \
+                patch.object(install, "run") as run, \
+                patch("builtins.input", side_effect=AssertionError("interactive prompt")):
+            self.assertEqual(install.main(args), 0)
+            self.assertEqual(install.main(["--remote-only", "--install-command"]), 0)
+            build.assert_not_called()
+            self.assertEqual(run.call_count, 4)
+            installs = [call.args[0] for call in run.call_args_list
+                        if call.args[0][1:4] == ["-m", "pip", "install"]]
+            self.assertEqual(len(installs), 2)
+            self.assertTrue(all(command[-2:] == ["-r", self.root / "requirements-remote.txt"]
+                                for command in installs))
+            self.assertEqual(remote_config.resolve_remote(), ("nats://dibbles:4222", "worker-1"))
+            command = home / ".local/bin/orcas-remote"
+            self.assertEqual(command.resolve(), self.root / ".venv/bin/orcas-remote")
+            self.assertEqual((command.parent / "orcas").resolve(), self.root / "bin/orcas")
+            result = subprocess.run([str(command), "status", "two words"], cwd=home,
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.strip(), f"{home} status two words")
+
+    def test_occupied_link_does_not_create_the_other_link(self):
+        self.installed_commands()
+        home = self.root / "home"
+        local = home / ".local/bin"
+        local.mkdir(parents=True)
+        other = local / "orcas-remote"
+        other.write_text("owned by another project\n")
+        with patch.dict(os.environ, {"HOME": str(home)}, clear=True):
+            launcher = install.install_remote_launcher(self.root)
+            with self.assertRaisesRegex(install.InstallError, "Another command already exists"):
+                install.install_command_links(self.root, launcher)
+            self.assertEqual(other.read_text(), "owned by another project\n")
+            self.assertFalse((local / "orcas").is_symlink())
+            launcher.write_text("existing custom launcher")
+            with self.assertRaisesRegex(install.InstallError, "Another command already exists"):
+                install.install_remote_launcher(self.root)
+            self.assertEqual(launcher.read_text(), "existing custom launcher")
+
+    def test_local_command_link_leaves_remote_commands_untouched(self):
+        self.installed_commands()
+        home = self.root / "home"
+        local = home / ".local/bin"
+        local.mkdir(parents=True)
+        remote = local / "orcas-remote"
+        remote.write_text("another remote installation\n")
+        with patch.dict(os.environ, {"HOME": str(home)}, clear=True):
+            install.install_command_links(self.root)
+        self.assertEqual((local / "orcas").resolve(), self.root / "bin/orcas")
+        self.assertEqual(remote.read_text(), "another remote installation\n")
+        self.assertFalse((self.root / ".venv/bin/orcas-remote").exists())
+
+    def test_remote_only_requires_an_installed_native_project_before_pip(self):
+        with patch.object(install, "ROOT", self.root), patch.object(install, "check_platform"), \
+                patch.object(install, "run") as run:
+            self.assertEqual(install.main(["--remote-only"]), 1)
+        run.assert_not_called()
+
+    def test_remote_configuration_requires_explicit_remote_installation(self):
+        for args in (["--remote-server", "nats://dibbles:4222"], ["--remote-worker", "worker-1"]):
+            with self.subTest(args=args), patch.object(install, "check_platform") as check, \
+                    self.assertRaises(SystemExit) as failure:
+                install.main(args)
+            self.assertEqual(failure.exception.code, 2)
+            check.assert_not_called()
+
+    def test_full_install_prompt_is_optional_only_on_first_interactive_install(self):
+        import remote_config
+        from argparse import Namespace
+
+        self.installed_commands()
+        home = self.root / "home"
+        home.mkdir()
+        args = Namespace(remote_server=None, remote_worker=None, remote_only=False, install_command=False)
+        with patch.dict(os.environ, {"HOME": str(home)}, clear=True), \
+                patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True):
+            with patch("builtins.input", side_effect=["y", "nats://example:4222", "worker-2", "n"]) as ask:
+                install.setup_remote(self.root, args, first_install=True)
+                self.assertEqual(ask.call_count, 4)
+            self.assertEqual(remote_config.resolve_remote(), ("nats://example:4222", "worker-2"))
+            with patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
+                install.setup_remote(self.root, args, first_install=False)
+                with patch.dict(os.environ, {"CI": "1"}):
+                    install.setup_remote(self.root, args, first_install=True)
+                with patch("sys.stdin.isatty", return_value=False):
+                    install.setup_remote(self.root, args, first_install=True)
+            self.assertFalse((home / ".local/bin/orcas").exists())
+            self.assertEqual(remote_config.resolve_remote(), ("nats://example:4222", "worker-2"))
 
     def test_failure_is_nonzero_and_never_reports_ready(self):
         with patch.object(install, "check_platform", side_effect=install.InstallError("stop")), \
@@ -361,16 +474,24 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(install.default_jobs(), 1)
 
     def test_explicit_jobs_override_and_log_are_passed_through(self):
-        for argv, expected, verbose in (([], 5, False), (["--jobs", "7", "--verbose"], 7, True)):
+        for argv, expected, verbose in (([], 5, False), (["--jobs", "7", "--verbose"], 7, True),
+                                         (["--remote"], 5, False)):
             with self.subTest(argv=argv), \
                     patch.object(install, "ROOT", self.root), \
                     patch.object(install, "check_platform"), \
                     patch.object(install, "build_resources", return_value=(8, 16 * install.GIB)), \
                     patch.object(install, "ensure_prerequisites"), \
-                    patch.object(install, "ensure_python", return_value=(Path("python"), self.env)), \
+                    patch.object(install, "ensure_python", return_value=(Path("python"), self.env)) as python, \
                     patch.object(install, "ensure_native") as native, \
-                    patch.object(install, "build_and_check") as build:
+                    patch.object(install, "build_and_check") as build, \
+                    patch.object(install, "setup_remote") as remote_setup, \
+                    patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
                 self.assertEqual(install.main(argv), 0)
+            python.assert_called_once_with(remote="--remote" in argv)
+            if "--remote" in argv:
+                remote_setup.assert_called_once()
+            else:
+                remote_setup.assert_not_called()
             log = self.root / "build/install.log"
             native.assert_called_once_with(expected, self.env, log_path=log, verbose=verbose)
             build.assert_called_once_with(expected, Path("python"), self.env, log_path=log)

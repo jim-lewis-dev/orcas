@@ -12,12 +12,21 @@ import time
 import unittest
 from unittest import mock
 
-from remote_worker import LOG_LIMIT, SolveWorker
+from remote_worker import COPY_RETENTION_SECONDS, LOG_LIMIT, SolveWorker, _Job, _live_progress
 
 
 FAKE = '''#!/usr/bin/env python3
 import json, os, signal, sys, time
 from pathlib import Path
+if sys.argv[1] == "--export-incumbent":
+    original, candidate, output = map(Path, sys.argv[2:])
+    problem = json.loads(original.read_text())
+    if "export_start" in problem:
+        Path(problem["export_start"]).touch()
+        while not Path(problem["export_release"]).exists():
+            time.sleep(0.01)
+    output.write_bytes(candidate.read_bytes())
+    sys.exit(0)
 path = Path(sys.argv[1])
 raw = path.read_text()
 problem = json.loads(raw)
@@ -47,7 +56,7 @@ if mode == "cooperative":
     stop = Path(sys.argv[sys.argv.index("--stop-file") + 1])
     progress.write_text(json.dumps({"objective": None if problem.get("no_answer") else 21,
                                    "best_bound": 35,
-                                   "last_improvement_at": None if problem.get("no_answer") else time.time() - 30}))
+                                   "last_improvement_monotonic": None if problem.get("no_answer") else time.monotonic()}))
     while not stop.exists():
         time.sleep(0.005)
     if problem.get("no_answer"):
@@ -235,9 +244,115 @@ class RemoteWorkerTests(unittest.TestCase):
         options = dict(zip(args[::2], args[1::2]))
         self.assertTrue(options.pop("--progress-file"))
         self.assertTrue(options.pop("--stop-file"))
+        self.assertEqual(options.pop("--incumbent-file"), "incumbent.json")
         self.assertEqual(options, {"--backend": "cp_sat", "--time-limit": "0"})
         self.assertEqual(json.loads(result["problem_json"])["solution"]["status"], "optimal")
         self.assertEqual(self.worker.handle({"op": "ping"})["active_job"], None)
+
+    def snapshot(self, job_id="test", token="copy", timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            reply = self.request("snapshot", job_id, request_id=token)
+            if reply.get("snapshot_state") != "pending":
+                return reply
+            time.sleep(0.01)
+        self.fail("Snapshot validation timed out")
+
+    def snapshot_fixture(self, job_id, **solution):
+        job = self.worker._jobs[job_id]
+        document = json.loads(job.original)
+        document["solution"] = {
+            "backend": "cp_sat", "objective": 0, "status": "feasible",
+            "event_timeline": {"simulation_duration": 2, "starts": [[], [], []]},
+            "resource_timeline": {"simulation_duration": 2, "levels": {}}, **solution,
+        }
+        candidate = Path(job.folder.name) / "incumbent.json"
+        candidate.write_text(json.dumps(document))
+        return candidate
+
+    def test_paused_job_snapshot_preserves_search_and_delivers_after_terminal_ack(self):
+        release = self.folder / "finish-job"
+        heartbeat = self.folder / "heartbeat"
+        export_start, export_release = self.folder / "export-start", self.folder / "export-release"
+        self.submit("gated", heartbeat=str(heartbeat), release=str(release),
+                    export_start=str(export_start), export_release=str(export_release))
+        try:
+            self.wait_file(heartbeat)
+            self.assertTrue(self.request("pause")["ok"])
+            paused = self.wait_state("paused")
+            self.assertEqual(self.snapshot()["error"], "snapshot_unavailable")
+            sidecar = self.snapshot_fixture("test")
+            self.assertEqual(self.request("snapshot", request_id="copy")["snapshot_state"], "pending")
+            self.wait_file(export_start)
+            self.assertEqual(self.state()["pid"], paused["pid"])
+            self.assertTrue(self.state()["held"])
+            self.assertEqual(self.request("snapshot", "other", request_id="copy")["error"], "conflict")
+            sidecar.unlink()
+            self.assertTrue(self.request("resume")["ok"])
+            release.touch()
+            self.assertEqual(self.done()["job"]["state"], "succeeded")
+            self.assertTrue(self.request("ack")["ok"])
+        finally:
+            export_release.touch()
+        copy = self.snapshot()
+        self.assertEqual(copy["snapshot_state"], "ready")
+        self.assertEqual(json.loads(copy["problem_json"])["solution"]["objective"], 0)
+        self.assertTrue(self.request("status")["ok"])
+        self.assertEqual(self.worker.handle({"op": "ping"})["retained_jobs"], 0)
+        self.assertEqual(self.snapshot(), copy)
+
+    def test_snapshot_validates_candidate_and_enforces_payload_size(self):
+        self.gated("test")
+        self.wait_file(self.folder / "test-heartbeat")
+        self.snapshot_fixture("test", best_bound=-1)
+        self.assertEqual(self.snapshot()["error"], "snapshot_failed")
+        candidate = self.snapshot_fixture("test")
+        doc = json.loads(candidate.read_text())
+        doc["changed_requirement"] = True
+        candidate.write_text(json.dumps(doc))
+        self.assertIn("requirements", self.snapshot(token="different")["message"])
+        self.snapshot_fixture("test", padding="x" * 2000)
+        self.worker.max_payload = 1024
+        self.assertEqual(self.snapshot(token="bigger")["error"], "reply_too_large")
+        self.assertEqual(self.state()["state"], "running")
+
+    def test_shutdown_terminates_independent_snapshot_helper(self):
+        release = self.folder / "release-solver"
+        heartbeat = self.folder / "heartbeat"
+        export_start, export_release = self.folder / "export", self.folder / "finish-export"
+        self.submit("gated", heartbeat=str(heartbeat), release=str(release),
+                    export_start=str(export_start), export_release=str(export_release))
+        self.wait_file(heartbeat)
+        self.snapshot_fixture("test")
+        self.assertEqual(self.request("snapshot", request_id="copy")["snapshot_state"], "pending")
+        self.wait_file(export_start)
+        helper = self.worker._export_child
+        self.worker.close()
+        self.assertIsNotNone(helper.poll())
+
+    def test_all_backend_completed_copies_do_not_ack(self):
+        for backend in ("cp_sat", "cbc", "glpk", "scip", "highs"):
+            with self.subTest(backend=backend):
+                self.submit(job_id=backend, settings={"backend": backend})
+                result = self.done(backend)
+                self.assertEqual(self.snapshot(backend, backend)["problem_json"], result["problem_json"])
+                self.assertEqual(self.state(backend)["state"], "succeeded")
+
+    def test_worker_reports_distinct_queue_counts_and_hardware(self):
+        first, _ = self.gated("first")
+        self.wait_file(first)
+        fast, _ = self.gated("fast", priority=3)
+        self.wait_file(fast)
+        self.wait_state("paused", "first")
+        self.submit("gated", job_id="waiting")
+        self.submit("gated", job_id="held")
+        self.assertTrue(self.request("pause", "held")["ok"])
+        info = self.worker.handle({"op": "ping"})
+        self.assertIs(info["snapshot"], True)
+        self.assertEqual(info["retained_jobs"], 4)
+        self.assertEqual(info["job_counts"], {"running": 1, "queued": 1, "paused": 1, "held": 1})
+        self.assertGreater(info["hardware"]["logical_cpus"], 0)
+        self.assertTrue(info["hardware"]["hostname"])
 
     def wait_score(self, job_id="test", score=21):
         deadline = time.monotonic() + 5
@@ -253,7 +368,8 @@ class RemoteWorkerTests(unittest.TestCase):
         self.submit("cooperative")
         job = self.wait_score()
         self.assertEqual(job["best_bound"], 35)
-        self.assertGreaterEqual(job["seconds_since_improvement"], 29)
+        self.assertGreaterEqual(job["seconds_since_improvement"], 0)
+        self.assertLessEqual(job["seconds_since_improvement"], job["active_seconds"])
         self.assertFalse(job["primary_available"])
         self.assertNotIn("problem_json", self.request("result"))
         self.assertTrue(self.request("stop")["ok"])
@@ -263,6 +379,80 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual((saved["status"], saved["objective"], saved["best_bound"]), ("feasible", 21, 35))
         self.assertTrue(self.request("stop")["ok"])
         self.assertEqual(self.request("result")["problem_json"], reply["problem_json"])
+
+    def test_improvement_age_excludes_manual_pause_and_preemption_and_freezes_at_finish(self):
+        self.submit("cooperative")
+        self.wait_score()
+        time.sleep(0.08)
+        self.assertTrue(self.request("pause")["ok"])
+        held = self.wait_state("paused")
+        age = held["seconds_since_improvement"]
+        time.sleep(0.12)
+        self.assertEqual(self.state()["seconds_since_improvement"], age)
+        self.assertTrue(self.request("resume")["ok"])
+        self.wait_state("running")
+        time.sleep(0.08)
+        self.assertGreater(self.state()["seconds_since_improvement"], age + 0.04)
+        heartbeat, release = self.gated("urgent", priority=10)
+        self.wait_file(heartbeat)
+        preempted = self.wait_state("paused")
+        self.assertFalse(preempted["held"])
+        age = preempted["seconds_since_improvement"]
+        time.sleep(0.12)
+        self.assertEqual(self.state()["seconds_since_improvement"], age)
+        release.touch()
+        self.done("urgent")
+        self.wait_state("running")
+        time.sleep(0.08)
+        self.assertTrue(self.request("stop")["ok"])
+        final = self.done()["job"]
+        self.assertGreater(final["seconds_since_improvement"], age + 0.04)
+        self.assertLessEqual(final["seconds_since_improvement"], final["active_seconds"])
+        time.sleep(0.12)
+        self.assertEqual(self.state()["seconds_since_improvement"], final["seconds_since_improvement"])
+
+    def test_improvement_age_does_not_include_initial_queue_wait(self):
+        heartbeat, release = self.gated("first", priority=10)
+        self.wait_file(heartbeat)
+        self.submit("cooperative")
+        queued = self.wait_state("queued")
+        self.assertNotIn("seconds_since_improvement", queued)
+        time.sleep(0.12)
+        release.touch()
+        self.done("first")
+        running = self.wait_score()
+        self.assertGreater(running["elapsed_seconds"], running["active_seconds"] + 0.1)
+        self.assertLessEqual(running["seconds_since_improvement"], running["active_seconds"])
+
+    def test_delayed_zero_progress_maps_across_multiple_active_periods_without_wall_clock(self):
+        job = _Job("clock", "fingerprint", {"backend": "cp_sat"}, "{}", 0, 1, "clock.json", "clock-00001")
+        with tempfile.TemporaryDirectory(dir=self.folder) as folder:
+            job.folder = type("Folder", (), {"name": folder})()
+            progress = Path(folder) / "progress.json"
+            job.active_periods = [[100.0, 110.0, 0.0], [200.0, 204.0, 10.0], [300.0, None, 14.0]]
+            job.active_seconds = 14.0
+            job.active_since = 300.0
+            progress.write_text(json.dumps({"objective": 0, "best_bound": 100,
+                                            "last_improvement_monotonic": 105.0}))
+            with mock.patch("remote_worker.time.time", side_effect=AssertionError("wall clock used")), \
+                    mock.patch("remote_worker.time.monotonic", return_value=306.0):
+                values = _live_progress(job)
+            self.assertEqual(values["best_score"], 0)
+            self.assertEqual(values["seconds_since_improvement"], 15.0)
+            job.active_periods[-1][1] = 310.0
+            job.active_seconds = 24.0
+            job.active_since = None
+            self.assertEqual(_live_progress(job, now=1000)["seconds_since_improvement"], 19.0)
+            # A publication can first be observed after the process paused.
+            progress.write_text(json.dumps({"objective": 1, "best_bound": 50,
+                                            "last_improvement_monotonic": 302.0}))
+            self.assertEqual(_live_progress(job, now=2000)["seconds_since_improvement"], 8.0)
+            self.assertEqual(_live_progress(job, now=9000)["seconds_since_improvement"], 8.0)
+            # Primary search has ended; later uniqueness work cannot age its last improvement.
+            job.progress_active_end = 24.0
+            job.active_periods.append([10000.0, None, 24.0])
+            job.active_since = 10000.0
+            self.assertEqual(_live_progress(job, now=11000)["seconds_since_improvement"], 8.0)
 
     def test_keep_best_before_first_incumbent_does_not_return_the_input(self):
         self.submit("cooperative", no_answer=True, solution={"status": "optimal", "objective": 999})
@@ -379,6 +569,8 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(early["job"]["state"], "running")
         self.assertEqual(early["job"]["phase"], "uniqueness")
         self.assertTrue(early["job"]["primary_available"])
+        self.assertEqual(self.snapshot()["problem_json"], early["problem_json"])
+        self.assertEqual(self.state()["phase"], "uniqueness")
         self.assertEqual(early["job"]["objective"], 26)
         self.assertEqual(early["job"]["outcome"], "optimal")
         self.assertNotIn("uniqueness", early["job"])
@@ -634,7 +826,8 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertNotIn("problem_json", result)
         self.assertEqual(self.submit(job_id="next")["error"], "capacity")
         self.assertTrue(self.request("ack")["ok"])
-        self.assertEqual(self.request("status")["error"], "unknown_job")
+        self.assertTrue(self.request("status")["ok"])
+        self.assertEqual(self.worker.handle({"op": "ping"})["retained_jobs"], 0)
         self.assertTrue(self.submit(job_id="next")["ok"])
         self.assertEqual(self.done("next")["job"]["state"], "succeeded")
 
@@ -649,12 +842,77 @@ class RemoteWorkerTests(unittest.TestCase):
         reply = self.request("ack")
         self.assertEqual(reply, {"ok": True, "instance": self.worker.instance, "acknowledged": "test"})
         self.assertEqual(self.request("ack"), reply)
-        self.assertEqual(self.request("result")["error"], "unknown_job")
+        self.assertEqual(self.request("result")["problem_json"], final["problem_json"])
         second = self.submit(job_id="next")["job"]
         self.assertEqual(second["number"], first["number"] + 1)
         self.assertNotEqual(second["name"], first["name"])
         self.assertEqual(self.request("ack"), reply)
         self.assertEqual(self.done("next")["job"]["state"], "succeeded")
+
+    def test_delivery_receipt_supports_existing_observers_only(self):
+        original = self.submit()["job"]
+        final = self.done()
+        self.assertTrue(self.request("ack")["ok"])
+        self.assertEqual(self.request("result"), final)
+        self.assertEqual(self.request("status")["job"]["state"], "succeeded")
+        # A get client may resolve the name before another client acknowledges
+        # delivery, then send its first exact-ID copy request afterward.
+        copied = self.snapshot(token="resolved-before-ack")
+        self.assertEqual(copied["snapshot_state"], "ready")
+        self.assertEqual(copied["problem_json"], final["problem_json"])
+        self.assertEqual(self.worker.handle({"op": "list", "instance": self.worker.instance})["jobs"], [])
+        for selector in (str(original["number"]), f"{original['number']:05d}", original["name"]):
+            for op in ("status", "result"):
+                reply = self.worker.handle({"op": op, "instance": self.worker.instance, "job": selector})
+                self.assertEqual(reply["error"], "unknown_job")
+        for op in ("pause", "resume", "stop", "cancel"):
+            self.assertEqual(self.request(op)["error"], "unknown_job")
+        self.assertEqual(self.submit()["error"], "conflict")
+        self.assertEqual(self.worker.handle({"op": "ping"})["retained_jobs"], 0)
+
+    def test_no_answer_delivery_receipt_preserves_the_actual_terminal_outcome(self):
+        self.submit("cooperative", no_answer=True)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.state().get("best_bound") != 35:
+            time.sleep(0.01)
+        self.assertTrue(self.request("stop")["ok"])
+        final = self.done()
+        self.assertEqual(final["job"]["state"], "failed")
+        self.assertEqual(final["job"]["outcome"], "unknown")
+        self.assertIn("Stopped before a feasible schedule", final["job"]["message"])
+        self.assertTrue(self.request("ack")["ok"])
+        self.assertEqual(self.request("result"), final)
+        self.assertNotIn("problem_json", self.request("result"))
+        self.assertTrue(self.request("ack")["ok"])
+
+    def test_delivery_receipt_expires_after_two_minutes_without_reads(self):
+        self.submit()
+        final = self.done()
+        self.assertTrue(self.request("ack")["ok"])
+        now = time.monotonic()
+        # Hold the scheduler lock while advancing the receipt clock so active
+        # subprocess scheduling never observes this controlled test time.
+        with self.worker._condition:
+            with mock.patch("remote_worker.time.monotonic", return_value=now + COPY_RETENTION_SECONDS - 1):
+                self.assertEqual(self.request("result"), final)
+            with mock.patch("remote_worker.time.monotonic", return_value=now + COPY_RETENTION_SECONDS + 1):
+                self.assertEqual(self.request("result"), final)
+            with mock.patch("remote_worker.time.monotonic", return_value=now + 2 * COPY_RETENTION_SECONDS + 2):
+                self.assertEqual(self.request("status")["error"], "unknown_job")
+        self.assertTrue(self.request("ack")["ok"])
+
+    def test_delivery_receipts_have_a_bounded_count_and_do_not_fill_the_queue(self):
+        self.worker.close()
+        self.worker = SolveWorker(self.executable, max_jobs=1)
+        self.addCleanup(self.worker.close)
+        for number in range(17):
+            job_id = f"job-{number}"
+            self.assertTrue(self.submit(job_id=job_id)["ok"])
+            self.assertEqual(self.done(job_id)["job"]["state"], "succeeded")
+            self.assertTrue(self.request("ack", job_id)["ok"])
+            self.assertEqual(self.worker.handle({"op": "ping"})["retained_jobs"], 0)
+        self.assertEqual(self.request("result", "job-0")["error"], "unknown_job")
+        self.assertEqual(self.request("result", "job-16")["job"]["state"], "succeeded")
 
     def test_ack_requires_exact_identity_and_matching_worker(self):
         self.submit()
@@ -692,7 +950,8 @@ class RemoteWorkerTests(unittest.TestCase):
         for job_id in ("failed", "cancelled"):
             self.assertNotIn("problem_json", self.request("result", job_id))
             self.assertTrue(self.request("ack", job_id)["ok"])
-            self.assertEqual(self.request("result", job_id)["error"], "unknown_job")
+            self.assertEqual(self.request("result", job_id)["job"]["state"], job_id)
+            self.assertNotIn("problem_json", self.request("result", job_id))
             self.assertTrue(self.request("ack", job_id)["ok"])
 
     def test_oversized_final_keeps_the_deliverable_completed_answer(self):

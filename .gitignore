@@ -17,6 +17,7 @@
 __pycache__/
 .pytest_cache/
 /.venv/
+*.result.json
 
 # Local maintenance helpers stay available without being published.
 /update.py

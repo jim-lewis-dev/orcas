@@ -64,15 +64,13 @@ run is not guaranteed to prove optimality.
 
 ## Run it remotely
 
-With a worker and broker configured as described in the
-[remote execution guide](../../docs/remote_execution.md), replace
-`BROKER_HOST` with your broker's address:
+With the worker, broker, and client defaults configured as described in the
+[remote execution guide](../../docs/remote_execution.md):
 
 ```bash
 mkdir -p build
 bin/wayfinder problems/roomba/coverage_furniture.json > build/roomba_furniture.json
-.venv/bin/python remote.py solve build/roomba_furniture.json \
-  --server nats://BROKER_HOST:4222 --threads 8 \
+orcas-remote run build/roomba_furniture.json --threads 8 \
   -o build/roomba_furniture_remote.json
 .venv/bin/python problems/maze/maze_viewer.py build/roomba_furniture_remote.json --grid
 ```

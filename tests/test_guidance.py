@@ -77,7 +77,7 @@ class GuidanceTests(unittest.TestCase):
         self.assertEqual(saved["solution"]["uniqueness"]["status"], "multiple")
         stats = json.loads(progress.read_text())
         self.assertEqual((stats["objective"], stats["best_bound"]), (3, 3))
-        self.assertGreater(stats["last_improvement_at"], 0)
+        self.assertGreater(stats["last_improvement_monotonic"], 0)
 
     def test_requested_stop_recovers_validated_seed_without_inventing_a_bound(self):
         progress, stop = self.folder / "progress", self.folder / "stop"

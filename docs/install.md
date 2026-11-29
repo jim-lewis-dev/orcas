@@ -41,7 +41,8 @@ uses the same installer.
 The installer performs five stages:
 
 1. Install missing Ubuntu build tools and Python/Tk prerequisites.
-2. Create `.venv` and install plotting and remote-messaging dependencies.
+2. Create `.venv` and install plotting dependencies. Remote messaging is added only
+   when requested with `--remote`.
 3. Reuse a compatible OR-Tools 9.14 build, or build its pinned source with
    CP-SAT, CBC, HiGHS, GLPK and SCIP enabled.
 4. Build ORCAS, Echo and Wayfinder, then run the project tests.
@@ -49,24 +50,90 @@ The installer performs five stages:
 
 Python imports are checked before the native build. The installer reports
 success only after the tests and demonstration pass. Its tests render plots
-without a desktop; the remote integration tests also need a `nats-server`
-executable and otherwise report a skip. See the
+without a desktop; the remote integration tests require the optional messaging
+dependencies and a `nats-server` executable, and otherwise report a skip. See the
 [remote integration instructions](remote_execution.md#run-the-integration-checks)
 to require those checks. The [CI workflow](../.github/workflows/test.yml) uses
-Ubuntu 24.04 and requires the broker tests on each run; cached native dependencies
+Ubuntu 24.04, installs with `--remote`, and requires the broker tests on each run; cached native dependencies
 do not skip the project tests.
 
 | Location | Contents |
 |---|---|
 | `bin/` | ORCAS, Echo and Wayfinder executables |
-| `.venv/` | Project Python packages, including Sonar and Agent Messenger dependencies |
+| `.venv/` | Project Python packages; remote dependencies and launcher when requested |
 | `third_party/or-tools/` | Downloaded OR-Tools source and native build |
 | `build/` | ORCAS build files, tests, install log and generated example results |
 
 The installer leaves example source files intact. It does not change shell
 profiles or PATH, install global Python packages, start services, or install a
 NATS broker. System prerequisites installed by apt remain system-managed.
-For remote solving, use an existing reachable NATS server.
+For remote solving, use an existing reachable NATS server and install the optional
+remote support described below. A plain local install does not install messaging
+packages, create a remote launcher, or ask for a broker address.
+
+## Commands and remote defaults
+
+To install a user-local command link for local solving:
+
+```bash
+./install.py --install-command
+```
+
+This links `~/.local/bin/orcas` to the native solver. To include remote support
+and both command links in a full installation:
+
+```bash
+./install.py --remote --install-command
+```
+
+Remote support installs Agent Messenger and its NATS dependencies and creates
+`.venv/bin/orcas-remote`. With `--install-command`, both `orcas` and `orcas-remote`
+are linked in `~/.local/bin`. All requested destinations are checked before links
+are created; unrelated files and links are never replaced. A local-only rerun
+leaves already installed remote packages, settings and commands in place.
+
+Keep the project tree in place because the commands use that installation.
+The installer reports if `~/.local/bin` is missing from PATH; it does not edit
+shell profiles. Without command links, use `bin/orcas` and, after enabling remote
+support, `.venv/bin/orcas-remote` from the project directory.
+
+A first interactive installation with `--remote` can offer optional remote
+defaults and command links. Local-only installation never asks broker questions.
+Existing installations, noninteractive runs, CI and explicit setup options do
+not prompt.
+
+Save the client's broker address and default worker once:
+
+```bash
+.venv/bin/orcas-remote config --server nats://BROKER_HOST:4222 --worker orcas-dibbles
+```
+
+Replace `BROKER_HOST` with the broker's reachable address. Later commands can
+omit both options, or override either one with `--server` or `--worker`.
+`orcas-remote config` displays the effective defaults. Explicit options take
+precedence over `ORCAS_NATS_SERVER` and `ORCAS_WORKER`, which take precedence
+over saved settings. Settings are stored in
+`$XDG_CONFIG_HOME/orcas/remote.json`, or `~/.config/orcas/remote.json` when that
+variable is unset. NATS authentication continues to use `NATS_TOKEN` or
+`NATS_CREDS`; do not put credentials in project files.
+
+For an existing local installation, add or update remote dependencies, configure
+the launcher and command links, and save defaults without repeating the native build:
+
+```bash
+./install.py --remote-only --install-command \
+  --remote-server nats://BROKER_HOST:4222 --remote-worker orcas-dibbles
+```
+
+`--remote-server` and `--remote-worker` require `--remote` or `--remote-only`.
+`--remote-only` requires an already installed native ORCAS project; it is an
+add-on installation, not a separate lightweight client package.
+
+A worker's registration name is selected separately with
+`orcas-remote worker --name NAME`. Saving a default worker on a client does not
+start a worker or change another computer's name. Each worker has its own queue;
+all clients and workers should use the same ORCAS version. Follow the
+[remote guide](remote_execution.md) to start workers, inspect them, and run jobs.
 
 ## Check the result
 
@@ -115,8 +182,8 @@ make -j2 test PYTHON=.venv/bin/python
 
 Pull published updates in a clean checkout with `git pull --ff-only`.
 After updates that change dependencies or installation requirements, rerun
-`./install.py`. It checks the installed environment and reuses compatible
-native dependencies. Do not delete the project to update it.
+`./install.py`, including `--remote` if remote support is enabled. It checks the
+selected dependencies and reuses compatible native dependencies. Do not delete the project to update it.
 
 Echo and Wayfinder can be built independently of OR-Tools:
 
@@ -139,8 +206,9 @@ cd "$HOME/projects/orcas" &&
 The archive contains an `orcas/` directory and preserves executable permissions.
 Extract the whole archive: `install.py` builds the ORCAS files beside it and
 downloads dependencies, not missing ORCAS source files. Extracting over an
-existing installation replaces matching source files; preserve local edits
-first.
+existing installation replaces matching source files but does not remove
+files retired from an older release. Preserve local edits first and follow any
+release-specific removal instructions when updating an archive installation.
 
 A source-archive installation has no Git history. To move to a clone later,
 keep authored models and wanted results, clone into a new directory, and copy
@@ -219,6 +287,10 @@ measurement of peak compiler memory use.
 | `./install.py --jobs 4` | Choose compile parallelism explicitly |
 | `./install.py --verbose` | Also display complete native build output in the terminal |
 | `./install.py --no-system-packages` | Skip apt/sudo when prerequisites are already provided |
+| `./install.py --install-command` | Install the user-local `orcas` command link |
+| `./install.py --remote --install-command` | Include remote support and both command links |
+| `./install.py --remote --remote-server URL --remote-worker NAME` | Include remote support and save client defaults |
+| `./install.py --remote-only` | Add or update remote support in an installed project without a native rebuild |
 
 Compile parallelism does not change solver thread settings. The Ubuntu package
 list is `build-essential git cmake pkg-config patch python3-venv python3-tk
@@ -249,9 +321,12 @@ including results stored there. The Python environment and downloaded OR-Tools
 tree can be removed separately to reclaim their space.
 
 To remove ORCAS completely, preserve wanted models/results and remove its
-project directory. No service or shell configuration needs undoing. Apt
-prerequisites remain available to other software, and Ubuntu manages its own
-package caches. Python and Matplotlib may also create normal user cache files.
+project directory. If you installed the optional command links, remove those
+links from `~/.local/bin` as well. Saved remote defaults can be removed from
+`$XDG_CONFIG_HOME/orcas/remote.json` or `~/.config/orcas/remote.json`. ORCAS does
+not install a service or change shell profiles. Apt prerequisites remain
+available to other software, and Ubuntu manages its own package caches. Python
+and Matplotlib may also create normal user cache files.
 
 ## Dependency identity
 

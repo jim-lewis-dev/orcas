@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -9,7 +10,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +28,7 @@ UNIQUENESS = {"unique", "multiple", "undetermined", "not_checked", "error"}
 LOG_LIMIT = 8192
 PRIMARY_POLL_SECONDS = 0.1
 INT_MAX = 2147483647
+COPY_RETENTION_SECONDS = 120
 
 
 class _RequestError(Exception):
@@ -48,6 +53,10 @@ class _Job:
     elapsed_seconds: float | None = None
     active_seconds: float = 0.0
     active_since: float | None = None
+    active_periods: list = field(default_factory=list)
+    progress_objective: int | None = None
+    improvement_active_seconds: float | None = None
+    progress_active_end: float | None = None
     process: subprocess.Popen | None = None
     ready: bool = False
     stop_requested: bool = False
@@ -72,6 +81,32 @@ class _Job:
     best_bound: int | float | None = None
     uniqueness: str | None = None
     message: str | None = None
+
+
+@dataclass
+class _SnapshotCopy:
+    job: dict
+    future: Future
+    last_poll: float
+
+
+def _hardware():
+    from install import build_resources, cgroup_directories, read_system_file
+
+    cpus, available = build_resources()
+    match = re.search(r"^MemTotal:\s+(\d+)\s+kB", read_system_file("/proc/meminfo"), re.M)
+    total = int(match[1]) * 1024 if match else None
+    for directory in cgroup_directories():
+        limit = read_system_file(directory / "memory.max").strip()
+        if limit.isdigit():
+            total = int(limit) if total is None else min(total, int(limit))
+    try:
+        loads = os.getloadavg()
+    except OSError:
+        loads = (None, None, None)
+    return {"hostname": socket.gethostname(), "logical_cpus": cpus,
+            "memory_available_bytes": available, "memory_total_bytes": total,
+            "load_1m": loads[0], "load_5m": loads[1], "load_15m": loads[2]}
 
 
 def _priority(value):
@@ -158,7 +193,7 @@ def saved_upper_bound(solution):
     return bound
 
 
-def _checked_output(original, saved, uniqueness=False):
+def _checked_output(original, saved, uniqueness=False, observed_versions=None):
     """The executable validates semantics; this checks its output boundary."""
     before, after = parse_problem_json(original), parse_problem_json(saved)
     if not isinstance(before, dict) or not isinstance(after, dict):
@@ -196,10 +231,34 @@ def _checked_output(original, saved, uniqueness=False):
                 or report["status"] not in UNIQUENESS):
             raise ValueError("Solver did not save the requested uniqueness report")
         uniqueness_status = report["status"]
-    return solution["status"], objective, uniqueness_status, saved_upper_bound(solution)
+    bound = saved_upper_bound(solution)
+    backend, version = solution.get("backend"), solution.get("solver_version")
+    if (observed_versions is not None and isinstance(backend, str) and backend in BACKENDS
+            and isinstance(version, str) and 0 < len(version) <= 200 and version.isprintable()):
+        observed_versions[backend] = version
+    return solution["status"], objective, uniqueness_status, bound
 
 
-def _live_progress(job):
+def _active_seconds(job, now):
+    return job.active_seconds + (max(0, now - job.active_since) if job.active_since is not None else 0)
+
+
+def _active_at(job, instant, now):
+    """Map the native monotonic publication time onto this job's active clock."""
+    for start, end, active_before in reversed(job.active_periods):
+        if instant >= start:
+            return active_before + max(0, min(instant, end if end is not None else now) - start)
+    return 0.0
+
+
+def _improvement_age(job, now):
+    if job.improvement_active_seconds is None:
+        return None
+    active = job.progress_active_end if job.progress_active_end is not None else _active_seconds(job, now)
+    return round(max(0, active - job.improvement_active_seconds), 3)
+
+
+def _live_progress(job, now=None):
     """Engine callbacks publish one small atomic snapshot of the primary search."""
     if job.settings["backend"] != "cp_sat" or job.folder is None:
         return {}
@@ -213,13 +272,17 @@ def _live_progress(job):
         return {}
     if not isinstance(values, dict):
         return {}
+    if now is None:
+        now = time.monotonic()
     result = {}
     score = values.get("objective")
     if type(score) is int:
         result["best_score"] = score
-        changed = values.get("last_improvement_at")
+        changed = values.get("last_improvement_monotonic")
         if type(changed) in {int, float} and 0 < changed <= sys.float_info.max:
-            result["seconds_since_improvement"] = round(max(0, time.time() - changed), 3)
+            job.progress_objective = score
+            job.improvement_active_seconds = _active_at(job, changed, now)
+            result["seconds_since_improvement"] = _improvement_age(job, now)
     bound = values.get("best_bound")
     if (type(bound) in {int, float} and -sys.float_info.max <= bound <= sys.float_info.max
             and ("best_score" not in result or bound >= score)):
@@ -249,12 +312,19 @@ class SolveWorker:
         self._sequence = 0
         self._closed = False
         self._failure: str | None = None
+        self._copies: dict[str, _SnapshotCopy] = {}
+        self._delivered: dict[str, tuple[_Job, float]] = {}
+        self._next_receipt_cleanup = 0.0
+        self._observed_versions = {}
+        self._exports = ThreadPoolExecutor(max_workers=1, thread_name_prefix="orcas-snapshot")
+        self._export_lock = threading.Lock()
+        self._export_child = None
         self._thread = threading.Thread(target=self._run, name="orcas-scheduler", daemon=True)
         self._thread.start()
 
     def _snapshot(self, job):
         now = time.monotonic()
-        active = job.active_seconds + (now - job.active_since if job.active_since is not None else 0)
+        active = _active_seconds(job, now)
         result = {
             "job_id": job.job_id, "state": job.state,
             "name": job.name, "number": job.order, "filename": job.filename,
@@ -270,11 +340,15 @@ class SolveWorker:
         if job.keep_best_requested:
             result["keep_best_requested"] = True
         if job.state not in TERMINAL and job.primary is None:
-            result.update(_live_progress(job))
+            result.update(_live_progress(job, now))
         elif job.settings["backend"] == "cp_sat" and job.objective is not None:
             result["best_score"] = job.objective
             if job.best_bound is not None:
                 result["best_bound"] = job.best_bound
+            if job.progress_objective == job.objective:
+                age = _improvement_age(job, now)
+                if age is not None:
+                    result["seconds_since_improvement"] = age
         if job.state in TERMINAL:
             result.update(exit_code=job.exit_code, stdout=job.stdout, stderr=job.stderr)
             if job.message is not None:
@@ -302,13 +376,15 @@ class SolveWorker:
                     raise _RequestError("invalid_request", "Request must be an object")
                 op = request.get("op")
                 if not isinstance(op, str) or op not in {
-                        "ping", "list", "submit", "status", "result", "stop", "cancel", "ack", "pause", "resume", "priority"}:
+                        "ping", "list", "submit", "status", "result", "stop", "cancel", "ack", "pause", "resume", "priority", "snapshot"}:
                     raise _RequestError("invalid_request", "Unknown operation")
                 fields = {"op"} if op == "ping" else {"op", "instance"}
                 if op == "submit":
                     fields |= {"job_id", "problem_json", "settings", "priority", "filename"}
                 elif op == "ack":
                     fields.add("job_id")
+                elif op == "snapshot":
+                    fields |= {"job_id", "request_id"}
                 elif op not in {"ping", "list"}:
                     fields |= {"job_id", "job"}
                 if op == "priority":
@@ -316,13 +392,21 @@ class SolveWorker:
                 if set(request) - fields:
                     raise _RequestError("invalid_request", "Request contains unsupported fields")
                 if op == "ping":
+                    counts = {"running": 0, "queued": 0, "paused": 0, "held": 0}
+                    for job in self._jobs.values():
+                        if job.state in counts:
+                            counts["held" if job.held and job.state != "running" else job.state] += 1
                     return self._reply(active_job=self._active, retained_jobs=len(self._jobs),
-                                       max_jobs=self.max_jobs, keep_best=True)
+                                       max_jobs=self.max_jobs, keep_best=True, snapshot=True,
+                                       hardware=_hardware(), job_counts=counts, backend_options=sorted(BACKENDS),
+                                       observed_backend_versions=dict(self._observed_versions))
                 if request.get("instance") != self.instance:
                     raise _RequestError("worker_restarted", "Worker instance differs; query the worker before submitting new work")
                 if op == "list":
                     return self._reply(jobs=[self._snapshot(job) for job in sorted(
                         self._jobs.values(), key=lambda job: (-job.priority, job.order))])
+                if op == "snapshot":
+                    return self._copy_snapshot(request)
                 if op in {"submit", "ack"}:
                     job_id = request.get("job_id")
                     if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
@@ -333,9 +417,10 @@ class SolveWorker:
                     if job is not None:
                         if job.state not in TERMINAL:
                             raise _RequestError("job_running", "Final delivery cannot be acknowledged while work remains")
+                        self._remember_delivery(job)
                         del self._jobs[job_id]
-                    # Retrying a lost acknowledgement does not need a retained
-                    # receipt; the instance and exact ID prevent deleting another job.
+                    # Acknowledgement is idempotent. A short receipt lets another
+                    # already attached client receive the same final outcome.
                     return self._reply(acknowledged=job_id)
                 job = self._find_job(request)
                 if op == "stop" and job.state not in TERMINAL:
@@ -385,6 +470,13 @@ class SolveWorker:
             if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
                 raise _RequestError("invalid_request", "Invalid internal job identity")
             job = self._jobs.get(job_id)
+            if job is None and request["op"] in {"status", "result", "snapshot"}:
+                now = time.monotonic()
+                self._expire_deliveries(now)
+                receipt = self._delivered.get(job_id)
+                if receipt is not None:
+                    job = receipt[0]
+                    self._delivered[job_id] = (job, now)
         else:
             selector = request["job"]
             if (not isinstance(selector, str) or not selector or not selector.isprintable()
@@ -398,6 +490,114 @@ class SolveWorker:
         if job is None:
             raise _RequestError("unknown_job", "Job is unknown or its final outcome was already delivered; use list")
         return job
+
+    def _remember_delivery(self, job):
+        now = time.monotonic()
+        self._expire_deliveries(now)
+        if job.job_id not in self._delivered and len(self._delivered) >= max(16, self.max_jobs):
+            oldest = min(self._delivered, key=lambda key: self._delivered[key][1])
+            del self._delivered[oldest]
+        self._delivered[job.job_id] = (job, now)
+
+    def _expire_deliveries(self, now):
+        for job_id, (_, last_read) in list(self._delivered.items()):
+            if now - last_read >= COPY_RETENTION_SECONDS:
+                del self._delivered[job_id]
+
+    def _copy_snapshot(self, request):
+        token = request.get("request_id")
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", token):
+            raise _RequestError("invalid_request", "A snapshot requires a request_id")
+        now = time.monotonic()
+        self._expire_copies(now)
+        copy = self._copies.get(token)
+        if copy is not None:
+            if request.get("job_id") != copy.job["job_id"]:
+                raise _RequestError("conflict", "This snapshot request belongs to another job")
+        else:
+            job = self._find_job(request)
+            if len(self._copies) >= max(16, self.max_jobs):
+                raise _RequestError("snapshot_busy", "Too many recent snapshot requests; retry shortly")
+            published = job.result or job.primary
+            if published is not None:
+                future = Future()
+                future.set_result(published)
+            else:
+                if job.state in TERMINAL or job.folder is None or job.settings["backend"] != "cp_sat":
+                    raise _RequestError("snapshot_unavailable", "This job has no published schedule to copy yet")
+                # Pin an immutable publication before ACK/cleanup or a newer
+                # incumbent can replace it. Copy and replay off the scheduler lock.
+                try:
+                    fd = os.open(Path(job.folder.name) / "incumbent.json",
+                                 os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+                except FileNotFoundError:
+                    raise _RequestError("snapshot_unavailable", "No incumbent schedule has been published yet") from None
+                except OSError as error:
+                    raise _RequestError("snapshot_failed", str(error)) from None
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise _RequestError("snapshot_failed", "Incumbent publication is not a regular file")
+                    candidate = os.fdopen(fd, "rb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                try:
+                    future = self._exports.submit(self._export_snapshot, job.original, candidate)
+                except BaseException:
+                    candidate.close()
+                    raise
+            copy = _SnapshotCopy(self._snapshot(job), future, now)
+            self._copies[token] = copy
+        copy.last_poll = now
+        reply = self._reply(request_id=token, job=copy.job, snapshot_state="pending")
+        if copy.future.done():
+            try:
+                saved = copy.future.result()
+            except _RequestError:
+                raise
+            except Exception as error:
+                raise _RequestError("snapshot_failed", str(error)[:1000]) from None
+            reply.update(snapshot_state="ready", problem_json=saved)
+        return reply
+
+    def _expire_copies(self, now):
+        for token, copy in list(self._copies.items()):
+            if copy.future.done() and now - copy.last_poll >= COPY_RETENTION_SECONDS:
+                del self._copies[token]
+
+    def _export_snapshot(self, original, candidate):
+        with candidate, tempfile.TemporaryDirectory(prefix="orcas-export-") as directory:
+            folder = Path(directory)
+            source, pinned, output = folder / "original.json", folder / "candidate.json", folder / "answer.json"
+            source.write_bytes(original.encode("utf-8"))
+            with pinned.open("wb") as destination:
+                shutil.copyfileobj(candidate, destination)
+            with tempfile.TemporaryFile() as errors:
+                with self._export_lock:
+                    if self._closed:
+                        raise ValueError("Worker is shutting down")
+                    command = [sys.executable, "-I", str(Path(__file__).resolve()), "--run-export", str(os.getpid()),
+                               self.executable, "--export-incumbent", source, pinned, output]
+                    child = subprocess.Popen(command,
+                                             cwd=folder, stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True)
+                    self._export_child = child
+                try:
+                    code = child.wait()
+                finally:
+                    with self._export_lock:
+                        self._export_child = None
+                if code:
+                    errors.seek(0)
+                    raise ValueError(errors.read(1000).decode("utf-8", errors="replace").strip()
+                                     or "Could not validate the incumbent schedule")
+            if self.max_payload is not None and output.stat().st_size > self.max_payload:
+                raise _RequestError("reply_too_large", "Snapshot exceeds the broker payload limit")
+            saved = output.read_text(encoding="utf-8")
+            outcome, _, uniqueness, _ = _checked_output(original, saved)
+            if outcome != "feasible" or uniqueness is not None:
+                raise ValueError("A live incumbent must be feasible and carry no uniqueness claim")
+            return saved
 
     def _submit(self, job_id, request):
         filename = _filename(request.get("filename"))
@@ -420,6 +620,9 @@ class SolveWorker:
             if previous.fingerprint != fingerprint:
                 raise _RequestError("conflict", "This job_id already identifies a different submission")
             return self._reply(job=self._snapshot(previous))
+        self._expire_deliveries(time.monotonic())
+        if job_id in self._delivered:
+            raise _RequestError("conflict", "This job_id was already delivered; new work needs a new job_id")
         if len(self._jobs) >= self.max_jobs:
             raise _RequestError("capacity", "Job capacity reached; finish or retrieve existing jobs before submitting more")
         self._sequence += 1
@@ -469,7 +672,9 @@ class SolveWorker:
 
     def _deactivate(self, job):
         if job.active_since is not None:
-            job.active_seconds += time.monotonic() - job.active_since
+            now = time.monotonic()
+            job.active_periods[-1][1] = now
+            job.active_seconds += max(0, now - job.active_since)
             job.active_since = None
         if self._active == job.job_id:
             self._active = None
@@ -492,7 +697,8 @@ class SolveWorker:
             if job.settings.get("uniqueness"):
                 argv.append("--uniqueness")
             if job.settings["backend"] == "cp_sat":
-                argv += ["--progress-file", "progress.json", "--stop-file", "stop"]
+                argv += ["--progress-file", "progress.json", "--stop-file", "stop",
+                         "--incumbent-file", "incumbent.json"]
             job.process = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).resolve()), "--run-child", str(os.getpid()), *argv],
                 cwd=job.folder.name, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -529,7 +735,8 @@ class SolveWorker:
             return
         try:
             saved = self._saved_output(job)
-            outcome, objective, uniqueness, bound = _checked_output(job.original, saved)
+            outcome, objective, uniqueness, bound = _checked_output(job.original, saved,
+                                                                    observed_versions=self._observed_versions)
             if outcome != "optimal":
                 return
         except Exception:
@@ -538,6 +745,9 @@ class SolveWorker:
             return
         # Native ORCAS publishes its completed, validated optimum before starting
         # uniqueness. Cache that publication once; this is not an incumbent stream.
+        now = time.monotonic()
+        _live_progress(job, now)
+        job.progress_active_end = _active_seconds(job, now)
         job.primary = saved
         job.outcome, job.objective, job.uniqueness, job.best_bound = outcome, objective, uniqueness, bound
         job.phase = "uniqueness"
@@ -545,6 +755,9 @@ class SolveWorker:
     def _finish(self, job, error=None):
         cancelled = job.state == "cancelling"
         self._deactivate(job)
+        _live_progress(job)
+        if job.progress_active_end is None:
+            job.progress_active_end = job.active_seconds
         self._capture_primary(job)
         saved, outcome, objective, uniqueness, bound = None, None, None, None, None
         job.exit_code = job.process.returncode if job.process is not None else None
@@ -560,12 +773,13 @@ class SolveWorker:
                     error = "ORCAS did not return a validated result"
                     if job.keep_best_requested and outcome == "unknown":
                         error = "Stopped before a feasible schedule was available; no result was saved."
-                    elif "Error: unknown option: --progress-file" in job.stderr:
+                    elif any(f"Error: unknown option: {flag}" in job.stderr
+                             for flag in ("--progress-file", "--incumbent-file")):
                         error = "The worker's bin/orcas is older than remote_worker.py; rebuild bin/orcas on the worker."
                 else:
                     saved = self._saved_output(job)
                     outcome, objective, uniqueness, bound = _checked_output(
-                        job.original, saved, job.settings.get("uniqueness", False))
+                        job.original, saved, job.settings.get("uniqueness", False), self._observed_versions)
             except Exception as failure:
                 saved, outcome, error = None, "error", str(failure)
         job.state = "cancelled" if cancelled else ("succeeded" if saved is not None and error is None else "failed")
@@ -595,6 +809,10 @@ class SolveWorker:
 
     def _poll(self):
         now = time.monotonic()
+        if (self._copies or self._delivered) and now >= self._next_receipt_cleanup:
+            self._expire_copies(now)
+            self._expire_deliveries(now)
+            self._next_receipt_cleanup = now + 1
         for job in self._jobs.values():
             if job.process is None:
                 continue
@@ -656,6 +874,7 @@ class SolveWorker:
             if candidate.phase is None:
                 candidate.phase = "solving"
             candidate.active_since = time.monotonic()
+            candidate.active_periods.append([candidate.active_since, None, candidate.active_seconds])
             self._active = candidate.job_id
 
     def _run(self):
@@ -700,6 +919,12 @@ class SolveWorker:
                         self._finish(job)
             self._condition.notify()
         self._thread.join(timeout=10)
+        with self._export_lock:
+            if self._export_child is not None:
+                self._export_child.kill()
+        self._exports.shutdown(wait=True)
+        self._copies.clear()
+        self._delivered.clear()
         if self._thread.is_alive():
             raise RuntimeError("Solver worker did not finish shutdown")
         # Retry any child cleanup that a failed scheduler could not complete.
@@ -726,13 +951,14 @@ def _run_child():
         raise OSError(ctypes.get_errno(), "Could not set solver parent-death signal")
     if os.getppid() != expected_parent:
         raise SystemExit("Solver worker exited before the child started")
-    # The parent will observe this stop before allowing the solver to execute.
-    # Parent-death protection is therefore already installed for every paused job.
-    os.kill(os.getpid(), signal.SIGSTOP)
+    # Only solver jobs join the pausable queue. Exports run independently so a
+    # held solver never needs to wake up to validate and deliver its incumbent.
+    if sys.argv[1] == "--run-child":
+        os.kill(os.getpid(), signal.SIGSTOP)
     os.execv(sys.argv[3], sys.argv[3:])
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 5 or sys.argv[1] != "--run-child":
-        raise SystemExit("Use remote.py to run the remote solver worker")
+    if len(sys.argv) < 5 or sys.argv[1] not in {"--run-child", "--run-export"}:
+        raise SystemExit("Use orcas-remote worker to run the remote solver worker")
     _run_child()

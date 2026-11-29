@@ -53,11 +53,15 @@ class RemoteIntegrationTests(unittest.TestCase):
         cls.camera_text = fixture.read_text()
         solved = subprocess.run(
             [str(ROOT / "bin/orcas"), str(fixture), "--backend", "cp_sat",
-             "--threads", "1", "--time-limit", "0", "--uniqueness"],
+             "--threads", "1", "--time-limit", "0", "--uniqueness",
+             "--incumbent-file", str(fixture.with_suffix(".candidate.json")),
+             "--progress-file", str(fixture.with_suffix(".progress.json")),
+             "--stop-file", str(fixture.with_suffix(".stop"))],
             capture_output=True, text=True, timeout=15)
         if solved.returncode:
             raise RuntimeError(solved.stdout + solved.stderr)
         cls.final_text = fixture.read_text()
+        cls.candidate_text = fixture.with_suffix(".candidate.json").read_text()
         primary = json.loads(cls.final_text)
         solution = primary["solution"]
         if solution["status"] != "optimal" or solution["objective"] != 26:
@@ -75,9 +79,11 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.folder = Path(self.directory.name)
         self.prefix = "agents"
         self.counter = 0
+        self.brokers = {}
         self.test_env = dict(os.environ)
-        for setting in ("NATS_TOKEN", "NATS_CREDS", "ORCAS_NATS_SERVER"):
+        for setting in ("NATS_TOKEN", "NATS_CREDS", "ORCAS_NATS_SERVER", "ORCAS_WORKER"):
             self.test_env.pop(setting, None)
+        self.test_env["XDG_CONFIG_HOME"] = str(self.folder / "config")
 
     @staticmethod
     def stop_process(process):
@@ -107,7 +113,9 @@ class RemoteIntegrationTests(unittest.TestCase):
                 self.fail("Private NATS broker exited during startup")
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                    return f"nats://127.0.0.1:{port}"
+                    server = f"nats://127.0.0.1:{port}"
+                    self.brokers[server] = (process, config, log)
+                    return server
             except OSError:
                 time.sleep(0.02)
         self.fail("Private NATS broker did not start")
@@ -163,7 +171,10 @@ class RemoteIntegrationTests(unittest.TestCase):
 
     def assert_removed(self, worker, job_id):
         self.assertNotIn(job_id, [job["job_id"] for job in self.jobs(worker)])
-        response = self.request(worker, self.job_request(worker, "status", job_id))
+        retained = self.request(worker, self.job_request(worker, "status", job_id))
+        self.assertTrue(retained["ok"], retained)
+        response = self.request(worker, {"op": "status", "instance": worker["instance"],
+                                         "job": retained["job"]["name"]})
         self.assertFalse(response["ok"], response)
         self.assertEqual(response["error"], "unknown_job")
 
@@ -230,6 +241,43 @@ class RemoteIntegrationTests(unittest.TestCase):
         executable.chmod(0o755)
         return executable, folder
 
+    def incumbent_executable(self):
+        """Hold a real validated candidate while its independent exporter runs."""
+        self.counter += 1
+        folder = self.folder / f"incumbent-{self.counter}"
+        folder.mkdir()
+        (folder / "candidate.json").write_text(self.candidate_text)
+        (folder / "final.json").write_text(self.primary_text)
+        executable = folder / "incumbent-orcas"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\nfrom pathlib import Path\n"
+            f"folder = Path({str(folder)!r})\n"
+            "if sys.argv[1] == '--export-incumbent':\n"
+            "    (folder / 'exporting').touch()\n"
+            "    while not (folder / 'export-release').exists(): time.sleep(0.01)\n"
+            f"    os.execv({str(ROOT / 'bin/orcas')!r}, [{str(ROOT / 'bin/orcas')!r}, *sys.argv[1:]])\n"
+            "def option(name): return Path(sys.argv[sys.argv.index(name) + 1])\n"
+            "option('--incumbent-file').write_bytes((folder / 'candidate.json').read_bytes())\n"
+            "option('--progress-file').write_text(json.dumps({'objective': 26, 'best_bound': 26, "
+            "'last_improvement_monotonic': time.monotonic()}))\n"
+            "(folder / 'pid').write_text(str(os.getpid()))\n"
+            "while not (folder / 'finish').exists() and not option('--stop-file').exists(): time.sleep(0.01)\n"
+            "model = Path(sys.argv[1])\n"
+            "temporary = model.with_suffix('.replacement')\n"
+            "temporary.write_bytes((folder / 'final.json').read_bytes())\n"
+            "os.replace(temporary, model)\n")
+        executable.chmod(0o755)
+        return executable, folder
+
+    def wait_file(self, path):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if path.exists():
+                return
+            time.sleep(0.02)
+        self.fail(f"Expected test fixture file: {path}")
+
     def start_cli(self, worker, operation, *arguments):
         self.counter += 1
         log_path = self.folder / f"client-{self.counter}.log"
@@ -243,8 +291,8 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.addCleanup(self.stop_process, process)
         return process, log_path
 
-    def wait_log(self, process, path, text):
-        deadline = time.monotonic() + 5
+    def wait_log(self, process, path, text, timeout=5):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             log = path.read_text(errors="replace")
             if text in log:
@@ -347,7 +395,7 @@ class RemoteIntegrationTests(unittest.TestCase):
             with self.subTest(threads=count):
                 output = self.folder / f"answer-{count}.json"
                 arguments = [] if count is None else ["--threads", count]
-                result = self.cli(worker, "solve", source, *arguments, "-o", output)
+                result = self.cli(worker, "run", source, *arguments, "-o", output)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 saved = json.loads(output.read_text())["solution"]
                 self.assertEqual((saved["status"], saved["objective"]), ("optimal", 26))
@@ -359,7 +407,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         source.write_bytes(CAMERA.read_bytes())
         original = source.read_bytes()
         output = self.folder / "answer.json"
-        solved = self.cli(worker, "solve", source, "-o", output)
+        solved = self.cli(worker, "run", source, "-o", output)
         self.assertEqual(solved.returncode, 0, solved.stdout + solved.stderr)
         self.assertIn("mission-00001", solved.stdout)
         self.assertNotIn(worker["instance"], solved.stdout)
@@ -372,7 +420,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         invalid = self.folder / "invalid-with-old-result.json"
         invalid.write_text(json.dumps(saved))
         previous_output = output.read_bytes()
-        failed = self.cli(worker, "solve", invalid, "-o", output)
+        failed = self.cli(worker, "run", invalid, "-o", output)
         self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
         self.assertEqual(output.read_bytes(), previous_output)
         self.assertEqual(json.loads(invalid.read_text()), saved)
@@ -397,7 +445,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         output = self.folder / "answer.json"
         for number, backend in enumerate(("cp_sat", "cbc", "highs", "glpk", "scip"), 1):
             with self.subTest(backend=backend):
-                result = self.cli(worker, "solve", source, "--backend", backend,
+                result = self.cli(worker, "run", source, "--backend", backend,
                                   "--uniqueness", "-o", output)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 name = f"Camera mission-{number:05d}"
@@ -430,14 +478,14 @@ class RemoteIntegrationTests(unittest.TestCase):
             "initial_resource_levels": {},
             "event_maximum_occurrences": {"1": 1},
         }))
-        unique = self.cli(worker, "solve", source, "--uniqueness", "-o", output)
+        unique = self.cli(worker, "run", source, "--uniqueness", "-o", output)
         self.assertEqual(unique.returncode, 0, unique.stdout + unique.stderr)
         self.assertIn("Single event-00006", unique.stdout)
         self.assertIn("Uniqueness: unique", unique.stdout)
         self.assertEqual(json.loads(output.read_text())["solution"]["uniqueness"]["status"], "unique")
         self.assertEqual(self.jobs(worker), [])
 
-    def test_solve_saves_primary_and_reattaches_through_uniqueness_then_cleans_up(self):
+    def test_run_saves_primary_and_reattaches_through_uniqueness_then_cleans_up(self):
         executable, stages = self.staged_executable()
         worker = self.start_worker(self.start_broker(), executable=executable, max_jobs=1)
         # A supplied answer is only a hint until this attempt publishes its own.
@@ -446,7 +494,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         output = self.folder / "answer.json"
         output.write_text("previous answer\n")
         solving_client, solve_log = self.start_cli(
-            worker, "solve", source, "--uniqueness", "-o", output)
+            worker, "run", source, "--uniqueness", "-o", output)
         pid = self.wait_for_pid(stages / "pid")
         self.wait_log(solving_client, solve_log, "Phase: Solving")
         jobs = self.jobs(worker)
@@ -510,7 +558,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(output.read_text(), self.final_text)
         self.assert_removed(worker, job_id)
 
-        # A lost acknowledgement reply can be retried without another receipt store.
+        # A lost acknowledgement reply can be retried idempotently.
         for _ in range(2):
             acknowledged = self.request(worker, self.job_request(worker, "ack", job_id))
             self.assertTrue(acknowledged["ok"], acknowledged)
@@ -528,7 +576,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         output = self.folder / "retained.json"
         output.write_text("previous answer\n")
         solving_client, solve_log = self.start_cli(
-            worker, "solve", source, "--uniqueness", "-o", output)
+            worker, "run", source, "--uniqueness", "-o", output)
         pid = self.wait_for_pid(stages / "pid")
         jobs = self.jobs(worker)
         self.assertEqual(len(jobs), 1)
@@ -552,7 +600,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         source = self.folder / "input.json"
         source.write_text(self.camera_text)
         output = self.folder / "answer.json"
-        client, log = self.start_cli(worker, "solve", source, "--uniqueness", "-o", output)
+        client, log = self.start_cli(worker, "run", source, "--uniqueness", "-o", output)
         self.wait_for_pid(stages / "pid")
         job_id = self.jobs(worker)[0]["job_id"]
         (stages / "publish-primary").touch()
@@ -620,7 +668,7 @@ class RemoteIntegrationTests(unittest.TestCase):
                 waiting.send_signal(signal.SIGCONT)
         self.assertEqual(waiting.wait(timeout=5), 1, log.read_text())
         stdout = log.read_text()
-        self.assertIn("worker_restarted", stdout)
+        self.assertIn("worker restarted", stdout)
         self.assertNotIn("replacement-00001", stdout)
         self.assertEqual(output.read_text(), "previous answer\n")
         jobs = self.request(replacement, {"op": "list", "instance": replacement["instance"]})["jobs"]
@@ -787,7 +835,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         source.write_text(self.camera_text)
         output = self.folder / "not-yet-saved.json"
         client = subprocess.Popen(
-            [sys.executable, str(REMOTE), "solve", str(source), "-o", str(output),
+            [sys.executable, str(REMOTE), "run", str(source), "-o", str(output),
              "--server", worker["server"], "--worker", worker["name"]],
             cwd=self.folder, env=self.test_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True)
@@ -813,13 +861,236 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(output.read_text())["solution"]["objective"], 26)
         self.assert_removed(worker, job_id)
 
+    def test_saved_defaults_and_automatic_output_use_client_directory(self):
+        worker = self.start_worker(self.start_broker())
+        configured = subprocess.run(
+            [sys.executable, str(REMOTE), "config", "--server", worker["server"],
+             "--worker", worker["name"]], cwd=self.folder, env=self.test_env,
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(configured.returncode, 0, configured.stdout + configured.stderr)
+        original = self.folder / "inputs" / "camera.echo"
+        original.parent.mkdir()
+        original.write_bytes(CAMERA.read_bytes())
+        occupied = self.folder / "camera-00001.result.json"
+        occupied.write_text("previous answer\n")
+        completed = subprocess.run(
+            [sys.executable, str(REMOTE), "run", str(original)],
+            cwd=self.folder, env=self.test_env, capture_output=True, text=True, timeout=25)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertEqual(occupied.read_text(), "previous answer\n")
+        outputs = [path for path in self.folder.glob("*.result.json") if path != occupied]
+        self.assertEqual(len(outputs), 1, completed.stdout)
+        self.assertIn(str(outputs[0]), completed.stdout)
+        self.assertEqual(json.loads(outputs[0].read_text())["solution"]["objective"], 26)
+        self.assertEqual(list(original.parent.glob("*.result.json")), [])
+        self.assertEqual(self.jobs(worker), [])
+
+    def test_discovery_and_two_independent_worker_queues(self):
+        server = self.start_broker()
+        executable, marker = self.slow_executable(delay=30)
+        first = self.start_worker(server, executable=executable, name="orcas-first")
+        second = self.start_worker(server, executable=executable, name="orcas-second")
+        first_id, _, _ = self.submit(first, filename="first.json")
+        second_id, _, _ = self.submit(second, filename="second.json")
+        first_job = self.wait_state(first, first_id, "running")
+        second_job = self.wait_state(second, second_id, "running")
+        self.assertNotEqual(first_job["pid"], second_job["pid"])
+        discovered = subprocess.run(
+            [sys.executable, str(REMOTE), "workers", "--server", server],
+            cwd=self.folder, env=self.test_env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(discovered.returncode, 0, discovered.stdout + discovered.stderr)
+        self.assertIn(first["name"], discovered.stdout)
+        self.assertIn(second["name"], discovered.stdout)
+        selected = self.cli(first, "list")
+        self.assertEqual(selected.returncode, 0, selected.stdout + selected.stderr)
+        self.assertIn("first-00001", selected.stdout)
+        self.assertNotIn("second-00001", selected.stdout)
+        all_jobs = self.cli(first, "list", "--all")
+        self.assertEqual(all_jobs.returncode, 0, all_jobs.stdout + all_jobs.stderr)
+        for name in (first["name"], second["name"], "first-00001", "second-00001"):
+            self.assertIn(name, all_jobs.stdout)
+        paused = self.cli(first, "pause", "1")
+        self.assertEqual(paused.returncode, 0, paused.stdout + paused.stderr)
+        self.wait_state(first, first_id, "paused")
+        self.assertEqual(self.wait_state(second, second_id, "running")["pid"], second_job["pid"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process signals")
+    def test_live_status_recovers_timeout_without_delivering_or_resubmitting(self):
+        executable, stages = self.staged_executable()
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        job_id, _, _ = self.submit(worker, uniqueness=True)
+        self.wait_for_pid(stages / "pid")
+        observer, log = self.start_cli(worker, "status", "1", "--live")
+        self.wait_log(observer, log, "Phase: Solving")
+        worker["process"].send_signal(signal.SIGSTOP)
+        try:
+            self.wait_log(observer, log, "Connection lost:")
+            self.assertIsNone(observer.poll())
+        finally:
+            worker["process"].send_signal(signal.SIGCONT)
+        self.wait_log(observer, log, "Connection restored:")
+        self.assertEqual([job["job_id"] for job in self.jobs(worker)], [job_id])
+        (stages / "publish-primary").touch()
+        (stages / "finish").touch()
+        self.assertEqual(observer.wait(timeout=10), 0, log.read_text())
+        self.assertEqual(self.jobs(worker)[0]["job_id"], job_id)
+        self.assertEqual(list(self.folder.glob("*.result.json")), [])
+        self.assertEqual(self.result(worker, job_id)["job"]["state"], "succeeded")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux pause/resume")
+    def test_get_paused_incumbent_preserves_search_and_control_responsiveness(self):
+        executable, stages = self.incumbent_executable()
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        job_id, _, _ = self.submit(worker, priority=7)
+        pid = self.wait_for_pid(stages / "pid")
+        self.assertEqual(self.cli(worker, "pause", "1").returncode, 0)
+        paused = self.wait_state(worker, job_id, "paused")
+        self.assertEqual(paused["best_score"], 26)
+        listed = self.cli(worker, "list")
+        self.assertIn("26", listed.stdout)
+        output = self.folder / "paused-copy.json"
+        copier, log = self.start_cli(worker, "get", "1", "-o", output)
+        self.wait_file(stages / "exporting")
+        observed = self.request(worker, self.job_request(worker, "status", job_id), timeout=1)
+        self.assertTrue(observed["ok"], observed)
+        self.assertEqual(observed["job"]["state"], "paused")
+        (stages / "export-release").touch()
+        self.assertEqual(copier.wait(timeout=10), 0, log.read_text())
+        saved = json.loads(output.read_text())["solution"]
+        self.assertEqual((saved["status"], saved["objective"]), ("feasible", 26))
+        after = self.wait_state(worker, job_id, "paused")
+        self.assertEqual((after["pid"], after["priority"], after["held"]), (pid, 7, True))
+        self.assertEqual(after["active_seconds"], paused["active_seconds"])
+        stopped = self.cli(worker, "stop", "1", "-o", self.folder / "stopped.json")
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertEqual(json.loads((self.folder / "stopped.json").read_text())["solution"]["objective"], 26)
+        self.assert_removed(worker, job_id)
+
+    def test_incumbent_copy_survives_final_delivery_by_another_client(self):
+        executable, stages = self.incumbent_executable()
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        job_id, _, _ = self.submit(worker)
+        self.wait_for_pid(stages / "pid")
+        output = self.folder / "earlier-copy.json"
+        copier, log = self.start_cli(worker, "get", "1", "-o", output)
+        self.wait_file(stages / "exporting")
+        (stages / "finish").touch()
+        self.result(worker, job_id)
+        delivered = self.cli(worker, "result", "1", "-o", self.folder / "final-answer.json")
+        self.assertEqual(delivered.returncode, 0, delivered.stdout + delivered.stderr)
+        self.assert_removed(worker, job_id)
+        (stages / "export-release").touch()
+        self.assertEqual(copier.wait(timeout=10), 0, log.read_text())
+        self.assertEqual(json.loads(output.read_text())["solution"]["objective"], 26)
+
+    def test_live_status_recovers_actual_broker_restart(self):
+        executable, stages = self.staged_executable()
+        server = self.start_broker()
+        worker = self.start_worker(server, executable=executable)
+        job_id, _, _ = self.submit(worker, uniqueness=True)
+        pid = self.wait_for_pid(stages / "pid")
+        observer, log = self.start_cli(worker, "status", "1", "--live")
+        self.wait_log(observer, log, "Phase: Solving")
+        broker, config, broker_log = self.brokers[server]
+        self.stop_process(broker)
+        self.wait_log(observer, log, "Connection lost:", timeout=10)
+        replacement = subprocess.Popen([self.broker_binary, "-c", str(config)],
+                                       stdout=broker_log, stderr=broker_log)
+        self.addCleanup(self.stop_process, replacement)
+        self.wait_log(observer, log, "Connection restored:", timeout=15)
+        current = self.request(worker, self.job_request(worker, "status", job_id))
+        self.assertEqual((current["instance"], current["job"]["pid"]), (worker["instance"], pid))
+        self.assertEqual([job["job_id"] for job in self.jobs(worker)], [job_id])
+        (stages / "publish-primary").touch()
+        (stages / "finish").touch()
+        self.assertEqual(observer.wait(timeout=10), 0, log.read_text())
+        self.assertEqual(self.jobs(worker)[0]["job_id"], job_id)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process signals")
+    def test_two_attached_clients_receive_success_at_the_same_output(self):
+        executable, stages = self.staged_executable()
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        job_id, _, _ = self.submit(worker)
+        self.wait_for_pid(stages / "pid")
+        output = self.folder / "shared-answer.json"
+        output.write_text("previous answer\n")
+        first, first_log = self.start_cli(worker, "result", "1", "-o", output)
+        second, second_log = self.start_cli(worker, "result", "1", "-o", output)
+        self.wait_log(first, first_log, "Phase: Solving")
+        self.wait_log(second, second_log, "Phase: Solving")
+        second.send_signal(signal.SIGSTOP)
+        try:
+            (stages / "publish-primary").touch()
+            (stages / "finish").touch()
+            self.assertEqual(first.wait(timeout=10), 0, first_log.read_text())
+            self.assertEqual(self.jobs(worker), [])
+        finally:
+            second.send_signal(signal.SIGCONT)
+        self.assertEqual(second.wait(timeout=10), 0, second_log.read_text())
+        self.assertEqual(json.loads(output.read_text())["solution"]["objective"], 26)
+        self.assertNotIn("unknown_job", second_log.read_text())
+        self.assertNotIn("Output changed", second_log.read_text())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process signals")
+    def test_run_and_stop_clients_both_receive_no_answer_outcome(self):
+        stages = self.folder / "no-answer"
+        stages.mkdir()
+        executable = stages / "gated-orcas"
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys, time\nfrom pathlib import Path\n"
+            f"folder = Path({str(stages)!r})\n"
+            "(folder / 'pid').write_text(str(os.getpid()))\n"
+            "while not (folder / 'finish').exists(): time.sleep(0.01)\n"
+            "sys.stderr.write('Status: unknown\\nCP-SAT returned UNKNOWN; no definitive solve result\\n')\n"
+            "sys.exit(1)\n")
+        executable.chmod(0o755)
+        worker = self.start_worker(self.start_broker(), executable=executable)
+        source = self.folder / "input.json"
+        source.write_text(self.camera_text)
+        output = self.folder / "keep-existing.json"
+        output.write_text("previous answer\n")
+        original, original_log = self.start_cli(worker, "run", source, "-o", output)
+        self.wait_for_pid(stages / "pid")
+        stopping, stopping_log = self.start_cli(worker, "stop", "1", "-o", output)
+        self.wait_log(stopping, stopping_log, "State: stopping")
+        stopping.send_signal(signal.SIGSTOP)
+        try:
+            (stages / "finish").touch()
+            self.assertEqual(original.wait(timeout=10), 1, original_log.read_text())
+            self.assertEqual(self.jobs(worker), [])
+        finally:
+            stopping.send_signal(signal.SIGCONT)
+        self.assertEqual(stopping.wait(timeout=10), 1, stopping_log.read_text())
+        for log in (original_log, stopping_log):
+            self.assertIn("Stopped before a feasible schedule", log.read_text())
+            self.assertNotIn("unknown_job", log.read_text())
+        self.assertEqual(output.read_text(), "previous answer\n")
+
+    def test_get_completed_answer_does_not_acknowledge_delivery(self):
+        worker = self.start_worker(self.start_broker())
+        job_id, _, _ = self.submit(worker)
+        self.result(worker, job_id)
+        copied = self.cli(worker, "get", "1")
+        self.assertEqual(copied.returncode, 0, copied.stdout + copied.stderr)
+        output = self.folder / "camera-00001.result.json"
+        self.assertEqual(json.loads(output.read_text())["solution"]["objective"], 26)
+        self.assertEqual([job["job_id"] for job in self.jobs(worker)], [job_id])
+        observed = self.cli(worker, "status", "1", "--live")
+        self.assertEqual(observed.returncode, 0, observed.stdout + observed.stderr)
+        self.assertEqual([job["job_id"] for job in self.jobs(worker)], [job_id])
+        delivered = self.cli(worker, "result", "1")
+        self.assertEqual(delivered.returncode, 0, delivered.stdout + delivered.stderr)
+        self.assertEqual(self.jobs(worker), [])
+        self.assertEqual(len(list(self.folder.glob("*.result.json"))), 2)
+
     def test_broker_limit_above_one_mib_allows_larger_input_without_extra_option(self):
         worker = self.start_worker(self.start_broker(max_payload=2 * 1024 * 1024))
         source = self.folder / "large.json"
         source.write_text(self.camera_text + " " * (1024 * 1024))
         self.assertGreater(source.stat().st_size, 1024 * 1024)
         output = self.folder / "answer.json"
-        result = self.cli(worker, "solve", source, "-o", output)
+        result = self.cli(worker, "run", source, "-o", output)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(output.read_text())["solution"]["objective"], 26)
         self.assertEqual(self.jobs(worker), [])
@@ -830,7 +1101,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         source.write_text(self.camera_text + " " * 10000)
         output = self.folder / "keep.json"
         output.write_text("existing result\n")
-        result = self.cli(worker, "solve", source, "-o", output)
+        result = self.cli(worker, "run", source, "-o", output)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertRegex((result.stdout + result.stderr).lower(), r"payload|too large|exceed|broker limit")
         self.assertEqual(output.read_text(), "existing result\n")

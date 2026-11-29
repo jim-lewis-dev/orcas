@@ -16,8 +16,8 @@ The empty room needs 36 moves; the furnished room needs 34 to cover its
 | [Echo language reference](echo_design.txt) | Every supported authoring statement and its scheduling semantics. |
 | [Echo example catalog](echo_examples.md) | Runnable models and what each demonstrates. |
 | [Furnished-room cleaning](../problems/roomba/README.md) | Cover every floor cell, avoid furniture, and return to the dock while minimizing movement. |
-| [Remote execution](remote_execution.md) | Agent Messenger setup, job names, priorities, pause/resume, reattachment, and automatic delivery. |
-| [Remote execution plan](remote_execution_plan.md) | Implemented workflow and deliberately deferred work. |
+| [Remote execution](remote_execution.md) | Worker discovery, saved defaults, live queues, priorities, pause/resume, and retrieving answers. |
+| [Remote execution design](remote_execution_plan.md) | Process ownership, result validation, queue rules, and acceptance checks. |
 | [WAVE](wave_design.md) | Experiments, combinations, event alternatives, study fields, and result interpretation. |
 | [Wayfinder](WAYFINDER/Wayfinder%20README.txt) | Grid parameters, counts, rewards, and model generation. |
 | [Interval fixtures](../tests/AI/README.md) | Forbidden-run boundaries and expected outcomes. |
@@ -27,7 +27,9 @@ Echo or model JSON plus a study; it solves and compares the requested
 alternatives. Wayfinder generates model JSON from grid parameters.
 
 Keep authored models as source and generated or solved files under `build/`.
-ORCAS saves into its input JSON; Echo and WAVE leave their source inputs intact.
+Local ORCAS saves into its input JSON; Echo, WAVE, and remote submission leave
+their source inputs intact. Remote results default to the client's current
+directory, or the path selected with `-o`.
 
 `drafts/camera_mission_example.echo` is a runnable combined-constraint example.
 Its neighboring commented JSON is an authoring draft, not accepted JSON input.

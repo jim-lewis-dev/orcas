@@ -37,4 +37,4 @@ jobs:
 
       # A cache hit reuses OR-Tools only. ORCAS and every product test still run.
       - name: Install, build, test and solve the example
-        run: ./install.py --jobs 2
+        run: ./install.py --remote --jobs 2

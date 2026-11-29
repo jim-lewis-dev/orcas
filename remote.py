@@ -10,6 +10,7 @@ from pathlib import Path
 import queue
 import re
 import signal
+import shutil
 import stat
 import subprocess
 import sys
@@ -17,14 +18,17 @@ import tempfile
 import threading
 import time
 import uuid
+import unicodedata
 
 from remote_worker import SolveWorker, parse_problem_json, saved_upper_bound
+from remote_config import checked_worker, config_path, display_server, resolve_remote, save_remote
 
 
 ROOT = Path(__file__).resolve().parent
 TERMINAL = {"succeeded", "failed", "cancelled"}
 STATES = TERMINAL | {"queued", "running", "paused", "cancelling"}
 UNIQUENESS = {"unique", "multiple", "undetermined", "not_checked", "error"}
+NETWORK_ERRORS = (OSError, TimeoutError)
 
 
 class RemoteError(Exception):
@@ -41,6 +45,27 @@ class WorkerError(RemoteError):
 
 class MessageTooLarge(RemoteError):
     pass
+
+
+class ConnectionFailure(RemoteError):
+    """Transport failure, distinct from an invalid reply or rejected operation."""
+
+
+def destination_label(args):
+    return f"{args.worker} via {display_server(args.server)}"
+
+
+def network_message(args, error):
+    text = str(error) or type(error).__name__
+    text = text.replace(args.server, display_server(args.server))
+    text = re.sub(r"(?:nats|tls|ws|wss)://[^\s'\"<>]+",
+                  lambda match: display_server(match.group()), text)
+    for name in ("NATS_TOKEN", "NATS_CREDS"):
+        if os.environ.get(name):
+            text = text.replace(os.environ[name], "[redacted]")
+    target = args.name if args.command == "worker" else args.worker
+    return (f"{target} via {display_server(args.server)} "
+            f"(request timeout {args.request_timeout:g} s): {text}")
 
 
 def encode(value):
@@ -63,12 +88,14 @@ def decode(text):
 
 
 def messaging():
+    global NETWORK_ERRORS
     try:
         from agent_messenger import AgentMessenger, AgentMessengerError
         from nats_transport import NatsTransport, NatsTransportError
     except ImportError as error:
         raise RemoteError("Install remote dependencies first: "
                           ".venv/bin/python -m pip install -r requirements-remote.txt") from error
+    NETWORK_ERRORS = (OSError, TimeoutError, AgentMessengerError, NatsTransportError)
 
     class BoundedTransport(NatsTransport):
         @property
@@ -101,16 +128,17 @@ def connection(args, on_event=None):
                           operation_timeout=args.request_timeout, **options)
         transport = owner
         name = args.name if args.command == "worker" else "orcas-client-" + uuid.uuid4().hex[:12]
-        owner = AgentMessenger(name, transport, prefix="agents", on_event=on_event)
+        owner = AgentMessenger(name, transport, prefix="agents", on_event=on_event,
+                               discovery_groups=("orcas-workers",) if args.command == "worker" else ())
         yield owner, transport
-    except errors as error:
-        raise RemoteError(str(error)) from error
+    except NETWORK_ERRORS as error:
+        raise ConnectionFailure(network_message(args, error)) from error
     finally:
         if owner is not None:
             try:
                 owner.close()
             except errors as error:
-                print(f"Messenger shutdown: {error}", file=sys.stderr)
+                print(f"Messenger shutdown: {network_message(args, error)}", file=sys.stderr)
 
 
 def oversized(error):
@@ -192,7 +220,7 @@ def validate_identity(job):
         raise RemoteError("Worker returned an invalid job name or number")
 
 
-def validate_job(job, allow_legacy_status=False):
+def validate_job(job):
     validate_identity(job)
     if (not isinstance(job, dict)
             or not isinstance(job.get("job_id"), str)
@@ -233,10 +261,6 @@ def validate_job(job, allow_legacy_status=False):
     settings = job.get("settings", {})
     if not isinstance(settings, dict) or ("uniqueness" in settings and type(settings["uniqueness"]) is not bool):
         raise RemoteError("Worker returned invalid job settings")
-    # Older workers omitted both fields. Read-only inspection needs neither.
-    # Saving or acknowledging a result still requires the complete protocol.
-    if allow_legacy_status and "phase" not in job and "primary_available" not in job:
-        return
     if ("phase" not in job or job["phase"] not in (None, "solving", "uniqueness")
             or type(job.get("primary_available")) is not bool):
         raise RemoteError("Worker returned invalid progress metadata; update both client and worker")
@@ -258,7 +282,11 @@ def matches_selector(job, selector):
 
 
 def request(messenger, args, payload):
-    reply = decode(messenger.request(args.worker, encode(payload), timeout=args.request_timeout))
+    try:
+        response = messenger.request(args.worker, encode(payload), timeout=args.request_timeout)
+    except NETWORK_ERRORS as error:
+        raise ConnectionFailure(network_message(args, error)) from error
+    reply = decode(response)
     if not isinstance(reply, dict) or type(reply.get("ok")) is not bool:
         raise RemoteError("Worker returned an invalid reply")
     instance = reply.get("instance")
@@ -279,7 +307,7 @@ def request(messenger, args, payload):
             raise RemoteError("Worker returned an invalid job list")
         seen, numbers, names = set(), set(), set()
         for job in jobs:
-            validate_job(job, allow_legacy_status=True)
+            validate_job(job)
             if job["job_id"] in seen or job["number"] in numbers or job["name"] in names:
                 raise RemoteError("Worker returned duplicate jobs")
             seen.add(job["job_id"])
@@ -287,7 +315,7 @@ def request(messenger, args, payload):
             names.add(job["name"])
     elif payload["op"] != "ping":
         job = reply.get("job")
-        validate_job(job, allow_legacy_status=args.command == "status" and payload["op"] == "status")
+        validate_job(job)
         if ("job_id" in payload and job["job_id"] != payload["job_id"]
                 or "job" in payload and not matches_selector(job, payload["job"])):
             raise RemoteError("Worker reply belongs to a different job")
@@ -299,7 +327,7 @@ def request(messenger, args, payload):
 def validate_selector(value):
     if (not value or not value.isprintable() or "/" in value or "\\" in value
             or re.fullmatch(r"[0-9]+", value) and int(value) == 0):
-        raise RemoteError("Use the job name or positive number shown by remote.py list")
+        raise RemoteError("Use the job name or positive number shown by orcas-remote list")
 
 
 def read_problem(path):
@@ -331,11 +359,13 @@ class OutputFile:
         return self.path.read_bytes()
 
     def save(self, text):
-        if self.read_current() != self.before:
-            raise RemoteError("Output changed while waiting; retrieve the retained result to another path")
         data = text.encode("utf-8")
-        if data == self.before:
+        current = self.read_current()
+        if current == data:
+            self.before = data
             return
+        if current != self.before:
+            raise RemoteError("Output changed while waiting; retrieve the retained result to another path")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
         try:
@@ -344,7 +374,11 @@ class OutputFile:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            if self.read_current() != self.before:
+            current = self.read_current()
+            if current == data:
+                self.before = data
+                return
+            if current != self.before:
                 raise RemoteError("Output changed while saving; retrieve the retained result to another path")
             if self.path.exists():
                 temporary.chmod(stat.S_IMODE(self.path.stat().st_mode))
@@ -354,6 +388,123 @@ class OutputFile:
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+
+
+class AutomaticOutput:
+    """Claim a new result filename atomically; later stages update that same file."""
+
+    def __init__(self, directory, name):
+        self.directory = directory
+        self.name = name
+        self.output = None
+
+    def filename(self, number):
+        prefix, separator, job_number = self.name.rpartition("-")
+        if not separator or not job_number.isdecimal():
+            raise RemoteError("Cannot name a result without the worker's job number")
+        collision = "" if number == 1 else f".{number}"
+        suffix = f"-{job_number}{collision}.result.json"
+        budget = 255 - len(suffix.encode("utf-8"))
+        if budget < 1:
+            raise RemoteError("The result filename is too long; specify a shorter path with -o")
+        # Filename limits are bytes. Never split a UTF-8 character, and keep
+        # the public job number and result suffix even for a long model name.
+        prefix = prefix.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+        return (prefix or "job") + suffix
+
+    @property
+    def path(self):
+        if self.output is not None:
+            return self.output.path
+        number = 1
+        while True:
+            path = self.directory / self.filename(number)
+            if not path.exists() and not path.is_symlink():
+                return path
+            number += 1
+
+    def save(self, text):
+        if self.output is not None:
+            return self.output.save(text)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.directory, prefix=".remote-", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(text.encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            number = 1
+            while True:
+                path = self.directory / self.filename(number)
+                try:
+                    # A hard link publishes complete bytes and fails if any file
+                    # already owns this name, including a dangling symlink.
+                    os.link(temporary, path)
+                    break
+                except FileExistsError:
+                    number += 1
+            self.output = OutputFile(path)
+            self.output.before = text.encode("utf-8")
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+
+class AttachedRequests:
+    """Reconnect read-only observation to one worker session, never resubmit work."""
+
+    def __init__(self, messenger, args, instance):
+        self.messenger = messenger
+        self.args = args
+        self.instance = instance
+        self.connections = contextlib.ExitStack()
+        self.stale = False
+        self.recoveries = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return self.connections.__exit__(*exc)
+
+    def read(self, payload):
+        if payload.get("op") not in {"status", "list", "result", "snapshot"}:
+            raise RemoteError("Only read-only monitoring requests may reconnect automatically")
+        if payload.get("instance") != self.instance:
+            raise RemoteError("Monitoring request changed worker identity")
+        reconnect = False
+        while True:
+            try:
+                if reconnect:
+                    self.connections.close()
+                    self.messenger, _ = self.connections.enter_context(connection(self.args))
+                    ready = request(self.messenger, self.args, {"op": "ping"})
+                    if ready["instance"] != self.instance:
+                        raise RemoteError("Monitoring ended: the worker restarted. Last-known state is stale; "
+                                          "use orcas-remote list --all to inspect the new session.")
+                reply = request(self.messenger, self.args, payload)
+                if self.stale:
+                    print(f"Connection restored: {destination_label(self.args)}.", flush=True)
+                    self.stale = False
+                    self.recoveries += 1
+                return reply
+            except WorkerError as error:
+                if error.code == "worker_restarted":
+                    raise RemoteError("Monitoring ended: the worker restarted. Last-known state is stale; "
+                                      "use orcas-remote list --all to inspect the new session.") from error
+                if error.code == "unknown_job":
+                    raise RemoteError("Monitoring ended: this job is no longer retained on the worker. "
+                                      "Another client may have delivered its final result. "
+                                      "Use orcas-remote list --all to inspect retained jobs.") from error
+                raise
+            except ConnectionFailure as error:
+                if not self.stale:
+                    print(f"Connection lost: {error}. Last-known state is stale; retrying "
+                          "the same worker session. Ctrl-C detaches without cancelling.",
+                          file=sys.stderr, flush=True)
+                    self.stale = True
+                reconnect = True
+                time.sleep(1.0)
 
 
 def state_label(job):
@@ -395,9 +546,7 @@ class Progress:
             if label is not None:
                 print(f"Phase: {label}", flush=True)
             self.phase = label
-        score, bound = job.get("best_score"), job.get("best_bound")
-        if score is None and bound is not None and job.get("primary_available"):
-            score = job["objective"]
+        score, bound = best_score(job), job.get("best_bound")
         if (score, bound) != self.search:
             self.search = (score, bound)
             fields = []
@@ -435,6 +584,10 @@ def show_job(reply, details=False):
         print(f"Number: {job['number']:05d}")
         print(f"Priority: {job['priority']}")
         print(f"Backend: {job['backend']}")
+        if job["held"]:
+            print("Hold: manual; use resume to make this job eligible again")
+        elif job["state"] == "paused":
+            print("Hold: queue scheduling; this job remains eligible to run")
         if "primary_available" in job:
             print("Answer: " + ("available" if job["primary_available"] else "not available"))
         for field, label in (("active_seconds", "Active"), ("elapsed_seconds", "Elapsed")):
@@ -449,18 +602,208 @@ def show_job(reply, details=False):
     show_failure(job)
 
 
-def show_list(jobs):
+def best_score(job):
+    return job.get("best_score", job.get("objective") if job.get("primary_available") else None)
+
+
+def number_text(value):
+    return "-" if value is None else str(value) if type(value) is int else f"{value:g}"
+
+
+def list_text(jobs):
     if not jobs:
-        print("No jobs.")
-        return
-    rows = [("ID", "JOB", "STATE", "PRIORITY", "ANSWER", "UTILITY", "UNIQUENESS")]
-    rows += [(f"{job['number']:05d}", job["name"],
-              state_label(job) + (f" / {job['phase']}" if job.get("phase") else ""),
-              str(job["priority"]), "yes" if job.get("primary_available") else "-",
-              str(job.get("objective", "-")), job.get("uniqueness", "-")) for job in jobs]
+        return "No jobs."
+    rows = [("ID", "JOB", "STATE", "PRIORITY", "BEST", "UPPER", "GAP", "ACTIVE")]
+    for job in jobs:
+        score, bound = best_score(job), job.get("best_bound")
+        label = state_label(job) + (f" / {job['phase']}" if job.get("phase") else "")
+        rows.append((f"{job['number']:05d}", job["name"], label, str(job["priority"]),
+                     number_text(score), number_text(bound),
+                     number_text(bound - score if score is not None and bound is not None else None),
+                     f"{job['active_seconds']:.1f}s" if "active_seconds" in job else "-"))
     widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))]
-    for row in rows:
-        print("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
+    return "\n".join("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip()
+                     for row in rows)
+
+
+def show_list(jobs):
+    print(list_text(jobs), flush=True)
+
+
+class QueueDisplay:
+    def __init__(self):
+        self.lines = 0
+        self.previous = None
+        self.tty = sys.stdout.isatty()
+        self.width = None
+
+    def show(self, jobs):
+        comparison = [{key: value for key, value in job.items()
+                       if key not in {"active_seconds", "elapsed_seconds", "seconds_since_improvement"}}
+                      for job in jobs]
+        self.render(list_text(jobs), comparison)
+
+    def render(self, text, comparison):
+        width = shutil.get_terminal_size((80, 24)).columns
+        resized = self.width is not None and self.width != width
+        if resized:
+            self.lines = 0
+        self.width = width
+        def line_width(line):
+            return sum(0 if unicodedata.combining(char) else
+                       2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1 for char in line)
+        # Keep full job names. When a table would wrap, print changed snapshots
+        # instead of moving the cursor by an incorrect number of screen rows.
+        fits = all(line_width(line) < width - 1 for line in text.splitlines())
+        if not fits:
+            self.lines = 0
+        if (not self.tty or not fits) and comparison == self.previous and not resized:
+            return
+        self.previous = comparison
+        if self.tty and self.lines:
+            print(f"\x1b[{self.lines}A", end="")
+            lines = text.splitlines()
+            for index in range(max(self.lines, len(lines))):
+                print("\x1b[2K" + (lines[index] if index < len(lines) else ""))
+            if self.lines > len(lines):
+                print(f"\x1b[{self.lines - len(lines)}A", end="")
+            sys.stdout.flush()
+        else:
+            if self.previous is not None and not self.tty:
+                print(f"Updated at {time.strftime('%H:%M:%S')}")
+            print(text, flush=True)
+        self.lines = len(text.splitlines()) if fits else 0
+
+
+def discovery_names(messenger, args):
+    try:
+        names = messenger.discover(timeout=min(0.5, args.request_timeout), group="orcas-workers")
+    except NETWORK_ERRORS as error:
+        raise ConnectionFailure(network_message(args, error)) from error
+    if (not isinstance(names, (tuple, list)) or any(not isinstance(name, str) or not name
+            or not name.isprintable() for name in names)):
+        raise RemoteError("Discovery returned invalid worker names")
+    return sorted({checked_worker(name) for name in names})
+
+
+def bytes_text(value):
+    return f"{value / (1024 ** 3):.1f} GiB" if type(value) is int and value >= 0 else "-"
+
+
+def workers_text(cache):
+    if not cache:
+        return "No ORCAS workers replied to discovery."
+    rows = [("WORKER", "HOST", "CPUS", "RAM AVAIL/TOTAL", "LOAD 1M", "RUNNING", "QUEUED", "PAUSED", "HELD", "RETAINED", "STATUS")]
+    for name, info in sorted(cache.items()):
+        ready, jobs = info.get("ready", {}), info.get("jobs", [])
+        hardware = ready.get("hardware", {})
+        counts = ready.get("job_counts", {})
+        if not isinstance(hardware, dict) or not isinstance(counts, dict):
+            raise RemoteError("Worker returned invalid hardware or queue metadata")
+        hostname = hardware.get("hostname")
+        if hostname is not None and (not isinstance(hostname, str) or not hostname.isprintable()):
+            raise RemoteError("Worker returned an invalid hostname")
+        for key in ("logical_cpus", "memory_available_bytes", "memory_total_bytes"):
+            value = hardware.get(key)
+            if value is not None and (type(value) is not int or value < (1 if key == "logical_cpus" else 0)):
+                raise RemoteError("Worker returned invalid hardware metadata")
+        load = hardware.get("load_1m")
+        if load is not None and (type(load) not in {int, float} or not 0 <= load <= sys.float_info.max):
+            raise RemoteError("Worker returned invalid load metadata")
+        for key in ("running", "queued", "paused", "held"):
+            if key in counts and (type(counts[key]) is not int or counts[key] < 0):
+                raise RemoteError("Worker returned invalid queue counts")
+        rows.append((name, hostname or "-", number_text(hardware.get("logical_cpus")),
+                     bytes_text(hardware.get("memory_available_bytes")) + "/" + bytes_text(hardware.get("memory_total_bytes")),
+                     number_text(load), number_text(counts.get("running")), number_text(counts.get("queued")),
+                     number_text(counts.get("paused")), number_text(counts.get("held")),
+                     f"{len(jobs)}/{ready['max_jobs']}" if "max_jobs" in ready else "-",
+                     "stale / unavailable" if info.get("stale") else "available"))
+    widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))]
+    return "\n".join("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip()
+                     for row in rows)
+
+
+def discovered_queues_text(cache):
+    if not cache:
+        return "No ORCAS workers replied to discovery."
+    parts = []
+    for name, info in sorted(cache.items()):
+        label = f"Worker: {name}"
+        if info.get("stale"):
+            label += " (last-known queue is stale; worker unavailable)"
+        parts.append(label + "\n" + (list_text(info["jobs"]) if "jobs" in info else "Queue unavailable."))
+    return "\n\n".join(parts)
+
+
+def discovery_comparison(cache, workers=False):
+    if workers:
+        return workers_text(cache)
+    return {name: {"stale": info.get("stale"), "instance": info.get("ready", {}).get("instance"),
+                   "jobs": [{key: value for key, value in job.items()
+                             if key not in {"active_seconds", "elapsed_seconds", "seconds_since_improvement"}}
+                            for job in info.get("jobs", [])]}
+            for name, info in cache.items()}
+
+
+def run_discovery(messenger, args):
+    """Observe grouped workers; missed replies never imply that their jobs vanished."""
+    print(f"Broker: {display_server(args.server)}", flush=True)
+    cache = {}
+    display = QueueDisplay()
+    lost = False
+    reconnect = False
+    with contextlib.ExitStack() as connections:
+        while True:
+            try:
+                if reconnect:
+                    connections.close()
+                    messenger, _ = connections.enter_context(connection(args))
+                names = discovery_names(messenger, args)
+                if lost:
+                    print(f"Connection restored: broker {display_server(args.server)}.", flush=True)
+                    display.lines = 0
+                    lost = False
+                reconnect = False
+                for name in set(cache) - set(names):
+                    cache[name]["stale"] = True
+                for name in names:
+                    target = argparse.Namespace(**{**vars(args), "worker": name})
+                    previous = cache.get(name, {})
+                    try:
+                        ready = request(messenger, target, {"op": "ping"})
+                        reply = request(messenger, target, {"op": "list", "instance": ready["instance"]})
+                    except RemoteError as error:
+                        if not previous.get("stale"):
+                            print(f"Worker unavailable: {name}: {error}. Last-known queue is stale.",
+                                  file=sys.stderr, flush=True)
+                            display.lines = 0
+                        cache[name] = {**previous, "stale": True}
+                        continue
+                    if previous.get("stale"):
+                        print(f"Connection restored: {name} via {display_server(args.server)}.", flush=True)
+                        display.lines = 0
+                    if previous.get("ready", {}).get("instance", ready["instance"]) != ready["instance"]:
+                        print(f"{name}: worker restarted; displaying its new session.", flush=True)
+                        display.lines = 0
+                    cache[name] = {"ready": ready, "jobs": reply["jobs"], "stale": False}
+                text = workers_text(cache) if args.command == "workers" else discovered_queues_text(cache)
+                if not args.live:
+                    print(text, flush=True)
+                    return 0
+                display.render(text, discovery_comparison(cache, args.command == "workers"))
+            except ConnectionFailure as error:
+                if not args.live:
+                    raise
+                if not lost:
+                    print(f"Connection lost: {error}. Last-known queues are stale; retrying. "
+                          "Ctrl-C detaches.", file=sys.stderr, flush=True)
+                    lost = True
+                    display.lines = 0
+                for info in cache.values():
+                    info["stale"] = True
+                reconnect = True
+            time.sleep(1.0)
 
 
 def show_control(command, reply):
@@ -469,7 +812,11 @@ def show_control(command, reply):
     if command == "pause":
         print(f"Paused {name}." if job["state"] == "paused" else f"Pause requested for {name}.")
     elif command == "resume":
-        print(f"Resume requested for {name} (priority {job['priority']}).")
+        if job["state"] == "running" and not job["held"]:
+            print(f"{name} is running (priority {job['priority']}).")
+        else:
+            print(f"{name} is eligible to run (priority {job['priority']}); "
+                  f"current state: {state_label(job)}. Waiting for the worker to schedule it.")
     elif command == "priority":
         print(f"{name}: priority {job['priority']}.")
     elif command == "cancel":
@@ -567,20 +914,25 @@ def acknowledge(messenger, args, instance, job_id):
             if isinstance(failure, WorkerError):
                 break
     print(f"Final outcome delivered, but worker cleanup was not confirmed: {error}. "
-          "Use remote.py list to check the worker.", file=sys.stderr)
+          "Use orcas-remote list to check the worker.", file=sys.stderr)
 
 
 def wait_for_result(messenger, args, instance, job_id, output, progress, initial=None):
+    with AttachedRequests(messenger, args, instance) as monitor:
+        return collect_result(monitor, args, instance, job_id, output, progress, initial)
+
+
+def collect_result(monitor, args, instance, job_id, output, progress, initial=None):
     payload = {"op": "status", "instance": instance, "job_id": job_id}
     reply = initial
     answer_saved = False
     while True:
         if reply is None:
-            reply = request(messenger, args, payload)
+            reply = monitor.read(payload)
         progress.show(reply)
         job = reply["job"]
         if job["state"] in TERMINAL or job["primary_available"] and not answer_saved:
-            saved = request(messenger, args, {**payload, "op": "result"})
+            saved = monitor.read({**payload, "op": "result"})
             if job["state"] in TERMINAL and saved["job"]["state"] != job["state"]:
                 raise RemoteError("Worker returned a changed state for a completed job")
             code = finish(saved, output, require_uniqueness=getattr(args, "uniqueness", False),
@@ -589,34 +941,96 @@ def wait_for_result(messenger, args, instance, job_id, output, progress, initial
             if saved["job"]["state"] in TERMINAL:
                 sys.stdout.flush()
                 sys.stderr.flush()
-                acknowledge(messenger, args, instance, job_id)
+                acknowledge(monitor.messenger, args, instance, job_id)
                 return code
         time.sleep(0.25)
         reply = None
 
 
+def watch_status(monitor, reply):
+    progress = Progress()
+    payload = {"op": "status", "instance": reply["instance"], "job_id": reply["job"]["job_id"]}
+    while True:
+        progress.show(reply)
+        if reply["job"]["state"] in TERMINAL:
+            show_timing(reply["job"])
+            show_failure(reply["job"])
+            return 0 if reply["job"]["state"] == "succeeded" else 1
+        time.sleep(1.0)
+        reply = monitor.read(payload)
+
+
+def get_snapshot(monitor, args, reply, output):
+    payload = {"op": "snapshot", "instance": reply["instance"],
+               "job_id": reply["job"]["job_id"], "request_id": uuid.uuid4().hex}
+    while True:
+        saved = monitor.read(payload)
+        if saved.get("request_id") != payload["request_id"]:
+            raise RemoteError("Worker returned a different snapshot request")
+        state = saved.get("snapshot_state")
+        if state == "pending" and "problem_json" not in saved:
+            time.sleep(0.25)
+            continue
+        if state != "ready" or not isinstance(saved.get("problem_json"), str):
+            raise RemoteError("Worker returned invalid snapshot metadata")
+        text = saved["problem_json"]
+        problem = parse_problem_json(text)
+        solution = problem.get("solution") if isinstance(problem, dict) else None
+        if (not isinstance(solution, dict) or solution.get("status") not in {"feasible", "optimal"}
+                or type(solution.get("objective")) is not int
+                or not -(1 << 63) <= solution["objective"] < (1 << 63)):
+            raise RemoteError("Worker returned invalid snapshot solution metadata")
+        # The solve can improve after making this copy. Validate the copy's
+        # own bound, rather than comparing it with a newer observed job score.
+        saved_upper_bound(solution)
+        output.save(text)
+        print(f"Snapshot: {reply['job']['name']}; {solution['status']}: utility {solution['objective']}")
+        print(f"Saved: {output.path}", flush=True)
+        print("This copy did not stop or deliver the job.")
+        return 0
+
+
 def run_client(args):
+    invocation_directory = Path.cwd()
     selector = getattr(args, "job", None)
     if selector is not None:
         validate_selector(selector)
-    if args.command == "solve" and not valid_filename(args.input.name):
+    if args.command == "run" and not valid_filename(args.input.name):
         raise RemoteError("Input filename must be a printable basename of at most 255 UTF-8 bytes")
     output = OutputFile(args.output) if getattr(args, "output", None) is not None else None
     # Read/compile before connecting; the client input is never written by submission.
-    problem = read_problem(args.input) if args.command == "solve" else None
+    problem = read_problem(args.input) if args.command == "run" else None
     pending_submission = False
     accepted_name = None
     try:
         with connection(args) as (messenger, _transport):
+            if args.command == "workers" or args.command == "list" and args.all:
+                return run_discovery(messenger, args)
             ready = request(messenger, args, {"op": "ping"})
             instance = ready["instance"]
             if args.command == "stop" and ready.get("keep_best") is not True:
-                raise RemoteError("This worker does not support stop --keep-best. The job is unchanged.")
+                raise RemoteError("This worker does not support stopping with its best schedule. The job is unchanged.")
+            if args.command == "get" and ready.get("snapshot") is not True:
+                raise RemoteError("This worker does not support getting a live result copy. The job is unchanged.")
             if args.command == "list":
-                reply = request(messenger, args, {"op": "list", "instance": instance})
-                show_list(reply["jobs"])
-                return 0
-            if args.command == "solve":
+                payload = {"op": "list", "instance": instance}
+                if not args.live:
+                    reply = request(messenger, args, payload)
+                    print(f"Worker: {destination_label(args)}.", flush=True)
+                    show_list(reply["jobs"])
+                    return 0
+                print(f"Worker: {destination_label(args)}. Ctrl-C detaches.", flush=True)
+                display = QueueDisplay()
+                with AttachedRequests(messenger, args, instance) as monitor:
+                    recoveries = 0
+                    while True:
+                        reply = monitor.read(payload)
+                        if monitor.recoveries != recoveries:
+                            display.lines = 0
+                            recoveries = monitor.recoveries
+                        display.show(reply["jobs"])
+                        time.sleep(1.0)
+            if args.command == "run":
                 job_id = uuid.uuid4().hex
                 settings = {"backend": args.backend, "time_limit": 0}
                 if args.threads is not None:
@@ -638,40 +1052,59 @@ def run_client(args):
                     raise
                 pending_submission = False
                 accepted_name = accepted["job"]["name"]
+                if output is None:
+                    output = AutomaticOutput(invocation_directory, accepted_name)
                 progress = Progress()
                 progress.show(accepted)
-                print(f"Accepted by {args.worker}.", flush=True)
+                print(f"Accepted by {destination_label(args)}.", flush=True)
+                print(f"Output (planned): {output.path}", flush=True)
                 return wait_for_result(messenger, args, instance, job_id, output, progress, initial=accepted)
-            payload = {"op": "status" if args.command == "result" else args.command,
+            payload = {"op": "status" if args.command in {"result", "get"} else args.command,
                        "instance": instance, "job": selector}
             if args.command == "priority":
                 payload["priority"] = args.priority
             reply = request(messenger, args, payload)
+            if args.command == "get":
+                accepted_name = reply["job"]["name"]
+                if output is None:
+                    output = AutomaticOutput(invocation_directory, accepted_name)
+                print(f"Worker: {destination_label(args)}.", flush=True)
+                print(f"Output (planned): {output.path}", flush=True)
+                with AttachedRequests(messenger, args, instance) as monitor:
+                    return get_snapshot(monitor, args, reply, output)
             if args.command == "result" or args.command == "stop" and output is not None:
                 accepted_name = reply["job"]["name"]
+                if output is None:
+                    output = AutomaticOutput(invocation_directory, accepted_name)
+                print(f"Output (planned): {output.path}", flush=True)
                 # Resolve the public selector once, then keep every poll and the
                 # eventual answer bound to this exact job and worker instance.
                 return wait_for_result(messenger, args, instance, reply["job"]["job_id"],
                                        output, Progress(), initial=reply)
             if args.command == "status":
+                if args.live:
+                    accepted_name = reply["job"]["name"]
+                    print(f"Worker: {destination_label(args)}. Ctrl-C detaches.", flush=True)
+                    with AttachedRequests(messenger, args, instance) as monitor:
+                        return watch_status(monitor, reply)
                 show_job(reply, details=True)
             else:
                 show_control(args.command, reply)
             return 0
     except KeyboardInterrupt:
         if pending_submission:
-            print("Stopped waiting for acceptance. Run remote.py list before submitting again.", file=sys.stderr)
+            print("Stopped waiting for acceptance. Run orcas-remote list before submitting again.", file=sys.stderr)
         elif accepted_name is not None and args.command == "stop":
-            print(f"Stopped waiting. Use remote.py result {accepted_name} -o FILE to retrieve the outcome.",
+            print(f"Stopped waiting. Use orcas-remote result {accepted_name} to retrieve the outcome.",
                   file=sys.stderr)
         elif accepted_name is not None:
             print(f"Stopped waiting. {accepted_name} was not cancelled.", file=sys.stderr)
         else:
-            print("Stopped waiting. Use remote.py list to check the worker.", file=sys.stderr)
+            print("Stopped waiting. Use orcas-remote list to check the worker.", file=sys.stderr)
         return 130
     except (RemoteError, OSError, ValueError, TypeError, RecursionError):
         if pending_submission:
-            print("Submission acceptance is uncertain. Run remote.py list before submitting again.", file=sys.stderr)
+            print("Submission acceptance is uncertain. Run orcas-remote list before submitting again.", file=sys.stderr)
         raise
 
 
@@ -703,20 +1136,31 @@ def positive_integer(value):
 
 
 def parser():
-    result = argparse.ArgumentParser(description=__doc__)
+    result = argparse.ArgumentParser(prog="orcas-remote", description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
     descriptions = {
-        "solve": "Start a solve and stay attached through all requested work.",
-        "status": "Inspect an existing job without waiting.",
+        "worker": "Start a worker with its own solver queue.",
+        "list": "Show jobs and progress; --all includes other workers, --live refreshes.",
+        "pause": "Hold a job until explicitly resumed.",
+        "resume": "Release a manual hold; priority determines when the job runs.",
+        "priority": "Change a job's priority without releasing its hold.",
+        "cancel": "Cancel remaining work without saving the live search incumbent.",
+        "run": "Start a solve and stay attached through all requested work.",
+        "status": "Inspect a job; --live monitors without saving or delivering its result.",
         "result": "Reattach to a job, saving its answer and waiting for requested uniqueness.",
-        "stop": "Ask CP-SAT to finish with its best feasible schedule. Use -o to wait and save it."
+        "get": "Save a copy of the best available schedule without stopping or delivering the job.",
+        "stop": "Ask CP-SAT to finish with its best feasible schedule. Use -o to wait and save it.",
+        "config": "Show or save default broker and client worker settings.",
+        "workers": "Discover available ORCAS workers on this broker."
     }
-    for command in ("worker", "solve", "list", "status", "result",
+    for command in ("worker", "run", "list", "status", "result", "get", "workers", "config",
                     "pause", "resume", "priority", "cancel", "stop"):
         part = commands.add_parser(command, help=descriptions.get(command),
                                    description=descriptions.get(command))
-        part.add_argument("--server", default=os.environ.get("ORCAS_NATS_SERVER", "nats://127.0.0.1:4222"),
-                          help="NATS URL (default: ORCAS_NATS_SERVER or localhost:4222)")
+        part.add_argument("--server", help="NATS URL (overrides environment and saved defaults)")
+        if command == "config":
+            part.add_argument("--worker", help="save this default client worker name")
+            continue
         part.add_argument("--request-timeout", type=positive, default=5.0,
                           help="seconds per network request; does not limit the solve")
         if command == "worker":
@@ -725,8 +1169,13 @@ def parser():
             part.add_argument("--max-jobs", type=positive_integer, default=16,
                               help="maximum retained jobs, including queued, paused and completed jobs")
         else:
-            part.add_argument("--worker", default="orcas-dibbles", help="worker Messenger name")
-        if command == "solve":
+            part.add_argument("--worker", help="worker Messenger name (overrides environment and saved defaults)")
+        if command == "list":
+            part.add_argument("--live", action="store_true", help="keep monitoring the queue until Ctrl-C")
+            part.add_argument("--all", action="store_true", help="show queues from all discovered ORCAS workers")
+        if command == "workers":
+            part.add_argument("--live", action="store_true", help="keep discovering and observing workers until Ctrl-C")
+        if command == "run":
             part.add_argument("input", type=Path, help="problem JSON or Echo source")
             part.add_argument("--backend", choices=("cp_sat", "cbc", "highs", "glpk", "scip"), default="cp_sat")
             part.add_argument("--priority", type=nonnegative, default=0,
@@ -737,25 +1186,34 @@ def parser():
             part.add_argument("--seed", type=nonnegative)
             part.add_argument("--uniqueness", action="store_true",
                               help="check whether the optimal event schedule is unique (unlimited analysis)")
-        elif command in {"status", "result", "pause", "resume", "priority", "cancel", "stop"}:
+        elif command in {"status", "result", "get", "pause", "resume", "priority", "cancel", "stop"}:
             part.add_argument("job", help="job name or number shown by list, such as camera-00001 or 1")
             if command == "priority":
                 part.add_argument("priority", type=nonnegative, help="new priority; higher values run first")
-            elif command == "stop":
-                part.add_argument("--keep-best", action="store_true", required=True,
-                                  help="finish with the best validated schedule found so far")
-        if command in {"solve", "result", "stop"}:
-            part.add_argument("-o", "--output", type=Path, required=command != "stop",
-                              help="save the solved problem here")
+            elif command == "status":
+                part.add_argument("--live", action="store_true", help="monitor until the job finishes; Ctrl-C detaches")
+        if command in {"run", "result", "get", "stop"}:
+            part.add_argument("-o", "--output", type=Path,
+                              help="save here (run/result/get otherwise create a unique JOB.result.json in the current directory)")
     return result
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "config":
+            if args.server is not None or args.worker is not None:
+                path = save_remote(server=args.server, worker=args.worker)
+                print(f"Saved configuration: {path}")
+            server, worker = resolve_remote(server=args.server, worker=args.worker)
+            print(f"Server: {display_server(server)}\nWorker: {worker}\nConfig: {config_path()}")
+            return 0
+        args.server, args.worker = resolve_remote(server=args.server, worker=getattr(args, "worker", None))
+        if args.command == "worker":
+            args.name = checked_worker(args.name)
         return run_worker(args) if args.command == "worker" else run_client(args)
     except (RemoteError, OSError, ValueError, TypeError, RecursionError) as error:
-        print(f"remote.py: {error}", file=sys.stderr)
+        print(f"orcas-remote: {error}", file=sys.stderr)
         return 1
 
 

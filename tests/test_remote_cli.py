@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -24,12 +25,17 @@ class FakeMessenger:
     def __init__(self, respond):
         self.respond = respond
         self.requests = []
+        self.recipients = []
         self.closed = False
 
     def request(self, recipient, payload, timeout):
+        self.recipients.append(recipient)
         request = json.loads(payload)
         self.requests.append(request)
         return remote.encode(self.respond(request))
+
+    def discover(self, *, timeout, group):
+        return ()
 
 
 class RemoteClientTests(unittest.TestCase):
@@ -43,10 +49,13 @@ class RemoteClientTests(unittest.TestCase):
         self.output.write_bytes(b"previous answer\n")
         self.stdout = io.StringIO()
         self.stderr = io.StringIO()
+        self.connections = []
 
     @staticmethod
     def reply(request, state="succeeded", text=None):
         reply = {"ok": True, "instance": INSTANCE}
+        if request["op"] == "snapshot":
+            reply["request_id"] = request["request_id"]
         if request["op"] != "ping":
             filename = request.get("filename", "source.json")
             reply["job"] = {"job_id": request.get("job_id", JOB_ID), "state": state, "backend": "cp_sat",
@@ -87,6 +96,7 @@ class RemoteClientTests(unittest.TestCase):
 
         @contextlib.contextmanager
         def connection(arguments, on_event=None):
+            self.connections.append(arguments)
             try:
                 yield messenger, None
             finally:
@@ -102,7 +112,7 @@ class RemoteClientTests(unittest.TestCase):
         original = '{"value":1.000000000000000000000001,"tiny":1e-900,"x":1,"x":2}\n'
         self.source.write_text(original, encoding="utf-8")
         code, messenger = self.run_client(
-            ["solve", str(self.source), "-o", str(self.output)],
+            ["run", str(self.source), "-o", str(self.output)],
             lambda request: self.reply(request, text=self.solved()))
         self.assertEqual(code, 0, self.stderr.getvalue())
         self.assertEqual([r["op"] for r in messenger.requests], ["ping", "submit", "result", "ack"])
@@ -116,7 +126,7 @@ class RemoteClientTests(unittest.TestCase):
 
     def test_priority_submission_preserves_settings_and_reports_queued_acceptance(self):
         code, messenger = self.run_client(
-            ["solve", str(self.source), "-o", str(self.output), "--priority", "10", "--seed", "7"],
+            ["run", str(self.source), "-o", str(self.output), "--priority", "10", "--seed", "7"],
             lambda request: self.reply(request, state="queued" if request["op"] == "submit" else "succeeded",
                                        text=self.solved() if request["op"] == "result" else None))
         self.assertEqual(code, 0, self.stderr.getvalue())
@@ -130,7 +140,7 @@ class RemoteClientTests(unittest.TestCase):
         source = self.folder / "Camera mission α.json"
         source.write_text(self.source.read_text())
         code, messenger = self.run_client(
-            ["solve", str(source), "-o", str(self.output)],
+            ["run", str(source), "-o", str(self.output)],
             lambda request: self.reply({**request, "filename": source.name}, text=self.solved()))
         self.assertEqual(code, 0, self.stderr.getvalue())
         self.assertEqual(messenger.requests[1]["filename"], source.name)
@@ -140,7 +150,7 @@ class RemoteClientTests(unittest.TestCase):
     def test_invalid_names_and_old_handles_fail_before_connecting(self):
         bad_file = self.folder / "bad\nfile.json"
         bad_file.write_text(self.source.read_text())
-        arguments = [["solve", str(bad_file), "-o", str(self.output)]]
+        arguments = [["run", str(bad_file), "-o", str(self.output)]]
         arguments += [["pause", value] for value in ("0", "00000", "", "bad\nname", INSTANCE + "/" + JOB_ID)]
         for args in arguments:
             with self.subTest(args=args), patch.object(remote, "connection") as connection, \
@@ -181,7 +191,8 @@ class RemoteClientTests(unittest.TestCase):
     def test_empty_list_is_clear(self):
         code, _ = self.run_client(["list"], lambda request: {"ok": True, "instance": INSTANCE, "jobs": []})
         self.assertEqual(code, 0)
-        self.assertEqual(self.stdout.getvalue(), "No jobs.\n")
+        self.assertIn("Worker: orcas-dibbles via nats://127.0.0.1:4222.", self.stdout.getvalue())
+        self.assertTrue(self.stdout.getvalue().endswith("No jobs.\n"))
 
     def test_list_is_a_readable_table_without_protocol_identifiers(self):
         jobs = [self.reply({"op": "status", "job_id": JOB_ID}, "succeeded")["job"],
@@ -198,8 +209,8 @@ class RemoteClientTests(unittest.TestCase):
         self.assertEqual(code, 0, self.stderr.getvalue())
         self.assertEqual(messenger.requests, [{"op": "ping"}, {"op": "list", "instance": INSTANCE}])
         output = self.stdout.getvalue()
-        self.assertRegex(output, r"ID\s+JOB\s+STATE\s+PRIORITY\s+ANSWER\s+UTILITY\s+UNIQUENESS")
-        self.assertRegex(output, r"00001\s+source-00001\s+succeeded\s+0\s+yes\s+26\s+multiple")
+        self.assertRegex(output, r"ID\s+JOB\s+STATE\s+PRIORITY\s+BEST\s+UPPER\s+GAP\s+ACTIVE")
+        self.assertRegex(output, r"00001\s+source-00001\s+succeeded\s+0\s+26\s+-\s+-\s+0.1s")
         self.assertIn("paused (held)", output)
         self.assertNotIn(INSTANCE, output)
         self.assertNotIn(JOB_ID, output)
@@ -251,7 +262,7 @@ class RemoteClientTests(unittest.TestCase):
 
         with patch.object(remote.time, "sleep"):
             code, messenger = self.run_client(
-                ["solve", str(self.source), "--priority", "3", "-o", str(self.output)], respond)
+                ["run", str(self.source), "--priority", "3", "-o", str(self.output)], respond)
         self.assertEqual(code, 0, self.stderr.getvalue())
         self.assertEqual([request["op"] for request in messenger.requests],
                          ["ping", "submit", "status", "status", "status", "status", "result", "ack"])
@@ -286,7 +297,7 @@ class RemoteClientTests(unittest.TestCase):
             return reply
 
         with patch.object(remote.time, "sleep"):
-            code, _ = self.run_client(["solve", str(self.source), "--uniqueness", "-o", str(self.output)], respond)
+            code, _ = self.run_client(["run", str(self.source), "--uniqueness", "-o", str(self.output)], respond)
         self.assertEqual(code, 0, self.stderr.getvalue())
         lines = self.stdout.getvalue().splitlines()
         self.assertEqual(lines.count("Job: source-00001"), 1)
@@ -308,13 +319,13 @@ class RemoteClientTests(unittest.TestCase):
         self.assertIn("Gap: 59", text)
         self.assertRegex(text, r"Last improvement: 12\.5\d* s ago")
 
-    def test_status_of_legacy_worker_does_not_invent_search_progress(self):
+    def test_status_requires_current_worker_progress_metadata(self):
         reply = self.reply({"op": "status"}, "running")
         for key in ("phase", "primary_available"):
             del reply["job"][key]
         code, _ = self.run_client(["status", JOB], lambda _: reply)
-        self.assertEqual(code, 0, self.stderr.getvalue())
-        self.assertIn("State: running", self.stdout.getvalue())
+        self.assertEqual(code, 1)
+        self.assertIn("invalid progress metadata", self.stderr.getvalue())
         self.assertNotIn("Best score:", self.stdout.getvalue())
         self.assertNotIn("Checking uniqueness", self.stdout.getvalue())
 
@@ -347,7 +358,7 @@ class RemoteClientTests(unittest.TestCase):
             return reply
 
         with patch.object(remote.time, "sleep"):
-            code, messenger = self.run_client(["stop", "1", "--keep-best", "-o", str(self.output)],
+            code, messenger = self.run_client(["stop", "1", "-o", str(self.output)],
                                               respond, auto_ping=False, auto_ack=False)
         self.assertEqual(code, 0, self.stderr.getvalue())
         operations = [request["op"] for request in messenger.requests]
@@ -357,16 +368,16 @@ class RemoteClientTests(unittest.TestCase):
         self.assertNotIn("cancel", operations)
         self.assertEqual(self.output.read_text(), text)
 
-    def test_old_worker_keep_best_is_rejected_before_changing_job(self):
-        code, messenger = self.run_client(["stop", "1", "--keep-best", "-o", str(self.output)],
-                                          lambda _: self.fail("Do not stop an older worker"))
+    def test_missing_keep_best_capability_is_rejected_before_changing_job(self):
+        code, messenger = self.run_client(["stop", "1", "-o", str(self.output)],
+                                          lambda _: self.fail("Do not stop without the advertised capability"))
         self.assertNotEqual(code, 0)
         self.assertEqual([r["op"] for r in messenger.requests], ["ping"])
         self.assertEqual(self.output.read_text(), "previous answer\n")
 
     def test_fast_solve_does_not_invent_running_or_uniqueness_progress(self):
         code, _ = self.run_client(
-            ["solve", str(self.source), "-o", str(self.output)],
+            ["run", str(self.source), "-o", str(self.output)],
             lambda request: self.reply(request, "queued" if request["op"] == "submit" else "succeeded",
                                        self.solved() if request["op"] == "result" else None))
         self.assertEqual(code, 0, self.stderr.getvalue())
@@ -406,7 +417,7 @@ class RemoteClientTests(unittest.TestCase):
     def test_solve_and_result_save_primary_then_wait_save_report_and_ack(self):
         saved = json.loads(self.solved())
         saved["solution"]["uniqueness"] = {"status": "multiple"}
-        for command in ("result", "solve"):
+        for command in ("result", "run"):
             stage = "solving"
             result_count = 0
 
@@ -431,7 +442,7 @@ class RemoteClientTests(unittest.TestCase):
             self.stdout.truncate()
             self.output.write_text("previous answer\n")
             args = (["result", "1"] if command == "result" else
-                    ["solve", str(self.source), "--uniqueness"])
+                    ["run", str(self.source), "--uniqueness"])
             with self.subTest(command=command), patch.object(remote.time, "sleep"):
                 code, messenger = self.run_client(args + ["-o", str(self.output)], respond)
                 self.assertEqual(code, 0, self.stderr.getvalue())
@@ -480,7 +491,7 @@ class RemoteClientTests(unittest.TestCase):
             self.stdout.truncate()
             with self.subTest(state=state):
                 code, messenger = self.run_client(
-                    ["solve", str(self.source), "--uniqueness", "-o", str(self.output)],
+                    ["run", str(self.source), "--uniqueness", "-o", str(self.output)],
                     lambda request: self.reply(request, "queued") if request["op"] == "submit" else
                     self.primary_reply(request, state, include_result=request["op"] == "result"))
                 self.assertEqual(code, 1)
@@ -539,7 +550,7 @@ class RemoteClientTests(unittest.TestCase):
             return reply
 
         with patch.object(remote.time, "sleep"):
-            code, _ = self.run_client(["solve", str(self.source), "--uniqueness", "-o", str(self.output)], respond)
+            code, _ = self.run_client(["run", str(self.source), "--uniqueness", "-o", str(self.output)], respond)
         self.assertEqual(code, 0, self.stderr.getvalue())
         self.assertEqual([line for line in self.stdout.getvalue().splitlines() if line.startswith("Phase:")],
                          ["Phase: Checking uniqueness", "Phase: Uniqueness report ready"])
@@ -568,16 +579,16 @@ class RemoteClientTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertEqual(self.output.read_bytes(), b"previous answer\n")
                 self.assertNotIn("Traceback", self.stderr.getvalue())
-        for command in ("solve", "result"):
+        for command in ("run", "result"):
             def regress(request):
                 if request["op"] == "submit":
                     return self.reply(request, "queued")
                 if request["op"] == "status":
                     return self.reply(request, "succeeded")
-                return (self.primary_reply(request) if command == "solve" else
+                return (self.primary_reply(request) if command == "run" else
                         self.reply(request, "running"))
 
-            args = ["solve", str(self.source), "--uniqueness"] if command == "solve" else ["result", JOB]
+            args = ["run", str(self.source), "--uniqueness"] if command == "run" else ["result", JOB]
             with self.subTest(command=command), patch.object(remote.time, "sleep"):
                 code, _ = self.run_client(args + ["-o", str(self.output)], regress)
                 self.assertEqual(code, 1)
@@ -648,7 +659,7 @@ class RemoteClientTests(unittest.TestCase):
         self.assertIn("Utility: 26", self.stdout.getvalue())
         code, _ = self.run_client(["list"], lambda _: {"ok": True, "instance": INSTANCE, "jobs": [reply["job"]]})
         self.assertEqual(code, 0, self.stderr.getvalue())
-        self.assertRegex(self.stdout.getvalue(), r"paused \(held\) / uniqueness\s+0\s+yes\s+26")
+        self.assertRegex(self.stdout.getvalue(), r"paused \(held\) / uniqueness\s+0\s+26")
 
     def test_missing_or_inconsistent_progress_metadata_is_a_clean_error(self):
         valid = self.primary_reply({"op": "status"}, include_result=False)
@@ -712,7 +723,7 @@ class RemoteClientTests(unittest.TestCase):
             return reply
 
         code, messenger = self.run_client(
-            ["solve", str(self.source), "--uniqueness", "-o", str(self.output)], respond)
+            ["run", str(self.source), "--uniqueness", "-o", str(self.output)], respond)
         self.assertEqual(code, 0, self.stderr.getvalue())
         self.assertIs(messenger.requests[1]["settings"]["uniqueness"], True)
         self.assertEqual(json.loads(self.output.read_text()), saved)
@@ -733,7 +744,7 @@ class RemoteClientTests(unittest.TestCase):
 
             with self.subTest(report=report):
                 code, _ = self.run_client(
-                    ["solve", str(self.source), "--uniqueness", "-o", str(self.output)], respond)
+                    ["run", str(self.source), "--uniqueness", "-o", str(self.output)], respond)
                 self.assertEqual(code, 1)
                 self.assertEqual(self.output.read_bytes(), b"previous answer\n")
 
@@ -801,6 +812,20 @@ class RemoteClientTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertEqual(self.output.read_bytes(), b"previous answer\n")
 
+    def test_two_clients_can_save_identical_result_to_the_same_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "answer.json"
+            path.write_text("previous answer\n")
+            first = remote.OutputFile(path)
+            second = remote.OutputFile(path)
+            first.save('{"solution": "same checked answer"}\n')
+            second.save('{"solution": "same checked answer"}\n')
+            self.assertEqual(first.before, second.before)
+            path.write_text("a different user edit\n")
+            with self.assertRaises(remote.RemoteError):
+                second.save('{"solution": "same checked answer"}\n')
+            self.assertEqual(path.read_text(), "a different user edit\n")
+
     def test_concurrent_user_edit_wins_over_arriving_remote_result(self):
         def respond(request):
             self.output.write_bytes(b"user edit while solving\n")
@@ -841,19 +866,19 @@ class RemoteClientTests(unittest.TestCase):
                 raise remote.RemoteError("acceptance reply timed out")
             return self.reply(request)
 
-        code, messenger = self.run_client(["solve", str(self.source), "-o", str(self.output)], respond)
+        code, messenger = self.run_client(["run", str(self.source), "-o", str(self.output)], respond)
         self.assertEqual(code, 1)
         submit = messenger.requests[-1]
         self.assertNotIn(INSTANCE, self.stdout.getvalue() + self.stderr.getvalue())
         self.assertNotIn(submit["job_id"], self.stdout.getvalue() + self.stderr.getvalue())
         self.assertIn("acceptance is uncertain", self.stderr.getvalue())
-        self.assertIn("remote.py list", self.stderr.getvalue())
+        self.assertIn("orcas-remote list", self.stderr.getvalue())
         self.assertNotIn("Job:", self.stdout.getvalue())
         self.assertNotIn("Accepted by", self.stdout.getvalue())
         self.assertEqual([r["op"] for r in messenger.requests], ["ping", "submit"])
 
     def test_explicit_submission_rejection_is_distinct_from_lost_acknowledgement(self):
-        code, _ = self.run_client(["solve", str(self.source), "-o", str(self.output)], lambda request: {
+        code, _ = self.run_client(["run", str(self.source), "-o", str(self.output)], lambda request: {
             "ok": False, "instance": INSTANCE, "error": "capacity", "message": "Worker is full"})
         self.assertEqual(code, 1)
         self.assertIn("capacity: Worker is full", self.stderr.getvalue())
@@ -861,19 +886,19 @@ class RemoteClientTests(unittest.TestCase):
         self.assertNotIn("Accepted", self.stdout.getvalue())
 
     def test_oversized_acceptance_reply_still_requires_checking_the_job_list(self):
-        code, _ = self.run_client(["solve", str(self.source), "-o", str(self.output)], lambda request: {
+        code, _ = self.run_client(["run", str(self.source), "-o", str(self.output)], lambda request: {
             "ok": False, "instance": INSTANCE, "error": "reply_too_large", "message": "The reply is too large"})
         self.assertEqual(code, 1)
         self.assertIn("acceptance is uncertain", self.stderr.getvalue())
-        self.assertIn("remote.py list", self.stderr.getvalue())
+        self.assertIn("orcas-remote list", self.stderr.getvalue())
 
     def test_interrupt_before_acceptance_points_to_list_without_a_fake_job_name(self):
         def respond(request):
             raise KeyboardInterrupt
 
-        code, messenger = self.run_client(["solve", str(self.source), "-o", str(self.output)], respond)
+        code, messenger = self.run_client(["run", str(self.source), "-o", str(self.output)], respond)
         self.assertEqual(code, 130)
-        self.assertIn("remote.py list", self.stderr.getvalue())
+        self.assertIn("orcas-remote list", self.stderr.getvalue())
         self.assertNotIn("Job:", self.stdout.getvalue())
         self.assertNotIn(messenger.requests[-1]["job_id"], self.stderr.getvalue())
 
@@ -881,7 +906,7 @@ class RemoteClientTests(unittest.TestCase):
         def respond(request):
             raise remote.RemoteError("Worker did not reply")
 
-        code, messenger = self.run_client(["solve", str(self.source), "-o", str(self.output)], respond, auto_ping=False)
+        code, messenger = self.run_client(["run", str(self.source), "-o", str(self.output)], respond, auto_ping=False)
         self.assertEqual(code, 1)
         self.assertEqual(messenger.requests, [{"op": "ping"}])
         self.assertNotIn("uncertain", self.stderr.getvalue())
@@ -893,7 +918,7 @@ class RemoteClientTests(unittest.TestCase):
                 raise KeyboardInterrupt
             return self.reply(request, state="running")
 
-        code, messenger = self.run_client(["solve", str(self.source), "-o", str(self.output)], respond)
+        code, messenger = self.run_client(["run", str(self.source), "-o", str(self.output)], respond)
         self.assertEqual(code, 130)
         self.assertIn("not cancelled", self.stderr.getvalue())
         self.assertEqual(self.output.read_bytes(), b"previous answer\n")
@@ -912,9 +937,10 @@ class RemoteClientTests(unittest.TestCase):
         self.assertNotIn("Traceback", self.stderr.getvalue())
 
     def test_removed_commands_and_switches_are_rejected_before_connecting(self):
-        arguments = [[command] for command in ("submit", "ping", "forget")]
+        arguments = [[command] for command in ("submit", "ping", "forget", "solve", "configure", "snapshot", "switch")]
+        arguments += [["stop", "1", "--keep-best"], ["status", "1", "--watch"], ["list", "--watch"]]
         arguments += [["result", "1", option, "-o", str(self.output)] for option in ("--wait", "--primary")]
-        arguments += [["solve", str(self.source), "-o", str(self.output), option, value]
+        arguments += [["run", str(self.source), "-o", str(self.output), option, value]
                       for option, value in (("--prefix", "custom"), ("--name", "client"), ("--time-limit", "0"))]
         arguments += [["worker", "--max-document-bytes", "1000"], ["worker", "--prefix", "custom"]]
         for args in arguments:
@@ -1068,7 +1094,7 @@ class RemoteClientTests(unittest.TestCase):
                         patch.object(remote, "connection") as connection, \
                         contextlib.redirect_stderr(self.stderr):
                     with self.assertRaises(SystemExit) as error:
-                        remote.main(["solve", str(self.source), "-o", str(self.output), option, value])
+                        remote.main(["run", str(self.source), "-o", str(self.output), option, value])
                     self.assertEqual(error.exception.code, 2)
                     connection.assert_not_called()
 
@@ -1080,6 +1106,318 @@ class RemoteClientTests(unittest.TestCase):
                     remote.main(["priority", JOB, value])
                 self.assertEqual(error.exception.code, 2)
                 connection.assert_not_called()
+
+    def test_queue_uses_live_scores_and_preserves_zero_negative_and_missing_values(self):
+        jobs = []
+        for number, progress in enumerate(({"best_score": 0, "best_bound": 0},
+                                            {"best_score": -34, "best_bound": -32},
+                                            {"best_bound": 0}), 1):
+            job = self.reply({"op": "status", "job_id": str(number) * 32}, "running")["job"]
+            job.update(number=number, name=f"source-{number:05d}", **progress)
+            jobs.append(job)
+        code, _ = self.run_client(["list"], lambda _: {"ok": True, "instance": INSTANCE, "jobs": jobs})
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        lines = self.stdout.getvalue()
+        self.assertRegex(lines, r"source-00001\s+running / solving\s+0\s+0\s+0\s+0\s+0.1s")
+        self.assertRegex(lines, r"source-00002\s+running / solving\s+0\s+-34\s+-32\s+2\s+0.1s")
+        self.assertRegex(lines, r"source-00003\s+running / solving\s+0\s+-\s+0\s+-\s+0.1s")
+        self.assertNotIn("ANSWER", lines)
+
+    def test_default_queue_retains_terminal_jobs_until_delivery(self):
+        job = self.reply({"op": "status"})["job"]
+        code, _ = self.run_client(["list"], lambda _: {"ok": True, "instance": INSTANCE, "jobs": [job]})
+        self.assertEqual(code, 0)
+        self.assertIn(JOB, self.stdout.getvalue())
+
+    def test_live_status_only_observes_and_exits_on_terminal_state(self):
+        states = iter(("running", "paused", "succeeded"))
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(["status", "1", "--live"],
+                                               lambda request: self.reply(request, next(states)))
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertEqual([r["op"] for r in messenger.requests], ["ping", "status", "status", "status"])
+        self.assertEqual(messenger.requests[1]["job"], "1")
+        self.assertTrue(all(r.get("job_id") == JOB_ID for r in messenger.requests[2:]))
+        self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+        self.assertNotIn("Saved:", self.stdout.getvalue())
+
+    def test_live_status_reconnects_exact_job_and_worker_without_ack_or_resubmission(self):
+        polls = 0
+
+        def respond(request):
+            nonlocal polls
+            polls += 1
+            if polls == 2:
+                raise TimeoutError("worker did not reply")
+            return self.reply(request, "running" if polls == 1 else "succeeded")
+
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(["status", "1", "--live"], respond)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertEqual([r["op"] for r in messenger.requests], ["ping", "status", "status", "ping", "status"])
+        self.assertEqual(messenger.requests[2], messenger.requests[4])
+        self.assertEqual(self.stderr.getvalue().count("Connection lost:"), 1)
+        self.assertIn("Last-known state is stale", self.stderr.getvalue())
+        self.assertEqual(self.stdout.getvalue().count("Connection restored:"), 1)
+
+    def test_live_monitor_reconnect_stops_if_worker_restarted(self):
+        pings = 0
+
+        def respond(request):
+            nonlocal pings
+            if request["op"] == "ping":
+                pings += 1
+                return {**self.reply(request), "instance": INSTANCE if pings == 1 else "b" * 32}
+            if "job_id" in request:
+                raise TimeoutError("disconnected")
+            return self.reply(request, "running")
+
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(["status", "1", "--live"], respond, auto_ping=False)
+        self.assertEqual(code, 1)
+        self.assertIn("worker restarted", self.stderr.getvalue())
+        self.assertEqual(messenger.requests[-1], {"op": "ping"})
+        self.assertFalse(any(r["op"] in {"submit", "ack", "cancel"} for r in messenger.requests))
+
+    def test_live_queue_interrupt_only_detaches(self):
+        with patch.object(remote.time, "sleep", side_effect=KeyboardInterrupt):
+            code, messenger = self.run_client(["list", "--live"],
+                                               lambda _: {"ok": True, "instance": INSTANCE, "jobs": []})
+        self.assertEqual(code, 130)
+        self.assertEqual([r["op"] for r in messenger.requests], ["ping", "list"])
+        self.assertIn("No jobs.", self.stdout.getvalue())
+
+    def test_get_snapshot_does_not_ack_stop_or_compare_a_newer_live_score(self):
+        snapshots = 0
+        text = '{"solution":{"status":"feasible","objective":25,"best_bound":30}}'
+
+        def respond(request):
+            nonlocal snapshots
+            if request["op"] == "ping":
+                return {**self.reply(request), "snapshot": True}
+            reply = self.reply(request, "running")
+            reply["job"].update(best_score=26, best_bound=30)
+            if request["op"] == "snapshot":
+                snapshots += 1
+                reply["snapshot_state"] = "pending" if snapshots == 1 else "ready"
+                if snapshots > 1:
+                    reply["problem_json"] = text
+            return reply
+
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(["get", "1", "-o", str(self.output)], respond, auto_ping=False)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertEqual(self.output.read_text(), text)
+        self.assertEqual([r["op"] for r in messenger.requests], ["ping", "status", "snapshot", "snapshot"])
+        self.assertEqual(messenger.requests[-1], messenger.requests[-2])
+        self.assertIn("This copy did not stop or deliver the job", self.stdout.getvalue())
+
+    def test_get_requires_capability_and_preserves_existing_output_on_invalid_copy(self):
+        code, messenger = self.run_client(["get", "1", "-o", str(self.output)],
+                                           lambda _: self.fail("Must reject before querying the job"))
+        self.assertEqual(code, 1)
+        self.assertEqual([r["op"] for r in messenger.requests], ["ping"])
+        for text in ('{"solution":{"status":"feasible","objective":true}}',
+                     '{"solution":{"status":"feasible","objective":10,"best_bound":9}}'):
+            def respond(request):
+                if request["op"] == "ping":
+                    return {**self.reply(request), "snapshot": True}
+                reply = self.reply(request, "running")
+                if request["op"] == "snapshot":
+                    reply.update(snapshot_state="ready", problem_json=text)
+                return reply
+            with self.subTest(text=text):
+                code, messenger = self.run_client(["get", "1", "-o", str(self.output)], respond, auto_ping=False)
+                self.assertEqual(code, 1)
+                self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+                self.assertNotIn("ack", [r["op"] for r in messenger.requests])
+
+    def test_automatic_output_uses_invocation_directory_without_overwriting(self):
+        first = self.folder / f"{JOB}.result.json"
+        first.write_text("keep existing")
+        with patch.object(remote.Path, "cwd", return_value=self.folder):
+            code, _ = self.run_client(["result", "1"], lambda request: self.reply(request, text=self.solved()))
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        self.assertEqual(first.read_text(), "keep existing")
+        self.assertEqual((self.folder / f"{JOB}.2.result.json").read_text(), self.solved())
+        self.assertFalse(list(self.folder.glob(".remote-*")))
+
+    def test_automatic_output_does_not_overwrite_a_filename_claimed_during_save(self):
+        target = self.folder / f"{JOB}.result.json"
+        original_link = os.link
+        claimed = False
+
+        def competing_link(source, destination):
+            nonlocal claimed
+            if not claimed:
+                claimed = True
+                target.write_text("another process")
+            return original_link(source, destination)
+
+        output = remote.AutomaticOutput(self.folder, JOB)
+        with patch.object(remote.os, "link", side_effect=competing_link):
+            output.save(self.solved())
+        self.assertEqual(target.read_text(), "another process")
+        self.assertEqual(output.path.name, f"{JOB}.2.result.json")
+        output.path.write_text("user edit")
+        with self.assertRaisesRegex(remote.RemoteError, "Output changed"):
+            output.save(self.solved())
+
+    def test_timeout_error_names_redacted_destination_and_timeout(self):
+        def respond(request):
+            raise TimeoutError("timeout at nats://secret:password@broker.example:4222")
+        code, _ = self.run_client(["list", "--server", "nats://secret:password@broker.example:4222",
+                                   "--worker", "chosen-worker", "--request-timeout", "2"],
+                                  respond, auto_ping=False)
+        self.assertEqual(code, 1)
+        message = self.stderr.getvalue()
+        self.assertIn("chosen-worker", message)
+        self.assertIn("broker.example:4222", message)
+        self.assertIn("timeout 2 s", message)
+        self.assertNotIn("secret", message)
+        self.assertNotIn("password", message)
+
+    def test_workers_and_all_queues_discover_without_requiring_default_worker(self):
+        def respond(request):
+            if request["op"] == "ping":
+                return {**self.reply(request), "hardware": {
+                    "hostname": "host-one", "logical_cpus": 8,
+                    "memory_available_bytes": 8 * 1024 ** 3,
+                    "memory_total_bytes": 16 * 1024 ** 3, "load_1m": 0},
+                    "job_counts": {"running": 1, "queued": 0, "paused": 0, "held": 0}}
+            return {"ok": True, "instance": INSTANCE,
+                    "jobs": [self.reply({"op": "status"}, "running")["job"]]}
+
+        for command in (["workers"], ["list", "--all"]):
+            self.stdout.seek(0)
+            self.stdout.truncate()
+            with self.subTest(command=command), patch.object(FakeMessenger, "discover", return_value=("alpha", "beta")) as discover:
+                code, messenger = self.run_client(command + ["--worker", "offline-default"], respond, auto_ping=False)
+                self.assertEqual(code, 0, self.stderr.getvalue())
+                self.assertEqual(messenger.recipients, ["alpha", "alpha", "beta", "beta"])
+                self.assertEqual(discover.call_args.kwargs["group"], "orcas-workers")
+                self.assertIn("alpha", self.stdout.getvalue())
+                self.assertIn("beta", self.stdout.getvalue())
+                if command[0] == "workers":
+                    self.assertIn("host-one", self.stdout.getvalue())
+                    self.assertIn("8.0 GiB", self.stdout.getvalue())
+                else:
+                    self.assertEqual(self.stdout.getvalue().count(JOB), 2)
+
+    def test_saved_defaults_environment_and_flags_have_explicit_precedence(self):
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.folder / "config")}, clear=True):
+            with patch.object(remote, "connection") as connection, \
+                    contextlib.redirect_stdout(self.stdout):
+                self.assertEqual(remote.main(["config", "--server", "nats://saved:4222", "--worker", "saved-worker"]), 0)
+                connection.assert_not_called()
+            saved = json.loads(remote.config_path().read_text())
+            self.assertEqual(saved["server"], "nats://saved:4222")
+            self.assertEqual(saved["worker"], "saved-worker")
+            cases = [({}, [], "nats://saved:4222", "saved-worker"),
+                     ({"ORCAS_NATS_SERVER": "nats://environment:4222", "ORCAS_WORKER": "env-worker"},
+                      [], "nats://environment:4222", "env-worker"),
+                     ({"ORCAS_NATS_SERVER": "nats://environment:4222", "ORCAS_WORKER": "env-worker"},
+                      ["--server", "nats://explicit:4222", "--worker", "explicit-worker"],
+                      "nats://explicit:4222", "explicit-worker")]
+            for environment, flags, server, worker in cases:
+                with self.subTest(server=server), patch.dict(os.environ, environment):
+                    code, messenger = self.run_client(["list", *flags],
+                        lambda _: {"ok": True, "instance": INSTANCE, "jobs": []})
+                    self.assertEqual(code, 0, self.stderr.getvalue())
+                    self.assertEqual(self.connections[-1].server, server)
+                    self.assertEqual(messenger.recipients, [worker, worker])
+
+    def test_worker_registration_name_is_independent_of_client_default(self):
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.folder / "config"),
+                                    "ORCAS_WORKER": "different-client-default"}, clear=True), \
+                patch.object(remote, "run_worker", return_value=0) as run:
+            self.assertEqual(remote.main(["worker"]), 0)
+            self.assertEqual(run.call_args.args[0].name, "orcas-dibbles")
+            self.assertEqual(remote.main(["worker", "--name", "explicit-service-name"]), 0)
+            self.assertEqual(run.call_args.args[0].name, "explicit-service-name")
+
+    def test_get_concurrent_output_edit_is_preserved_without_ack(self):
+        def respond(request):
+            if request["op"] == "ping":
+                return {**self.reply(request), "snapshot": True}
+            reply = self.reply(request, "running")
+            if request["op"] == "snapshot":
+                self.output.write_text("user edit")
+                reply.update(snapshot_state="ready", problem_json=self.solved())
+            return reply
+        code, messenger = self.run_client(["get", "1", "-o", str(self.output)], respond, auto_ping=False)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.output.read_text(), "user edit")
+        self.assertIn("Output changed", self.stderr.getvalue())
+        self.assertFalse(any(r["op"] in {"ack", "stop", "cancel"} for r in messenger.requests))
+
+    def test_status_live_unknown_job_ends_without_claiming_a_lost_solution(self):
+        def respond(request):
+            if "job_id" in request:
+                return {"ok": False, "instance": INSTANCE, "error": "unknown_job", "message": "Already delivered"}
+            return self.reply(request, "running")
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(["status", "1", "--live"], respond)
+        self.assertEqual(code, 1)
+        self.assertIn("may have delivered its final result", self.stderr.getvalue())
+        self.assertNotIn("solution was lost", self.stderr.getvalue())
+        self.assertEqual([r["op"] for r in messenger.requests], ["ping", "status", "status"])
+
+    def test_live_table_keeps_long_names_without_cursor_corruption_or_clock_spam(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        stream = Terminal()
+        job = self.reply({"op": "status"}, "running")["job"]
+        job["name"] = "a-very-long-input-name-" * 5 + "00001"
+        with contextlib.redirect_stdout(stream), patch.object(remote.shutil, "get_terminal_size", return_value=os.terminal_size((60, 24))):
+            display = remote.QueueDisplay()
+            display.show([job])
+            first = stream.getvalue()
+            job["active_seconds"] = 100
+            display.show([job])
+        self.assertEqual(stream.getvalue(), first)
+        self.assertIn(job["name"], first)
+        self.assertNotIn("\x1b", first)
+
+    def test_live_all_workers_ignores_clock_only_changes(self):
+        job = self.reply({"op": "status"}, "running")["job"]
+        before = {"one": {"ready": {"instance": INSTANCE}, "jobs": [dict(job)], "stale": False}}
+        after = {"one": {"ready": {"instance": INSTANCE}, "jobs": [dict(job, active_seconds=5, elapsed_seconds=10)], "stale": False}}
+        self.assertEqual(remote.discovery_comparison(before), remote.discovery_comparison(after))
+        after["one"]["jobs"][0]["best_score"] = 0
+        self.assertNotEqual(remote.discovery_comparison(before), remote.discovery_comparison(after))
+
+    def test_live_terminal_resize_starts_fresh_instead_of_rewriting_wrapped_rows(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        stream = Terminal()
+        job = self.reply({"op": "status"}, "running")["job"]
+        with contextlib.redirect_stdout(stream), patch.object(remote.shutil, "get_terminal_size", side_effect=(os.terminal_size((200, 24)), os.terminal_size((40, 24)))):
+            display = remote.QueueDisplay()
+            display.show([job])
+            display.show([job])
+        self.assertNotIn("\x1b", stream.getvalue())
+        self.assertEqual(stream.getvalue().count(JOB), 2)
+
+    def test_automatic_output_trims_long_utf8_model_prefix_and_preserves_job_number(self):
+        source = self.folder / ("界" * 83 + ".json")
+        source.write_text(self.source.read_text())
+        job_name = source.stem + "-00001"
+        with patch.object(remote.Path, "cwd", return_value=self.folder):
+            for attempt in range(2):
+                code, _ = self.run_client(["run", str(source)],
+                    lambda request: self.reply({**request, "filename": source.name}, text=self.solved()))
+                self.assertEqual(code, 0, self.stderr.getvalue())
+        outputs = list(self.folder.glob("*.result.json"))
+        self.assertEqual(len(outputs), 2)
+        for path in outputs:
+            self.assertLessEqual(len(path.name.encode("utf-8")), 255)
+            self.assertRegex(path.name, r"-00001(?:\.2)?\.result\.json$")
+            self.assertEqual(path.read_text(), self.solved())
+            self.assertIn(str(path), self.stdout.getvalue())
+        self.assertIn(job_name, self.stdout.getvalue())
 
 
 if __name__ == "__main__":

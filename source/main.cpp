@@ -30,6 +30,7 @@
 #include "schedule_guidance.hpp"
 #include "schedule_uniqueness.hpp"
 #include "search_progress.hpp"
+#include "incumbent_snapshot.hpp"
 
 using json11::Json;
 
@@ -192,6 +193,7 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
         // candidate from this restricted search belongs in primary progress.
         seed_options.on_incumbent = {};
         seed_options.on_best_bound = {};
+        seed_options.on_solution = {};
         seed_options.time_limit_seconds = options.time_limit_seconds > 0
             ? std::min(1.0, options.time_limit_seconds * 0.1) : 1.0;
         Solution trial;
@@ -205,7 +207,6 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
                 solution.status = SolveStatus::Error;
                 return false;
             }
-            if (options.on_incumbent) options.on_incumbent(static_cast<double>(objective));
             incumbent = std::move(trial);
             // A proof/bound under provisional hint equalities is not a global proof/bound.
             incumbent.status = SolveStatus::Feasible;
@@ -215,6 +216,8 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
             model.solution_hint.clear();
             for (size_t i = 0; i < incumbent.var_values.size(); ++i)
                 model.solution_hint.push_back({VarId{static_cast<int>(i)}, incumbent.var_values[i]});
+            if (options.on_solution) options.on_solution(incumbent);
+            if (options.on_incumbent) options.on_incumbent(static_cast<double>(objective));
             std::cout << "Hint completion: validated incumbent, objective " << objective << "\n";
         } else {
             std::cout << "Hint completion: no incumbent; continuing with free hint decisions\n";
@@ -352,6 +355,7 @@ static Json::object report_uniqueness(const ProblemStatement &problem, const Neu
     SolveOptions analysis_options = options;
     analysis_options.on_incumbent = {};
     analysis_options.on_best_bound = {};
+    analysis_options.on_solution = {};
     analysis_options.time_limit_seconds = time_limit > 0 ? time_limit - seconds_since(started) : 0;
     if (time_limit > 0 && analysis_options.time_limit_seconds <= 0) {
         return report("undetermined", "analysis budget exhausted");
@@ -430,6 +434,108 @@ static bool save_result(const std::filesystem::path &path, const std::string &or
 	return ok;
 }
 
+static Json::object snapshot_requirements(const Json &root) {
+    auto result = root.object_items();
+    result.erase("solution");
+    return result;
+}
+
+static Json::object snapshot_settings(const SolveOptions &options, const Solution &solution) {
+    return {{"threads", solution.applied_threads ? Json(*solution.applied_threads) : Json()},
+            {"random_seed", solution.applied_seed ? Json(*solution.applied_seed) : Json()},
+            {"time_limit_seconds", options.time_limit_seconds > 0 ? Json(options.time_limit_seconds) : Json()},
+            {"relative_gap", 0.0}, {"absolute_gap", 0.0}};
+}
+
+// This mode only parses requirements and replays an event timeline. It neither
+// constructs a NeutralModel nor starts a solver, and works while its producer is
+// SIGSTOPed. The source and candidate are never modified.
+static int export_incumbent(const std::filesystem::path &original_path,
+                            const std::filesystem::path &candidate_path,
+                            const std::filesystem::path &output_path) {
+    const auto started = Clock::now();
+    auto fail = [](const std::string &message) {
+        std::cerr << "Incumbent export failed: " << message << "\n";
+        return 1;
+    };
+    std::string source_bytes, candidate_bytes, error;
+    if (!read_text(original_path, source_bytes) || !read_text(candidate_path, candidate_bytes))
+        return fail("cannot read original requirements or incumbent candidate");
+    const auto original = Json::parse(source_bytes, error);
+    if (!error.empty() || !original.is_object()) return fail("invalid original JSON: " + error);
+    const auto candidate = Json::parse(candidate_bytes, error);
+    if (!error.empty() || !candidate.is_object()) return fail("invalid candidate JSON: " + error);
+    if (candidate["format_version"] != Json(1) || candidate["backend"] != Json("cp_sat") ||
+        candidate["requirements"] != Json(snapshot_requirements(original)))
+        return fail("candidate format or original requirements do not match");
+    auto exact_integer = [](const Json &value, double minimum) {
+        const auto number = value.number_value();
+        return value.is_number() && std::isfinite(number) && std::trunc(number) == number &&
+               number >= minimum && number <= 9007199254740991.0;
+    };
+    if (!exact_integer(candidate["objective"], -9007199254740991.0))
+        return fail("candidate objective must be an exact JSON integer");
+    const auto &settings = candidate["settings"];
+    if (!settings.is_object() || settings["relative_gap"] != Json(0) || settings["absolute_gap"] != Json(0) ||
+        !(settings["threads"].is_null() || exact_integer(settings["threads"], 1)) ||
+        !(settings["random_seed"].is_null() || exact_integer(settings["random_seed"], 0)) ||
+        !(settings["time_limit_seconds"].is_null() ||
+          (settings["time_limit_seconds"].is_number() && std::isfinite(settings["time_limit_seconds"].number_value()) &&
+           settings["time_limit_seconds"].number_value() >= 0)) ||
+        candidate["solver_version"].string_value().empty())
+        return fail("invalid candidate solver metadata");
+    for (const auto *key : {"build", "solve"}) {
+        const auto value = candidate["timing_seconds"][key];
+        if (!value.is_number() || !std::isfinite(value.number_value()) || value.number_value() < 0)
+            return fail("invalid candidate timing metadata");
+    }
+    auto effective = snapshot_requirements(original);
+    if (!candidate["effective_requirements"].is_null()) {
+        if (!candidate["effective_requirements"].is_object()) return fail("invalid effective requirements");
+        auto supplied = candidate["effective_requirements"].object_items();
+        auto before = effective, after = supplied;
+        before.erase("event_start_locks");
+        after.erase("event_start_locks");
+        if (before != after) return fail("candidate changes original requirements");
+        effective = std::move(supplied);
+    }
+    ProblemStatement problem, original_problem;
+    EventTimeline events;
+    ResourceTimeline resources;
+    long long objective = 0;
+    if (!ProblemStatement::from_json(original, original_problem, error) ||
+        !ProblemStatement::from_json(Json(effective), problem, error) ||
+        !EventTimeline::from_json(candidate["event_timeline"], events, error) ||
+        !ScheduleValidator::validate(problem, events, resources, objective, error))
+        return fail("candidate schedule is invalid: " + error);
+    for (const auto &[id, starts] : original_problem.event_start_locks) {
+        const auto found = problem.event_start_locks.find(id);
+        if (found == problem.event_start_locks.end()) return fail("candidate removes required starts");
+        for (int start : starts)
+            if (std::find(found->second.begin(), found->second.end(), start) == found->second.end())
+                return fail("candidate removes required starts");
+    }
+    if (static_cast<long double>(objective) != candidate["objective"].number_value())
+        return fail("candidate objective differs from schedule replay");
+    const auto bound = candidate["best_bound"];
+    if (!bound.is_null() && (!bound.is_number() || !std::isfinite(bound.number_value()) ||
+                            bound.number_value() < static_cast<double>(objective)))
+        return fail("candidate bound contradicts schedule replay");
+    auto result = effective;
+    result["solution"] = Json::object{
+        {"status", "feasible"}, {"objective", static_cast<double>(objective)},
+        {"best_bound", bound}, {"backend", "cp_sat"},
+        {"solver_version", candidate["solver_version"]}, {"settings", settings},
+        {"timing_seconds", Json::object{{"build", candidate["timing_seconds"]["build"]},
+                                      {"solve", candidate["timing_seconds"]["solve"]},
+                                      {"check", rounded_seconds(seconds_since(started))}}},
+        {"event_timeline", events.to_json()}, {"resource_timeline", resources.to_json()}};
+    if (!incumbent_snapshot::atomic_write(output_path, pretty_dump(Json(result), 0, 2) + "\n", true))
+        return fail("cannot atomically create fresh output file");
+    std::cout << "Exported validated incumbent, objective " << objective << "\n";
+    return 0;
+}
+
 static void print_usage(const char *prog) {
 	std::cerr
 		<< "Usage: " << prog << " PROBLEM_DIR|PROBLEM_JSON [options]\n"
@@ -445,6 +551,8 @@ static void print_usage(const char *prog) {
 		<< "  --uniqueness-time-limit S                 Optional uniqueness check with its own positive time budget\n"
 		<< "  --seed N                                 CP-SAT random seed (default: 1)\n"
 		<< "  --progress-file FILE --stop-file FILE    CP-SAT progress snapshot and cooperative stop marker\n"
+		<< "  --incumbent-file FILE                    Retain live CP-SAT answers (requires progress/stop files)\n"
+		<< "  --export-incumbent ORIGINAL CANDIDATE OUTPUT  Validate and export a retained answer without solving\n"
 		<< "  --log-search                             Enable CP-SAT search progress logging\n"
 		<< "  --log-subsolver                          Enable CP-SAT subsolver statistics\n"
 		<< "  --log-stdout                             Route solver logs to stdout\n"
@@ -482,9 +590,20 @@ int main(int argc, char** argv) {
 		print_usage(argv[0]);
 		return 2;
 	}
+    if (std::string(argv[1]) == "--export-incumbent") {
+        if (argc != 5) {
+            std::cerr << "Error: --export-incumbent requires ORIGINAL CANDIDATE OUTPUT\n";
+            return 2;
+        }
+        try { return export_incumbent(argv[2], argv[3], argv[4]); }
+        catch (const std::exception &error) {
+            std::cerr << "Incumbent export failed: " << error.what() << "\n";
+            return 1;
+        }
+    }
 
 	SolveOptions opts; // defaults to CP_SAT
-	std::filesystem::path input_path, lock_path, progress_path, stop_path;
+	std::filesystem::path input_path, lock_path, progress_path, stop_path, incumbent_path;
 	bool input_set = false;
     bool uniqueness_requested = false;
     int uniqueness_time_limit = 0;
@@ -505,8 +624,9 @@ int main(int argc, char** argv) {
             return 2;
         }
         const std::string flag = a.substr(0, a.find('='));
-        if (flag == "--lock" || flag == "--progress-file" || flag == "--stop-file") {
-            auto &path = flag == "--lock" ? lock_path : flag == "--progress-file" ? progress_path : stop_path;
+        if (flag == "--lock" || flag == "--progress-file" || flag == "--stop-file" || flag == "--incumbent-file") {
+            auto &path = flag == "--lock" ? lock_path : flag == "--progress-file" ? progress_path :
+                         flag == "--stop-file" ? stop_path : incumbent_path;
             if (!path.empty()) {
                 std::cerr << "Error: " << flag << " may be given only once\n";
                 return 2;
@@ -684,6 +804,10 @@ int main(int argc, char** argv) {
         std::cerr << "Error: --progress-file and --stop-file must be used together with CP-SAT\n";
         return 2;
     }
+    if (!incumbent_path.empty() && progress_path.empty()) {
+        std::cerr << "Error: --incumbent-file requires --progress-file and --stop-file\n";
+        return 2;
+    }
 
 	// Only search/subsolver logs are CP-SAT-specific; other backends may still honor log_to_stdout.
 	if (opts.backend != SolverBackend::CP_SAT) {
@@ -723,6 +847,14 @@ int main(int argc, char** argv) {
 		std::cerr << "Status: error\nCannot read problem statement\n";
 		return 1;
 	}
+    std::set<std::filesystem::path> channel_paths{problem_statement_path};
+    for (const auto &path : {progress_path, stop_path, incumbent_path}) {
+        if (path.empty()) continue;
+        if (!channel_paths.insert(std::filesystem::weakly_canonical(path)).second) {
+            std::cerr << "Error: problem, progress, stop and incumbent paths must be distinct\n";
+            return 2;
+        }
+    }
 	const Json root = Json::parse(original, err);
 	ProblemStatement init;
 	if (!err.empty() || !ProblemStatement::from_json(root, init, err)) {
@@ -864,11 +996,78 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	const auto solve_start = Clock::now();
+    struct LiveCandidate {
+        Solution solution;
+        std::optional<EventTimeline> events;
+        double solve_seconds = 0;
+        double captured_at = 0;
+    };
+    std::optional<incumbent_snapshot::Publisher<LiveCandidate>> incumbents;
+    if (!incumbent_path.empty()) {
+        auto render = [&](LiveCandidate &candidate, std::string &error) -> Json {
+            EventTimeline events;
+            ResourceTimeline resources;
+            long long objective = 0;
+            if (candidate.events) {
+                events = std::move(*candidate.events);
+                if (!ScheduleValidator::validate(init, events, resources, objective, error)) return {};
+                if (static_cast<long double>(objective) != candidate.solution.objective_value) {
+                    error = "saved candidate score differs from replay";
+                    return {};
+                }
+            } else if (!validate_solution(init, model, candidate.solution, events, resources, objective, error)) {
+                return {};
+            }
+            candidate.solution.status = SolveStatus::Feasible;
+            if (!finalize_solution_bound(candidate.solution, objective, model.maximize,
+                                         progress->best_bound(), error)) return {};
+            auto requirements = snapshot_requirements(root);
+            // Retain any explicit --lock constraints in the exported model too.
+            auto effective = requirements;
+            if (!lock_path.empty()) effective["event_start_locks"] = init.to_json()["event_start_locks"];
+            return Json::object{
+                {"format_version", 1}, {"requirements", requirements}, {"effective_requirements", effective},
+                {"event_timeline", events.to_json()}, {"objective", static_cast<double>(objective)},
+                {"best_bound", candidate.solution.best_bound ? Json(*candidate.solution.best_bound) : Json()},
+                {"backend", "cp_sat"}, {"solver_version", candidate.solution.solver_version},
+                {"settings", snapshot_settings(opts, candidate.solution)},
+                {"timing_seconds", Json::object{{"build", rounded_seconds(build_seconds)},
+                                              {"solve", rounded_seconds(candidate.solve_seconds)}}},
+                {"captured_at", candidate.captured_at}};
+        };
+        try {
+            incumbents.emplace(incumbent_path, model.maximize, render,
+                               [&](double value) { progress->incumbent(value); });
+        } catch (const std::exception &failure) {
+            std::cerr << "Status: error\n" << failure.what() << "\n";
+            return 1;
+        }
+        // Only the disk publisher may expose a score when answer capture is on.
+        opts.on_incumbent = {};
+        opts.on_solution = [&](Solution candidate) {
+            const double score = candidate.objective_value;
+            incumbents->submit(score, LiveCandidate{std::move(candidate), {}, seconds_since(solve_start),
+                std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()});
+        };
+        if (saved_candidate) {
+            Solution metadata;
+            metadata.status = SolveStatus::Feasible;
+            metadata.objective_value = static_cast<double>(saved_candidate->objective);
+            metadata.solver_version = cp_sat_solver_version();
+            if (opts.threads > 0) metadata.applied_threads = opts.threads;
+            metadata.applied_seed = opts.random_seed.value_or(1);
+            incumbents->submit(metadata.objective_value, LiveCandidate{std::move(metadata), saved_candidate->events,
+                0, std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()});
+            // Make even a zero-score seed retrievable before expensive presolve.
+            incumbents->flush();
+        }
+    }
     bool used_saved_candidate = false;
 	const bool solved = solve_with_guidance(init, model, opts, *backend, sol, err,
                                            saved_candidate ? &*saved_candidate : nullptr,
                                            &used_saved_candidate);
 	const double solve_seconds = seconds_since(solve_start);
+    if (incumbents) incumbents->flush();
 	if (!solved || !sol.has_solution()) {
 		std::cerr << "Status: " << solve_status_name(sol.status) << "\n";
 		if (!err.empty()) std::cerr << err << "\n";
@@ -907,7 +1106,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (progress) {
-        progress->incumbent(static_cast<double>(schedule_objective));
+        if (incumbents) {
+            incumbents->submit(static_cast<double>(schedule_objective), LiveCandidate{sol, et, solve_seconds,
+                std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()});
+            incumbents->flush();
+        } else progress->incumbent(static_cast<double>(schedule_objective));
         if (sol.best_bound) progress->bound(*sol.best_bound);
     }
 	const double check_seconds = seconds_since(check_start);

@@ -24,6 +24,7 @@ bool edit_only_during_check = false;
 int fault_backend_calls = 0;
 std::optional<std::filesystem::path> inspect_saved_primary;
 std::string primary_saved_before_check;
+std::function<void(const NeutralModel &, const SolveOptions &, Solution &)> during_primary;
 
 void require(bool condition, const std::string &message) {
 	if (!condition) throw std::runtime_error(message);
@@ -43,7 +44,7 @@ std::string get(const std::filesystem::path &path) {
 
 class FaultBackend : public ISolverBackend {
 public:
-	bool Solve(const NeutralModel &model, const SolveOptions &, Solution &sol, std::string &err) override {
+	bool Solve(const NeutralModel &model, const SolveOptions &options, Solution &sol, std::string &err) override {
 		const bool secondary = ++fault_backend_calls > 1;
 		if (secondary && inspect_saved_primary) primary_saved_before_check = get(*inspect_saved_primary);
 		if (secondary && throw_during_check) throw std::runtime_error("injected uniqueness exception");
@@ -59,6 +60,7 @@ public:
 		if (!secondary && corrupt_assignment) sol.var_values.at(model.maps.x_vars.at(0).at(0).idx) = 2;
 		if (edit_during_solve && (!edit_only_during_check || secondary)) put(*edit_during_solve, edited_input);
 		if (secondary && !check_ok) err = "injected uniqueness backend failure";
+		if (!secondary && during_primary) during_primary(model, options, sol);
 		return !secondary || check_ok;
 	}
 };
@@ -68,10 +70,12 @@ struct Run {
 	std::string output, error;
 };
 
-Run run_cli(const std::filesystem::path &input, bool uniqueness = false) {
+Run run_cli(const std::filesystem::path &input, bool uniqueness = false,
+            const std::vector<std::string> &extra = {}) {
 	fault_backend_calls = 0;
 	primary_saved_before_check.clear();
 	std::vector<std::string> arguments{"orcas", input.string(), "--threads", "1"};
+	arguments.insert(arguments.end(), extra.begin(), extra.end());
 	if (uniqueness) { arguments.push_back("--uniqueness-time-limit"); arguments.push_back("1"); }
 	std::vector<char *> argv;
 	for (auto &argument : arguments) argv.push_back(argument.data());
@@ -427,11 +431,151 @@ void embedded_candidate_checks(const std::filesystem::path &input) {
             "a problem without solution received implicit guidance");
     primary_status = SolveStatus::Feasible;
 }
+void incumbent_snapshot_checks(const std::filesystem::path &folder,
+                               const std::filesystem::path &input) {
+    const auto progress = folder / "progress.json", stop = folder / "stop";
+    const auto candidate = folder / "incumbent.json", output = folder / "snapshot.json";
+    const std::vector<std::string> flags{"--progress-file", progress.string(), "--stop-file", stop.string(),
+                                         "--incumbent-file", candidate.string()};
+    auto clean = [&] {
+        for (const auto &path : {progress, stop, candidate, output}) std::filesystem::remove(path);
+    };
+    auto wait_for = [&](const std::function<bool()> &ready) {
+        const auto deadline = Clock::now() + std::chrono::seconds(4);
+        while (!ready() && Clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        require(ready(), "timed out waiting for native incumbent publication");
+    };
+    clean();
+    put(input, fixture);
+    during_primary = [&](const NeutralModel &model, const SolveOptions &options, Solution &solution) {
+        require(options.on_solution && !options.on_incumbent, "capture did not own scalar publication");
+        options.on_solution(solution); // Feasible empty schedule, score zero.
+        wait_for([&] { return std::filesystem::exists(candidate); });
+        require(get(input) == fixture && !options.stop_token.stop_requested(),
+                "capturing a live incumbent modified the input or stopped search");
+        require(export_incumbent(input, candidate, output) == 0, "live zero answer could not be exported");
+        require(saved_json(output)["solution"]["objective"] == Json(0), "zero incumbent was lost");
+        std::filesystem::remove(output);
+        solution.var_values.at(model.maps.x_vars.at(0).at(0).idx) = 1;
+        solution.objective_value = 1;
+        options.on_solution(solution);
+        wait_for([&] {
+            const auto reported = saved_json(progress)["objective"];
+            if (reported == Json(1)) {
+                require(saved_json(candidate)["objective"] == Json(1), "progress was ahead of its complete answer");
+                return true;
+            }
+            return false;
+        });
+        require(export_incumbent(input, candidate, output) == 0, "improved live answer could not be exported");
+        const auto answer = saved_json(output)["solution"];
+        require(answer["status"] == Json("feasible") && answer["objective"] == Json(1) &&
+                answer["resource_timeline"].is_object() && !answer.object_items().count("uniqueness"),
+                "snapshot inherited proof claims or omitted independent replay");
+        require(get(input) == fixture && !options.stop_token.stop_requested(),
+                "export changed live solver state");
+    };
+    const auto running = run_cli(input, false, flags);
+    during_primary = {};
+    require(running.code == 0, "live capture failed: " + running.error);
+    // Export checks the source model independently; changing solution metadata
+    // is harmless, changing requirements or a candidate's score is not.
+    const auto valid_candidate = get(candidate);
+    put(input, fixture);
+    const auto retained_output = get(output);
+    require(export_incumbent(input, candidate, output) != 0 && get(output) == retained_output,
+            "export overwrote an existing output");
+    std::filesystem::remove(output);
+    auto tampered = saved_json(candidate).object_items();
+    tampered["objective"] = 2;
+    put(candidate, Json(tampered).dump());
+    require(export_incumbent(input, candidate, output) != 0 && !std::filesystem::exists(output),
+            "export accepted a false score");
+    tampered = Json::parse(valid_candidate, edited_input).object_items();
+    tampered["best_bound"] = 0;
+    put(candidate, Json(tampered).dump());
+    require(export_incumbent(input, candidate, output) != 0, "export accepted a contradictory bound");
+    tampered = Json::parse(valid_candidate, edited_input).object_items();
+    tampered["event_timeline"] = Json::object{{"simulation_duration", 1},
+        {"starts", Json::array{Json::array{9999}, Json::array{}}}};
+    put(candidate, Json(tampered).dump());
+    require(export_incumbent(input, candidate, output) != 0, "export accepted an invalid timeline");
+    put(candidate, valid_candidate);
+    auto changed = saved_json(input).object_items();
+    changed["simulation_duration"] = 2;
+    put(input, Json(changed).dump());
+    require(export_incumbent(input, candidate, output) != 0, "export accepted different original requirements");
+
+    // A valid saved zero answer is on disk before the backend enters presolve.
+    clean();
+    auto seeded = Json::parse(fixture, edited_input).object_items();
+    seeded["solution"] = Json::object{{"event_timeline", EventTimeline(1).to_json()},
+        {"objective", 999}, {"status", "optimal"}, {"uniqueness", Json::object{{"status", "unique"}}}};
+    const auto seed_bytes = Json(seeded).dump();
+    put(input, seed_bytes);
+    primary_status = SolveStatus::Unknown;
+    during_primary = [&](const NeutralModel &, const SolveOptions &options, Solution &) {
+        require(std::filesystem::exists(candidate) && saved_json(candidate)["objective"] == Json(0),
+                "zero seed was not published before search");
+        require(export_incumbent(input, candidate, output) == 0 && get(input) == seed_bytes &&
+                !options.stop_token.stop_requested(), "seed export changed search or its source");
+    };
+    const auto seeded_run = run_cli(input, false, flags);
+    during_primary = {};
+    require(seeded_run.code == 0, "seed capture failed: " + seeded_run.error);
+    clean();
+    put(input, fixture);
+    const auto empty = run_cli(input, false, flags);
+    require(empty.code != 0 && !std::filesystem::exists(candidate) && saved_json(progress)["objective"].is_null(),
+            "a solve with no incumbent invented an answer");
+    primary_status = SolveStatus::Feasible;
+
+    // Reject path aliases and preexisting files without overwriting them.
+    clean();
+    put(candidate, "existing incumbent");
+    require(run_cli(input, false, flags).code != 0 && get(candidate) == "existing incumbent",
+            "capture overwrote a preexisting incumbent file");
+    clean();
+    auto alias_flags = flags;
+    alias_flags.back() = input.string();
+    require(run_cli(input, false, alias_flags).code != 0 && get(input) == fixture,
+            "capture accepted its input as a sidecar path");
+
+    // A rendering failure leaves the last complete candidate and score intact;
+    // a burst of queued improvements coalesces to the best, without regression.
+    std::vector<double> published;
+    {
+        incumbent_snapshot::Publisher<int> publisher(candidate, true,
+            [](int &value, std::string &error) -> Json {
+                if (value == 2) { error = "injected snapshot validation failure"; return {}; }
+                return Json::object{{"objective", value}};
+            }, [&](double score) {
+                require(saved_json(candidate)["objective"] == Json(score), "score preceded atomic candidate");
+                published.push_back(score);
+            });
+        publisher.submit(1, 1);
+        publisher.flush();
+        const auto before = get(candidate);
+        publisher.submit(2, 2);
+        publisher.flush();
+        require(get(candidate) == before && published == std::vector<double>{1},
+                "failed publication destroyed the previous answer or advanced its score");
+        for (int value = 3; value < 100; ++value) publisher.submit(value, value);
+        publisher.submit(0, 0);
+        publisher.flush();
+        require(saved_json(candidate)["objective"] == Json(99) && published.back() == 99,
+                "coalesced candidates regressed or failed to flush");
+    }
+    clean();
+    no_temporary_files(folder);
+}
 } // namespace
 
 std::unique_ptr<ISolverBackend> make_solver(SolverBackend) {
 	return std::make_unique<FaultBackend>();
 }
+
+std::string cp_sat_solver_version() { return "CP-SAT save-test"; }
 
 int main() {
 	std::string pattern = (std::filesystem::temp_directory_path() / "orcas-save-test-XXXXXX").string();
@@ -447,6 +591,7 @@ int main() {
 		const auto input = folder / "problem with spaces.json";
         bound_checks(input);
         embedded_candidate_checks(input);
+        incumbent_snapshot_checks(folder, input);
 		put(input, fixture);
 		corrupt_assignment = true;
 		const auto rejected = run_cli(input);

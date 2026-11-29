@@ -17,12 +17,17 @@
 
 enum class SolverBackend { CP_SAT, CBC, HIGHS , GLPK, SCIP };
 
+// Metadata is available before presolve, including for a validated starting answer.
+std::string cp_sat_solver_version();
+
 // Capabilities of the pinned OR-Tools adapters, rather than of the native
 // solvers in general. Hints guide search and do not constrain the answer.
 inline bool backend_supports_solution_hint(SolverBackend backend) {
 	// The pinned HiGHS proto hint path crashes with a nonempty assignment.
 	return backend == SolverBackend::CP_SAT || backend == SolverBackend::SCIP;
 }
+
+struct Solution;
 
 struct SolveOptions {
 	SolverBackend backend = SolverBackend::CP_SAT;
@@ -36,6 +41,8 @@ struct SolveOptions {
 	// Optional CP-SAT search observers, in public objective units.
 	std::function<void(double)> on_incumbent;
 	std::function<void(double)> on_best_bound;
+	// Opt-in owned CP-SAT assignment. The observer must not retain callback state.
+	std::function<void(Solution)> on_solution;
 	std::stop_token stop_token;
 };
 

@@ -1,225 +1,169 @@
-# Plan for remote ORCAS execution
+# Remote execution design
 
-The goal is to submit a problem from another computer, have Dibbles solve it,
-and retrieve a validated answer. Dibbles already hosts NATS. Reuse Agent
-Messenger for communication and keep job management in ORCAS.
+The [remote execution guide](remote_execution.md) is the command reference.
+This document explains the ownership and scheduling rules behind that interface
+and the checks required when changing it.
 
-Optimize the development order for the earliest useful remote result. The
-limited resources are development attention and Dibbles' CPU and RAM. Complete
-each dependency before adding the next feature; prepare GitHub in parallel.
-This is a dependency plan, not a mathematically proven optimal calendar:
-implementation durations and resource estimates have not been measured.
+## Computers and communication
 
-Source export and installation on Dibbles are complete; the washer example's
-optimum of 200 has been confirmed. Custard has also completed a remote camera
-mission through Agent Messenger using `nats://dibbles.local:4222`, returning
-optimal utility 26. The current worker has an in-memory priority queue,
-live process pause/resume, filename-based job names, optional uniqueness
-analysis, observed progress and reattachment. Attached clients save a completed
-answer while uniqueness continues, then update it with the final report. Final
-delivery automatically removes the worker record. Sonar compares saved
-alternatives.
-See the [remote execution guide](remote_execution.md)
-for commands and an end-to-end preemption check.
+An ORCAS worker owns an independent queue on one solving computer. It runs one
+solver process at a time; that process can use multiple search threads. Several
+workers can solve separate jobs at once. Clients select a default worker and
+can override that choice for a command. Discovering other workers does not
+assign or move jobs automatically.
 
-## Implementation order
+NATS carries messages. Agent Messenger supplies named requests and discovery.
+ORCAS owns the queue, priorities, subprocesses, and result delivery. The broker
+can share a computer with a worker, but does not need to. All ORCAS clients and
+workers use the same ORCAS version.
 
-| Step | Work | Depends on | Pass condition |
-|---|---|---|---|
-| 1 — complete | Export complete source from the repository and document installation | Existing local solver | Export contains the installable source and executable scripts, excludes generated dependencies and builds, and passes archive tests. |
-| 2 — confirmed | Install that export on Dibbles | 1 | Installation builds successfully and the washer example returns optimal utility 200. |
-| 3 — confirmed | Run one remote solve through Agent Messenger | 2 | The camera mission submitted from Custard returns validated optimal utility 26 from Dibbles. |
-| 4 — implemented | Manage an in-memory queue | 3 | Multiple accepted problems run one at a time; clients can inspect jobs, retrieve retained results, and cancel work. |
-| 5 — implemented | Add priority scheduling and process pause/resume | 4 | Higher-priority eligible work preempts; the same paused process later continues; manual pause remains held; job count is bounded and stopped children are cleaned up. |
-| 6 - implemented | Show progress, reattach, and deliver completed answers | 5 | `solve` and `result` share an attached flow: save the validated answer, wait for requested uniqueness, save the report, then acknowledge delivery and remove the job. |
-| 7 — implemented | Compare alternate optima in Sonar | Uniqueness analysis | The existing Sonar command shows aligned event schedules and equal-utility curves when a saved alternative exists. |
-| 8 - implemented | Track CP-SAT optimization and finish early | 6 | Clients can observe the best score and upper bound, then request a graceful stop that delivers a validated schedule. |
-| Deferred | Resource budgets | Measured need and an agreed policy | Active time and retained job count are available. |
+`remote.py` implements the `orcas-remote` interface. `remote_worker.py` owns the
+solver processes and job state; `remote_config.py` stores client defaults.
+The Messenger dependency is pinned in `requirements-remote.txt`.
 
-The queue lives in ORCAS. It does not require SQLite, JetStream, a distributed
-scheduler, or a second queue in the transport. A job-count limit bounds retained
-records and potential solver processes; it is not a memory budget.
+Worker discovery reports observed resources and queue information. CPU count,
+load, and available RAM help a person choose a worker, but do not predict solver
+runtime. Different models can behave very differently on the same computer.
 
-## Remote solve boundary
+## Submission and identity
 
-The transport adapter uses the reviewed Agent Messenger revision pinned in
-`requirements-remote.txt`. `remote_worker.py` owns the solver process independently
-of messaging; `remote.py` supplies the Messenger interface and client commands.
+The submitted model is ordinary ORCAS JSON. Echo input is compiled on the
+client. Execution settings and job identity travel outside the model schema.
+An embedded solution remains the usual hint; no separate hint format is needed.
 
-Submit the existing problem JSON, including its optional `solution`. Keep job
-identity and execution settings in the surrounding request, outside the model
-schema. A supplied solution is already the hint; omitting it starts a fresh
-search. No additional hint input is needed.
+The worker accepts a request without waiting for the solve to finish. Each
+accepted job gets a private temporary directory and a name based on the input
+filename, such as `camera_mission_example-00001`. Commands accept the full name,
+`1`, or `00001`. Numbers belong to one worker session and are not reused during
+that session. A worker restart clears its queue and restarts numbering.
 
-The worker gives each attempt a private temporary directory, writes its problem
-JSON there, and launches the existing `bin/orcas` executable. ORCAS already
-validates successful results and atomically replaces its input JSON. Temporary
-files support that executable interface; they are not a durable job database.
+Internally, each submission has a unique ID. Repeating the same protocol request
+can identify the same retained job; conflicting contents are rejected. Clients
+do not automatically resubmit after an uncertain acceptance. They report the
+uncertainty and direct the user to inspect the queue first.
 
-Submission must acknowledge acceptance promptly instead of blocking until the
-solver finishes. Subsequent status and result requests inspect the job. The
-worker must remain responsive throughout the solve. Run it independently of
-the submitting terminal.
+Once a client resolves a job, subsequent requests identify both the exact job
+and worker instance. Reconnection must never attach to a different job that
+happens to receive the same short number after a restart.
 
-The native CLI retains its original input on failure, including any supplied
-solution. Finding a `solution` member alone is therefore insufficient. The
-worker requires a new atomic save by the current process and checks the saved
-document against its submitted problem before exposing an answer. Keeping the
-original file descriptor open distinguishes that input from both later saves.
+## Scheduling and process ownership
 
-Optional `--uniqueness` runs after the primary optimum is proved and saved.
-`solve` starts a new job and stays attached; `result` reattaches to an existing
-one. Both save the completed validated schedule as soon as available, then stay
-attached for requested uniqueness and update the same output with its report.
-`status` and `list` inspect without consuming results. Short jobs need not expose
-every phase between polls. Ctrl-C stops waiting without cancelling the job.
-For CP-SAT, the worker also tracks main-search score and bound updates.
-Clients may ask the solver to finish early and deliver its best schedule.
+Each worker runs the highest-priority eligible job. A strictly higher priority
+preempts the current job; an equal priority does not. When choosing the next
+job, equal priorities use submission order.
 
-Final delivery follows a successful local save. The client automatically
-acknowledges that terminal outcome, and the worker removes the record and answer.
-An intermediate save during uniqueness cannot trigger cleanup. If uniqueness
-fails or is cancelled, the client saves any completed answer, reports the actual
-outcome, and acknowledges delivery; failed and cancelled jobs exit nonzero.
-An outcome with no answer leaves the output unchanged and is acknowledged after
-reporting. Save or validation failures leave the job retained for reattachment.
+A manually paused job stays held until resumed. Automatic preemption leaves a
+job eligible to run again. Changing priority does not release a manual hold.
+Resuming removes the hold and lets the scheduler decide whether the job runs
+immediately. There is no separate switching operation.
 
-Cleanup is bound to the exact job and worker instance and can be retried if its
-reply is lost. A failed cleanup confirmation does not invalidate a locally saved
-answer. The client reports that the record may remain and can be reattached.
-No public cleanup or acknowledgement command is needed.
+On Linux, pause and resume stop and continue the same solver process. They
+preserve the live search, including its RAM. Queued jobs have no solver process
+until selected. Active time excludes paused time; elapsed time includes it.
+The age of the last score improvement uses active time, derived from monotonic
+publication timestamps and the worker's active intervals. Queue waits and pauses
+cannot inflate it, and it stops advancing after the primary search completes.
+The remote interface uses unlimited native solver time limits because backend
+timers can count time spent paused.
 
-The uniqueness model fixes the proven utility and excludes the primary
-event/start assignment. Solver hints are cleared because that assignment is
-excluded and forwarding it has no demonstrated speed benefit. Its unlimited
-time allowance permits live pause and resume without exhausting a wall-clock
-budget.
+The retained-job limit counts queued, running, paused, and undelivered terminal
+jobs. It limits job count, not bytes. The worker rejects new work when full and
+does not silently kill paused searches or discard answers to make room.
+Cancellation and worker shutdown terminate and reap owned solver processes,
+including paused ones, and clean their temporary files.
 
-Check serialized request and result sizes, including their envelopes, against
-the actual NATS connection's payload limit. Bound document reads using that
-limit as well, without a separate user-facing document-size setting. A result
-can exceed the limit even when its input fits. Report oversize messages explicitly.
-Do not silently drop them or introduce a chunk-transfer protocol before a real
-use case requires one.
+## Progress and checked answers
 
-Acceptance cases: a fresh problem, an embedded candidate, changed requirements,
-invalid input, a backend failure, unavailable worker, client reconnect, duplicate
-submission, oversized request/result, and a primary retained after interrupted
-uniqueness. Compare validated objective and
-status, rather than requiring identical event starts when several optima exist.
+Progress distinguishes a found schedule from a proof about the best possible
+score. For maximization, the best feasible score is a lower bound and the
+solver's upper bound can decrease as search rules out better answers. A missing
+score means no reported incumbent; zero is a valid score.
 
-## Queue lifetime and process ownership
+For CP-SAT, the native solver publishes a complete incumbent candidate before
+exposing its matching score. Publication replaces the candidate atomically.
+The worker can then copy a candidate even while the solver process is paused.
+A separate native validation mode checks it against the original requirements
+and reconstructs the ordinary saved result without continuing the search.
 
-[Core NATS provides at-most-once delivery](https://docs.nats.io/learn/core-nats/);
-it does not retain messages for disconnected subscribers. The worker's explicit
-acceptance reply establishes that a job entered its current in-memory session.
+`get` copies the best available checked answer. It does not stop or resume the
+job, change priority, release a hold, acknowledge delivery, or remove the job.
+A snapshot is a reusable solution, not a checkpoint of the solver's internal
+search. It is reported as feasible unless optimality has actually been proved.
+Live incumbent copying and graceful early finish are CP-SAT capabilities;
+completed answers remain available across the supported backends.
 
-The worker names each job from its submitted filename and an increasing number:
-`camera_mission_example.echo` becomes `camera_mission_example-00001` for job 1.
-Commands accept the name or number. Numbers are never reused within a session,
-including after delivery cleanup; a restart clears the jobs and starts
-numbering again.
+The worker does not mistake a submitted hint for a newly completed result.
+Normal completion still requires the current process to produce a new saved
+answer, which is checked against the submitted model. During uniqueness
+analysis, that completed primary answer can be saved before the final report
+is ready.
 
-Internal submission IDs preserve retry protection without appearing in normal
-commands. Repeating an identical protocol submission returns the same retained
-job; changed contents are rejected. Delivery cleanup ends that retry protection.
-If an acceptance reply is lost, the client directs the user to `list` before
-submitting again. Instance checks reject a request if the worker
-restarts between lookup and action.
+## Monitoring and delivery
 
-The worker retains completed primary and final results in memory until delivery
-or worker exit. The `--max-jobs` limit counts queued, running, paused, and terminal
-jobs awaiting delivery. Successful terminal delivery frees a slot automatically;
-clients do not run a separate housekeeping command. The worker rejects new work
-when full rather than silently discarding undelivered outcomes. Neither queue
-entries nor retained results survive worker exit.
+`status` inspects once, while `status --live` follows progress without delivering
+the result. `list --live` monitors the selected queue; `list --all` includes
+discovered workers. Read-only monitors can reconnect after a transient request
+failure while retaining the original job and worker identity. Control commands
+do not blindly retry an action whose acknowledgement might have been lost.
 
-The worker owns its solver subprocesses. Cancellation and shutdown must terminate
-and reap them, including paused processes, and clean their temporary directories.
-Test unexpected worker exit as well: select a supervision or child-lifetime
-mechanism that prevents abandoned solver processes from continuing unnoticed.
+`run` submits and waits for final delivery. `result` reattaches to an existing
+job for the same delivery flow. Both save the completed primary answer as soon
+as available, then wait for requested uniqueness and update the same file.
+Ctrl-C detaches without cancelling accepted work.
 
-Queue acceptance cases: FIFO order, querying a running job without blocking,
-cancellation, answer delivery, acknowledgement retries, retained answers after
-disconnection or save failure, duplicate requests after a lost reply, restart
-detection, capacity freed after delivery, and child cleanup.
+Automatic output files are created in the client's invocation directory with a
+unique name ending in `.result.json`. An explicit `-o` selects another path.
+The client prints the destination. A local save or validation failure leaves
+the worker's answer available for another attempt.
 
-## Priorities and pause/resume
+Successful terminal delivery acknowledges that exact outcome, allowing the
+worker to remove the record and answer. Intermediate saves and `get` do not
+acknowledge delivery. A failure or cancellation is reported as such, even when
+a completed primary answer is retained. Failed acknowledgement does not
+invalidate an already saved local answer; the client reports that the worker
+record may remain.
 
-The worker allows one running solver process at a time. Choose the highest
-priority first and use submission order for equal priorities. Only a strictly higher-priority eligible
-job preempts the running job; equal priorities must not cause repeated switching.
-An automatically preempted job remains eligible. A manually paused job remains
-held until explicitly resumed. Completion, cancellation, or a priority change
-causes the worker to select the next eligible job.
+`stop` asks CP-SAT to finish and retain its best answer. An attached delivery
+client saves it; otherwise it remains available for `result`. `stop -o FILE`
+requests early finish and attaches to save the answer. `cancel` ends the search
+without requesting a current incumbent.
 
-On Linux, the worker stops and continues the owned solver process to preserve
-its current search. A waiting job has no process until first selected; a paused
-process retains RAM. The existing job-count limit bounds how many processes can
-be retained, but does not enforce a byte budget. No paused work is silently
-killed to make room. Measure memory on representative problems before designing
-a separate memory admission policy; a small example is not a reliable upper bound.
+## Resource and connection limits
 
-Remote jobs use unlimited internal solver time limits; the remote CLI exposes
-no time-limit switch. Backend timers can include time spent stopped.
-A later worker-managed allowance can count only unpaused elapsed time and pause a job when its allocation is exhausted. Pausing
-does not itself retrieve an answer.
+The queue and retained results belong to the worker's current process. They do
+not survive worker exit. Temporary files support the native executable
+interface and do not turn the queue into a durable database.
 
-Pass criteria include unchanged process identity across resume, no solver CPU
-work while stopped, higher-priority execution, eventual resumption of preempted
-work, manual holds, cancellation of paused work, and explicit admission refusal
-when the configured retained-job capacity is reached.
+Requests and responses, including their envelopes, must fit the connected
+NATS server's payload limit. A solved document can be larger than its input.
+Oversize data produces an explicit error rather than silent loss. Network
+request timeouts limit individual communications, not solver runtime.
 
-## Deferred work
+Memory admission rules, active-time budgets, automatic worker placement,
+migration, and splitting one solve across computers are outside this interface.
+They should be added only after a concrete need and agreed behavior.
 
-Memory admission and active-time budgets remain future work. The current worker
-reports unpaused `active_seconds` separately from elapsed time, but does not
-enforce an active-time allowance. Implement that policy only when its stopping
-and result behavior are explicit.
+## Acceptance checks
 
-Live score and bound reporting and graceful early finish are implemented for
-CP-SAT. Other adapters continue to support pause, resume, cancel, and delivery
-of completed answers.
+Use an isolated real NATS broker for integration tests. The checks should cover:
 
-Resuming a live process continues its internal search. Submitting a checked
-solution starts a new search using the existing implicit hint behavior. Neither
-operation depends on mandatory event starts or a separate lock facility.
+- Fresh models, embedded hints, changed requirements, invalid input, and all
+  supported backends.
+- Exact thread settings, automatic thread selection, and explicit rejection
+  of unsupported backend settings.
+- Two independent workers, discovery, default selection, and explicit override.
+- Responsive status and queues while solving, valid zero scores, and live
+  score, bound, gap, and active-time output.
+- Nonstopping incumbent retrieval, including a paused solver, candidate
+  validation failures, and completion during a copy request.
+- Strict priority preemption, FIFO selection, manual holds, priority changes,
+  stable process identity across pause/resume, and child cleanup.
+- Reconnection without resubmission, an uncertain acceptance, and a worker
+  restart that reuses a short job number.
+- Unique automatic output paths, explicit destinations, failed saves, final
+  delivery cleanup, and a primary answer retained during uniqueness.
+- Queue capacity, oversized requests and results, and missing workers.
 
-## GitHub preparation
-
-The public-facing README now leads with installation, a working example and
-links to detailed guides. The installer prepares plotting and remote messaging
-in the same project environment. The project [MIT license](../LICENSE) and
-[third-party notices](../THIRD_PARTY_NOTICES.md) distinguish ORCAS source from
-its dependencies. The [CI workflow](../.github/workflows/test.yml) is configured
-for Ubuntu 24.04 and requires the real-broker integration tests; it always runs
-the installer and project tests, including when native dependencies are cached.
-
-The intended repository is `jim-lewis-dev/orcas`. Preparation does not publish
-it. Before the first push:
-
-1. Review the intended source, examples, documentation and tests. Exclude
-   credentials, private material, generated results, dependency builds and
-   update archives.
-2. Keep the maintainer's update/export helpers local. If they are already
-   tracked, remove only their Git index entries with the command below.
-3. Check installation and the demonstration from a clean checkout, and include
-   the repeatable CI workflow. The first GitHub Actions run can only be
-   confirmed after publication.
-4. Publish after the repository destination and visibility are approved.
-
-From the main Git checkout, this preparation command leaves the helper files
-on disk while stopping Git from tracking them:
-
-```bash
-git rm --cached --ignore-unmatch -- update.py export.py tests/test_update.py tests/test_export.py
-```
-
-Review and commit that index change with the intended publication files. The
-installer and updater do not run it automatically. The source exporter includes
-these four known local files when present so the maintainer's archive workflow
-continues to work; a public clone does not require them to install or run ORCAS.
-
-Once published, cloning replaces source-archive transfer and extraction; the
-same `./install.py` command builds the checkout. No GitHub push is part of this
-preparation update.
+The installer and public documentation must use the same command names and
+behavior as those tests. Source-archive installations use the same code and
+installer as checkouts; a worker does not need a Git repository to run ORCAS.

@@ -27,8 +27,7 @@ From a complete source checkout or extracted source archive:
 
 Run it as your normal user. It installs missing system prerequisites, prepares
 `.venv`, builds all five solver backends and ORCAS, runs the tests, and solves
-the washer example. Python plotting and remote-messaging dependencies are
-included. The first native build downloads dependencies and takes longer;
+the washer example. Plotting is included; remote messaging is an optional add-on. The first native build downloads dependencies and takes longer;
 later runs reuse a compatible build. Build parallelism is selected from
 available CPU and RAM, and the complete log is at `build/install.log`.
 
@@ -39,7 +38,7 @@ A successful install reports **optimal utility 200** and saves
 .venv/bin/python sonar.py build/demo/washer.json
 ```
 
-If installation is interrupted, rerun `./install.py` in the same directory.
+If installation is interrupted, rerun the same installer command in the same directory.
 See the [installation guide](docs/install.md#install-from-source) for obtaining
 the source, prerequisites, troubleshooting, and source-archive installation.
 The installer leaves your shell configuration and global Python environment alone.
@@ -81,7 +80,7 @@ copied working files under `build/`. Echo leaves its source untouched.
 | Echo (`bin/echo`) | Converts readable `.echo` definitions to model JSON and back. |
 | ORCAS (`bin/orcas`) | Solves the model and saves a checked event/resource schedule. |
 | Sonar (`sonar.py`) | Plots events, resource levels, and accumulated utility. |
-| Remote ORCAS (`remote.py`) | Runs solves on another computer with priorities and pause/resume. |
+| Remote ORCAS (`orcas-remote`) | Runs and monitors jobs on another computer, with priorities and pause/resume. |
 | WAVE (`wave.py`) | Compares the effect of specified changes to a model. |
 | Wayfinder (`bin/wayfinder`) | Generates scheduling models from grid-planning parameters. |
 
@@ -147,39 +146,53 @@ point per move favors shorter routes. Follow the
 [furnished-room walkthrough](problems/roomba/README.md) to generate, solve,
 and plot it locally or on a remote worker.
 
-## Run solves remotely
+## Run jobs remotely
 
-The installer includes the [Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger)
-client dependency. Remote execution uses an existing NATS broker; ORCAS does not
-install or start the broker. On the computer that will do the solving:
-
-```bash
-.venv/bin/python remote.py worker --server nats://BROKER_HOST:4222
-```
-
-From the client, using the same reachable broker address:
+Use `orcas` for local solving and `orcas-remote` to manage remote jobs. Include
+remote support during installation and save the client defaults once:
 
 ```bash
-.venv/bin/python remote.py solve docs/drafts/camera_mission_example.echo \
-  --server nats://BROKER_HOST:4222 --uniqueness -o build/remote-camera.json
+./install.py --remote --install-command
+orcas-remote config --server nats://BROKER_HOST:4222 --worker orcas-dibbles
 ```
 
-`solve` prints a name such as `camera_mission_example-00001` and stays attached.
-It saves the completed answer, waits for requested uniqueness, then updates the
-same file and automatically removes the delivered job from the worker.
-By default CP-SAT selects its search thread count on the worker computer.
-Add `--threads 8` to request eight search threads for that job.
+For an existing local installation, use `./install.py --remote-only --install-command`
+to add remote support without rebuilding the native solvers. The installer reports
+if `~/.local/bin` needs adding to your PATH. Without the
+optional command links, use `bin/orcas` and `.venv/bin/orcas-remote` from the
+project directory.
 
-Ctrl-C detaches without cancelling accepted work. Use `list` to find the job and
-`result JOB -o FILE` to reattach with the same broker option. Priorities decide
-which job runs; pause/resume preserves the live process's search state.
-Jobs and undelivered answers remain in memory until delivery or worker exit.
-For CP-SAT, `status JOB` shows the best score and upper bound as they become
-available. Use `stop JOB --keep-best` to finish early and let the attached
-client save the best schedule. Add `-o FILE` to receive it from a detached job.
+The remote worker does the solving. The NATS broker carries messages between
+clients and workers; it can run on the same computer as a worker. Remote installation adds
+[Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger) for communication
+and uses an existing NATS broker. On the solving computer:
 
-The [remote execution guide](docs/remote_execution.md) covers setup, every
-command, disconnection, priorities, and the limits of in-memory jobs.
+```bash
+orcas-remote worker --name orcas-dibbles --server nats://BROKER_HOST:4222
+```
+
+On the client:
+
+```bash
+orcas-remote run docs/drafts/camera_mission_example.echo --uniqueness
+```
+
+`run` prints the job name and output path, follows progress, and saves the
+validated answer. The default is a unique `<job-name>.result.json` in the
+client's current directory; use `-o FILE` to choose another path. It waits for
+requested uniqueness, updates the saved answer, then removes the delivered job
+from the worker. CP-SAT selects its search thread count on the worker unless
+you specify it, for example `--threads 8`.
+
+Use `workers` to discover solving computers, `list --live` to watch the selected
+queue, and `status JOB --live` to follow a job. Ctrl-C detaches without cancelling
+accepted work. `get JOB` copies the best available checked answer while search
+continues; `result JOB` reattaches for final delivery. For CP-SAT, `stop JOB`
+finishes early and retains its best schedule. Pause, resume, and priority changes
+control which job runs. Paused searches retain RAM and do not survive worker exit.
+
+The [remote execution guide](docs/remote_execution.md) explains setup, all
+commands, multiple workers, result delivery, and connection recovery.
 
 ## Explore worthwhile changes with WAVE
 
@@ -222,7 +235,7 @@ Echo and Wayfinder can also be built without OR-Tools:
 | [Echo reference](docs/echo_design.txt) | Every authoring statement and its meaning. |
 | [Examples](docs/echo_examples.md) | Runnable event/resource models and expected behavior. |
 | [Models and results](docs/model_and_results.md) | Scheduling semantics, validation, hints, and saved answers. |
-| [Remote execution](docs/remote_execution.md) | Queueing, priorities, pause/resume, and reattachment. |
+| [Remote execution](docs/remote_execution.md) | Workers, live queues, priorities, pause/resume, and retrieving answers. |
 | [WAVE](docs/wave_design.md) | Designing and comparing experiments. |
 | [Wayfinder](docs/WAYFINDER/Wayfinder%20README.txt) | Grid-planning model generation. |
 

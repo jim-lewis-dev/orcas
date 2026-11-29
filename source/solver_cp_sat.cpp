@@ -9,6 +9,10 @@
 #include <limits>
 #include <cmath>
 
+std::string cp_sat_solver_version() {
+    return "CP-SAT " + operations_research::OrToolsVersionString();
+}
+
 bool CPSatBackend::Solve(const NeutralModel &model,
 						 const SolveOptions & opts,
 						 Solution &sol,
@@ -23,7 +27,7 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 
 	sol = Solution{};
 	err.clear();
-	sol.solver_version = "CP-SAT " + operations_research::OrToolsVersionString();
+	sol.solver_version = cp_sat_solver_version();
 	auto fail = [&](SolveStatus status, const std::string &message) {
 		sol.status = status;
 		err = message;
@@ -170,19 +174,38 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	p.set_log_to_stdout(opts.log_to_stdout);	// if false, logs go to stderr
 
     CpSolverResponse response;
-    if (opts.stop_token.stop_possible() || opts.on_incumbent || opts.on_best_bound) {
+    if (opts.stop_token.stop_possible() || opts.on_incumbent || opts.on_best_bound || opts.on_solution) {
         // SolveWrapper owns the thread-safe time limit from construction. Its
         // StopSearch() can run independently of solution/bound callbacks.
         class IncumbentObserver final : public operations_research::sat::SolutionCallback {
         public:
-            explicit IncumbentObserver(const SolveOptions &opts) : opts_(opts) {}
-            void OnSolutionCallback() const override { opts_.on_incumbent(ObjectiveValue()); }
+            IncumbentObserver(const SolveOptions &opts, const std::vector<IntVar> &vars,
+                              const Solution &metadata) : opts_(opts), vars_(vars), metadata_(metadata) {}
+            void OnSolutionCallback() const override {
+                if (opts_.on_solution) {
+                    Solution candidate;
+                    candidate.status = SolveStatus::Feasible;
+                    candidate.objective_value = ObjectiveValue();
+                    candidate.best_bound = BestObjectiveBound();
+                    candidate.solver_version = metadata_.solver_version;
+                    candidate.applied_threads = metadata_.applied_threads;
+                    candidate.applied_seed = metadata_.applied_seed;
+                    candidate.var_values.reserve(vars_.size());
+                    // Read only during this callback; the publisher receives owned values.
+                    for (const auto &var : vars_)
+                        candidate.var_values.push_back(SolutionIntegerValue(var.index()));
+                    opts_.on_solution(std::move(candidate));
+                }
+                if (opts_.on_incumbent) opts_.on_incumbent(ObjectiveValue());
+            }
         private:
             const SolveOptions &opts_;
-        } observer(opts);
+            const std::vector<IntVar> &vars_;
+            const Solution &metadata_;
+        } observer(opts, vars, sol);
         operations_research::sat::SolveWrapper search;
         search.SetParameters(p);
-        if (opts.on_incumbent) search.AddSolutionCallback(observer);
+        if (opts.on_incumbent || opts.on_solution) search.AddSolutionCallback(observer);
         if (opts.on_best_bound) search.AddBestBoundCallback(opts.on_best_bound);
         std::stop_callback interrupt(opts.stop_token, [&] { search.StopSearch(); });
         response = search.Solve(builder.Build());
