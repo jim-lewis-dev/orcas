@@ -147,8 +147,7 @@ bool CbcBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     if (!std::isfinite(sol.objective_value)) {
         return fail(SolveStatus::Error, "CBC returned a non-finite objective");
     }
-    const double bound = obj->BestBound();
-    if (std::isfinite(bound)) sol.best_bound = bound;
+    sol.best_bound = obj->BestBound();
     sol.var_values.reserve(n);
     for (const auto *var : vars) {
         const double value = var->solution_value();

@@ -216,8 +216,6 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 		sol.var_values.clear();
 		return fail(SolveStatus::Error, "CP-SAT returned a non-finite objective");
 	}
-	if (std::isfinite(response.best_objective_bound())) {
-		sol.best_bound = response.best_objective_bound();
-	}
+	sol.best_bound = response.best_objective_bound();
 	return true;
 }

@@ -605,6 +605,39 @@ class RemoteClientTests(unittest.TestCase):
         self.assertIn("feasible: utility 26", self.stdout.getvalue())
         self.assertNotIn("Result: completed primary answer", self.stdout.getvalue())
 
+    def test_result_rejects_invalid_or_mismatched_saved_bounds_before_ack(self):
+        for raw_bound, advertised in (("25", None), ("25.999999999999999999", 26),
+                                      ("1e500", None), ("true", None), ("null", 30), ("30", 31)):
+            with self.subTest(bound=raw_bound, advertised=advertised):
+                text = self.solved().replace('"objective":26', f'"objective":26,"best_bound":{raw_bound}')
+
+                def respond(request):
+                    reply = self.reply(request, text=text)
+                    if advertised is not None:
+                        reply["job"]["best_bound"] = advertised
+                    return reply
+
+                code, messenger = self.run_client(["result", JOB, "-o", str(self.output)], respond)
+                self.assertEqual(code, 1)
+                self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+                self.assertNotIn("ack", [req["op"] for req in messenger.requests])
+
+    def test_result_accepts_valid_fractional_and_legacy_unreported_bounds(self):
+        source = self.solved().replace('"optimal"', '"feasible"')
+        text = source.replace('"objective":26', '"objective":26,"best_bound":26.5')
+        for advertised in (True, False):
+            with self.subTest(advertised=advertised):
+                def respond(request):
+                    reply = self.reply(request, text=text)
+                    reply["job"]["outcome"] = "feasible"
+                    if advertised:
+                        reply["job"]["best_bound"] = 26.5
+                    return reply
+
+                code, _ = self.run_client(["result", JOB, "-o", str(self.output)], respond)
+                self.assertEqual(code, 0, self.stderr.getvalue())
+                self.assertEqual(self.output.read_text(), text)
+
     def test_status_and_list_identify_pending_primary_and_phase(self):
         reply = self.primary_reply({"op": "status"}, "paused", include_result=False)
         reply["job"]["held"] = True

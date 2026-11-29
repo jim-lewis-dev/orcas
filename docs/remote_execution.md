@@ -102,10 +102,13 @@ hint for a new search:
   --server nats://dibbles.local:4222 -o build/remote-camera-again.json
 ```
 
-Omit `solution` for a fresh search. `--backend`, `--threads` and `--seed` select
-execution settings outside the problem. The default is CP-SAT with one thread.
-CBC and GLPK do not accept positive thread overrides; explicit seeds are
-CP-SAT-only. Remote main solves and uniqueness checks use unlimited engine time
+Omit `solution` for a fresh search. The default backend is CP-SAT. Omitting
+`--threads` or passing `--threads 0` lets the backend choose its thread count
+on the worker computer. For a specific count, pass a positive value such as
+`--threads 8` with CP-SAT, HiGHS or SCIP. CBC and GLPK use their own defaults.
+The saved `solution.settings.threads` is `null` for automatic selection and
+records an explicit count when applied. Only CP-SAT accepts `--seed`.
+Remote main solves and uniqueness checks use unlimited engine time
 because backend wall-clock timers can expire while a process is paused. Use
 `cancel` to stop unwanted work. Local ORCAS time-limit options are unchanged.
 

@@ -141,6 +141,29 @@ class WaveCLI(unittest.TestCase):
                 self.assertEqual({path.name for path in self.folder.iterdir()},
                                  {self.model.name, self.study.name, self.report.name})
 
+    def test_bundled_constraint_study_has_consistent_bounds_on_all_backends(self):
+        source = ROOT / "problems/wave/model.json"
+        study = ROOT / "problems/wave/constraint_study.json"
+        original_model, original_study = source.read_bytes(), study.read_bytes()
+        self.study.write_bytes(original_study)
+        objectives = [10, 10, 0, 10, 10, 0, None, 10, 10, None, 0,
+                      10, 10, 10, 10, 0, 10, 0, 10, None, 10, 25]
+        for backend in BACKENDS:
+            with self.subTest(backend=backend):
+                report = self.accepted(self.run_wave(backend, source=source))
+                self.assertEqual(len(report["cases"]), len(objectives))
+                for case, objective in zip(report["cases"], objectives):
+                    with self.subTest(case=case["id"]):
+                        self.assertEqual(case["status"],
+                                         "infeasible" if objective is None else "optimal")
+                        self.assertEqual(case["objective"], objective)
+                        self.assertEqual(case["best_bound"], objective)
+                        expected_interval = (None if objective is None else
+                                             {"lower": objective, "upper": objective})
+                        self.assertEqual(case["utility_interval"], expected_interval)
+                self.assertEqual(source.read_bytes(), original_model)
+                self.assertEqual(study.read_bytes(), original_study)
+
     def test_profiles_are_independent_until_combined_and_event_alternatives_stay_together(self):
         self.write(self.model, alternative_event_model())
         study = {"experiment": [
@@ -524,6 +547,32 @@ class WaveCLI(unittest.TestCase):
         self.assertTrue(all("solution" not in document for document in sent))
         self.assertEqual(record["status"], "unknown")
         self.assertIsNone(solution)
+
+    def test_native_solution_preserves_fractional_bounds(self):
+        module = self.load_wave_module()
+        path = self.folder / "native.json"
+        for objective, bound in ((10, 10.000000000000002), (10, 10.5),
+                                 (10, 10.999999999999998), (-11, -10.000000000000002)):
+            with self.subTest(objective=objective, bound=bound):
+                self.write(path, {"solution": {
+                    "status": "feasible", "objective": objective, "best_bound": bound,
+                    "event_timeline": {"starts": []}}})
+                result = module.read_solution(path)
+                self.assertEqual(result["objective"], objective)
+                self.assertEqual(result["best_bound"], bound)
+                self.assertNotEqual(result["best_bound"], objective)
+
+    def test_native_solution_rejects_even_adjacent_contradictory_bounds(self):
+        module = self.load_wave_module()
+        path = self.folder / "native.json"
+        for status in ("feasible", "optimal"):
+            for bound in (9.999999999999998, 9, True, float("nan"), float("inf")):
+                with self.subTest(status=status, bound=bound):
+                    self.write(path, {"solution": {
+                        "status": status, "objective": 10, "best_bound": bound,
+                        "event_timeline": {"starts": []}}})
+                    with self.assertRaisesRegex(ValueError, "invalid objective bound"):
+                        module.read_solution(path)
 
     def test_malformed_native_output_raises_value_error_instead_of_attribute_error(self):
         module = self.load_wave_module()

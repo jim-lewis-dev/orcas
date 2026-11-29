@@ -302,9 +302,20 @@ Final requirements apply after effects at the final boundary. Horizon changes
 keep calendar times absolute and intersect forbidden intervals with the new
 horizon. They do not rescale time or invent repeated windows. Existing locks
 and final requirements remain in force; a lock that no longer fits is invalid.
-Shortening an event's duration likewise does not move its locks. ORCAS's
-existing forbidden-interval endpoint rules apply, including retained point
-intervals; WAVE does not assume that horizon changes are monotone.
+Shortening an event's duration likewise does not move its locks. Empty
+intersections created by clipping are discarded. Authored empty or reversed
+intervals remain invalid; clipping never repairs them.
+
+An instantaneous event can start at the final tick. If shortening the horizon
+would turn an originally forbidden tick into that new final tick, WAVE reports
+the case as `unsupported`: the current window format cannot preserve that ban
+while requiring every window to end within the new horizon. For example,
+shortening to 2 with a point event forbidden in `[1,4)` or `[2,4)` is unsupported.
+That case is neither solved nor exported as a scenario; other cases continue,
+the report retains its diagnostic, and the solve command exits nonzero. Preview
+lists the unsupported transformation without solving or writing outputs. A window
+already ending at 2 leaves tick 2 legal and can be preserved normally. WAVE
+does not assume that horizon changes are monotone.
 
 `combine` supports pairs, not triples. A pair that overwrites the same model
 field is rejected; this includes combining a whole event alternative with an
@@ -344,6 +355,14 @@ For baseline bounds `[L0,U0]` and case bounds `[L1,U1]`, the change in optimal
 utility lies within `[L1-U0, U1-L0]`. Missing information stays unknown.
 Subtracting two unfinished schedules' scores does not prove a change's value.
 
+ORCAS saves a proven optimum's upper bound as the validated integer score.
+Unfinished solves retain finite fractional upper bounds. WAVE preserves that
+reported `best_bound`, then rounds it down when constructing utility intervals
+because all achievable utility values are integers. For example, a bound of
+`15.9` implies an integer upper bound of `15`; a bound of `-6.2` implies `-7`.
+When reading native ORCAS output, WAVE rejects an upper bound below the incumbent,
+even by one floating-point step, rather than accepting contradictory evidence.
+
 A validated score at or above `target` proves that target reachable for that
 case. An upper bound below it proves it unreachable there. An unfinished search
 alone proves neither. A reported improvement threshold is the nearest
@@ -381,6 +400,7 @@ field uses the same public `experiment`/`combine` format as the input.
 | `infeasible` | The solver proved that no valid schedule exists. |
 | `unknown` | The solve was inconclusive, including a case stopped during solving. |
 | `invalid_model` | The proposed change produced an invalid ORCAS model. |
+| `unsupported` | The requested transformation cannot be represented without changing its constraints; other cases continue. |
 | `error` | Validation/solver execution or result processing failed. |
 | `unbounded` | The backend reported an unbounded objective. |
 | `not_run` | The case could not reach the solve within the overall budget. |
@@ -406,9 +426,9 @@ nominal solver limit expires. Input validation has its own 60-second timeout.
 follows the selected adapter's support; CBC and GLPK reject a nonzero thread
 setting. `--seed` is CP-SAT-only. The same case definitions and checks apply
 across backends, but a backend can fail to establish an outcome another proves.
-For example, the pinned GLPK adapter reports an error on two infeasible cases
-in the constraint study; WAVE preserves that error instead of declaring them
-infeasible.
+The bundled constraint study has 19 optimal cases and three infeasible cases
+on all five backends, including GLPK. WAVE preserves an actual backend failure
+as an error instead of declaring that case infeasible.
 
 Compatible starts from the newly validated baseline are reused as soft
 guidance. Explicit locks continue to constrain each case unless an experiment

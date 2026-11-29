@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from remote_worker import SolveWorker
+from remote_worker import SolveWorker, parse_problem_json, saved_upper_bound
 
 
 ROOT = Path(__file__).resolve().parent
@@ -220,7 +220,8 @@ def validate_job(job, allow_legacy_status=False):
         raise RemoteError("Worker returned an invalid search bound")
     published_score = job.get("objective") if job.get("primary_available") is True else None
     score = job.get("best_score", published_score)
-    if (score is not None and "best_bound" in job and job["best_bound"] < score
+    if (published_score is not None and score != published_score
+            or score is not None and "best_bound" in job and job["best_bound"] < score
             or "seconds_since_improvement" in job and (
                 "best_score" not in job or type(job["seconds_since_improvement"]) not in {int, float}
                 or not 0 <= job["seconds_since_improvement"] <= sys.float_info.max)
@@ -513,7 +514,7 @@ def finish(reply, output, require_uniqueness=False, progress=None):
     kind = result_kind(reply)
     if kind is not None:
         text = reply["problem_json"]
-        result = decode(text)
+        result = parse_problem_json(text)
         solution = result.get("solution", {}) if isinstance(result, dict) else {}
         if (not isinstance(solution, dict)
                 or solution.get("status") not in {"optimal", "feasible"}
@@ -521,6 +522,9 @@ def finish(reply, output, require_uniqueness=False, progress=None):
                 or solution["objective"] != job["objective"]
                 or solution["status"] != job["outcome"]):
             raise RemoteError("Worker returned invalid solution metadata")
+        bound = saved_upper_bound(solution)
+        if "best_bound" in job and bound != job["best_bound"]:
+            raise RemoteError("Saved upper bound differs from the worker's reported bound")
         uniqueness = solution.get("uniqueness")
         if ("uniqueness" in solution or "uniqueness" in job
                 or kind == "final" and (require_uniqueness or job.get("settings", {}).get("uniqueness", False))):
@@ -727,7 +731,9 @@ def parser():
             part.add_argument("--backend", choices=("cp_sat", "cbc", "highs", "glpk", "scip"), default="cp_sat")
             part.add_argument("--priority", type=nonnegative, default=0,
                               help="higher values run first; equal priorities use submission order")
-            part.add_argument("--threads", type=nonnegative)
+            part.add_argument("--threads", type=nonnegative,
+                              help="solver threads (omit or use 0 for automatic selection; "
+                                   "positive counts supported by CP-SAT, HiGHS and SCIP)")
             part.add_argument("--seed", type=nonnegative)
             part.add_argument("--uniqueness", action="store_true",
                               help="check whether the optimal event schedule is unique (unlimited analysis)")

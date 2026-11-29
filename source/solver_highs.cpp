@@ -165,7 +165,7 @@ bool HighsBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     if (!std::isfinite(sol.objective_value)) {
         return fail(SolveStatus::Error, "HiGHS returned a non-finite objective");
     }
-    if (response.has_best_objective_bound() && std::isfinite(response.best_objective_bound())) {
+    if (response.has_best_objective_bound()) {
         sol.best_bound = response.best_objective_bound();
     }
     sol.var_values.reserve(n);

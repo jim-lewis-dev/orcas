@@ -61,6 +61,10 @@ static bool read_text(const std::filesystem::path &path, std::string &text) {
 	return true;
 }
 
+// This absolute tolerance stays below one objective unit throughout the
+// supported integer range. A relative tolerance could hide an integer error.
+static constexpr long double objective_tolerance = 1e-6L;
+
 // Check the integer assignment before decoding it into a public schedule.
 static bool check_assignment(const NeutralModel &model, const Solution &sol,
 							 long long &objective, std::string &err) {
@@ -106,7 +110,7 @@ static bool check_assignment(const NeutralModel &model, const Solution &sol,
 	}
 	objective = static_cast<long long>(total);
 	if (!std::isfinite(sol.objective_value) ||
-		std::fabs(static_cast<long double>(sol.objective_value) - objective) > 0.000001L) {
+		std::fabs(static_cast<long double>(sol.objective_value) - objective) > objective_tolerance) {
 		err = "reported objective differs from the integer assignment";
 		return false;
 	}
@@ -246,14 +250,6 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
     }
     const bool solved = backend.Solve(model, remaining, solution, err);
     if (!solved) return false;
-    if (saved_candidate && solution.best_bound &&
-        (!std::isfinite(*solution.best_bound) ||
-         (model.maximize ? *solution.best_bound + 0.000001L < saved_candidate->objective
-                         : *solution.best_bound - 0.000001L > saved_candidate->objective))) {
-        err = "Backend bound contradicts the validated embedded solution";
-        solution.status = SolveStatus::Error;
-        return false;
-    }
     if (!solution.has_solution() && (saved_candidate || incumbent.has_solution())) {
         if (solution.status == SolveStatus::Unknown) {
             if (saved_candidate) {
@@ -272,6 +268,49 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
             return false;
         }
     }
+    return true;
+}
+
+// Called after replay, with a score in the exact JSON integer range. Check
+// the final response and any independently observed global bound before
+// combining them; a good bound must not conceal a contradictory one.
+static bool finalize_solution_bound(Solution &solution, long long objective, bool maximize,
+                                    std::optional<double> observed, std::string &err) {
+    const double score = static_cast<double>(objective);
+    const bool optimal = solution.status == SolveStatus::Optimal;
+    auto excludes_score = [&](double bound) { return maximize ? bound < score : bound > score; };
+    if (solution.best_bound) {
+        const double bound = *solution.best_bound;
+        if (!optimal && bound == (maximize ? INFINITY : -INFINITY)) {
+            // Some adapters use an infinite dual when no useful bound exists.
+            solution.best_bound.reset();
+        } else if (!std::isfinite(bound)) {
+            err = "Backend reported a non-finite final objective bound";
+            return false;
+        } else {
+            if (excludes_score(bound) &&
+                (!optimal || std::fabs(static_cast<long double>(bound) - objective) > objective_tolerance)) {
+                err = "Backend objective bound contradicts the validated schedule";
+                return false;
+            }
+            const double next_score = static_cast<double>(maximize ? objective + 1 : objective - 1);
+            if (optimal && (maximize ? bound >= next_score : bound <= next_score)) {
+                err = "Backend reported optimal with a final bound that admits a better integer score";
+                return false;
+            }
+        }
+    }
+    if (observed) {
+        if (!std::isfinite(*observed) || excludes_score(*observed)) {
+            err = "Observed global bound contradicts the validated schedule";
+            return false;
+        }
+        if (!solution.best_bound ||
+            (maximize ? *observed < *solution.best_bound : *observed > *solution.best_bound)) {
+            solution.best_bound = observed;
+        }
+    }
+    if (optimal) solution.best_bound = score;
     return true;
 }
 
@@ -862,14 +901,12 @@ int main(int argc, char** argv) {
 		std::cerr << "Status: error\nObjective exceeds exact JSON integer range; no solution saved.\n";
 		return 1;
 	}
+    if (!finalize_solution_bound(sol, schedule_objective, model.maximize,
+                                 progress ? progress->best_bound() : std::nullopt, err)) {
+        std::cerr << "Status: error\n" << err << "\nNo solution saved.\n";
+        return 1;
+    }
     if (progress) {
-        // A stopped CP-SAT run can return UNKNOWN before finding the embedded
-        // schedule. Only use an actual global bound, never the proto default 0.
-        const auto observed = progress->best_bound();
-        if (observed && (model.maximize ? *observed >= schedule_objective : *observed <= schedule_objective) &&
-            (!sol.best_bound || (model.maximize ? *observed < *sol.best_bound : *observed > *sol.best_bound))) {
-            sol.best_bound = observed;
-        }
         progress->incumbent(static_cast<double>(schedule_objective));
         if (sol.best_bound) progress->bound(*sol.best_bound);
     }

@@ -105,6 +105,61 @@ Json saved_json(const std::filesystem::path &path) {
 	return value;
 }
 
+void bound_checks(const std::filesystem::path &input) {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    auto check = [](SolveStatus status, bool maximize, long long score,
+                    std::optional<double> raw, std::optional<double> observed,
+                    bool valid, std::optional<double> expected = {}) {
+        Solution solution;
+        solution.status = status;
+        solution.best_bound = raw;
+        std::string error;
+        require(finalize_solution_bound(solution, score, maximize, observed, error) == valid,
+                "incorrect decision on a solver bound: " + error);
+        require(valid ? solution.best_bound == expected && solution.status == status : !error.empty(),
+                "incorrect final bound, status or diagnostic");
+    };
+    for (bool maximize : {false, true}) {
+        const int sign = maximize ? 1 : -1;
+        const auto optimal = SolveStatus::Optimal, feasible = SolveStatus::Feasible;
+        // Exercise signed scores, including both ends of the supported JSON range.
+        for (long long score : {-9007199254740991LL, -10LL, 0LL, 10LL, 9007199254740991LL}) {
+            check(optimal, maximize, score, {}, {}, true, static_cast<double>(score));
+            check(optimal, maximize, score, static_cast<double>(score + sign), {}, false);
+            check(optimal, maximize, score, static_cast<double>(score - sign), {}, false);
+        }
+        const auto score = 10 * sign;
+        const auto close_bound = std::nextafter(static_cast<double>(score), 0.0);
+        check(optimal, maximize, score, close_bound, {}, true, score);
+        check(optimal, maximize, score, score + sign * 0.75, score + sign * 100, true, score);
+        check(optimal, maximize, score, score - sign * 0.01, {}, false);
+        check(optimal, maximize, score, sign * inf, {}, false);
+        check(optimal, maximize, score, nan, {}, false);
+        check(feasible, maximize, score, {}, {}, true, {});
+        check(feasible, maximize, score, sign * inf, {}, true, {});
+        check(feasible, maximize, score, -sign * inf, {}, false);
+        check(feasible, maximize, score, nan, score, false);
+        check(feasible, maximize, score, close_bound, score, false);
+        check(feasible, maximize, score, score + sign * 0.75, {}, true, score + sign * 0.75);
+        check(feasible, maximize, score, score + sign * 1.5, score + sign * 0.5, true, score + sign * 0.5);
+        check(feasible, maximize, score, score, score - sign, false);
+    }
+    // A contradictory fresh solve must leave the original bytes intact even
+    // when there was no preexisting validated schedule to compare against.
+    for (auto [status, bound] : {std::pair{SolveStatus::Feasible, -0.5},
+                                 std::pair{SolveStatus::Optimal, 1.0}}) {
+        put(input, fixture);
+        primary_status = status;
+        primary_bound = bound;
+        const auto run = run_cli(input);
+        require(run.code != 0 && run.error.find("bound") != std::string::npos && get(input) == fixture,
+                "fresh solve saved an inconsistent objective bound");
+    }
+    primary_bound.reset();
+    primary_status = SolveStatus::Feasible;
+}
+
 void uniqueness_save_checks(const std::filesystem::path &input) {
 	// Zero utility makes the injected empty primary a real optimum, with a
 	// distinct one-start schedule also optimal. Inject secondary outcomes to
@@ -321,7 +376,7 @@ void embedded_candidate_checks(const std::filesystem::path &input) {
         {"resource_timeline", "stale"}, {"uniqueness", Json::object{{"status", "unique"}}}};
     const auto bytes = Json(object).dump();
     primary_status = SolveStatus::Unknown;
-    for (const auto bound : std::vector<std::optional<double>>{std::nullopt, 2.0}) {
+    for (const auto bound : std::vector<std::optional<double>>{std::nullopt, 1.75, 2.0}) {
         primary_bound = bound;
         put(input, bytes);
         const auto run = run_cli(input);
@@ -390,6 +445,7 @@ int main() {
 	try {
 		guidance_checks();
 		const auto input = folder / "problem with spaces.json";
+        bound_checks(input);
         embedded_candidate_checks(input);
 		put(input, fixture);
 		corrupt_assignment = true;

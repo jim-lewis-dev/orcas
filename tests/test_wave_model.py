@@ -260,11 +260,17 @@ class WaveModelTests(unittest.TestCase):
         cases = self.cases(malformed, experiment("short", "simulation_durations", [3]), interactions=[["window", "short"]])
         self.assertEqual(cases[-1]["model"]["event_time_restrictions"]["1"]["forbidden_run_intervals"], [[-1, 2], [4, 1]])
 
-    def test_horizon_clipping_preserves_native_point_interval_semantics(self):
+    def test_horizon_clipping_preserves_invalid_authored_windows_for_rejection(self):
         self.base["event_time_restrictions"]["1"]["forbidden_run_intervals"] = [[1, 1], [3, 3], [4, 4], [3, 5]]
         case = self.cases(experiment("short", "simulation_durations", [3]))[1]
         self.assertEqual(case["model"]["event_time_restrictions"]["1"]["forbidden_run_intervals"],
-                         [[1, 1], [3, 3], [3, 3]])
+                         [[1, 1], [3, 3], [4, 4]])
+
+    def test_horizon_clipping_drops_only_generated_empty_windows(self):
+        self.base["event_time_restrictions"]["1"]["forbidden_run_intervals"] = [[2, 6], [3, 5], [4, 6]]
+        case = self.cases(experiment("short", "simulation_durations", [3]))[1]
+        self.assertEqual(case["model"]["event_time_restrictions"]["1"]["forbidden_run_intervals"], [[2, 3]])
+        self.assertNotIn("unsupported_reason", case)
 
     def test_strict_study_schema_selectors_names_and_duplicate_values(self):
         valid = experiment("good", "initial_levels", [3], resource_id=1)

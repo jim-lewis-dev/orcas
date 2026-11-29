@@ -149,6 +149,8 @@ From the client, using the same reachable broker address:
 `solve` prints a name such as `camera_mission_example-00001` and stays attached.
 It saves the completed answer, waits for requested uniqueness, then updates the
 same file and automatically removes the delivered job from the worker.
+By default CP-SAT selects its search thread count on the worker computer.
+Add `--threads 8` to request eight search threads for that job.
 
 Ctrl-C detaches without cancelling accepted work. Use `list` to find the job and
 `result JOB -o FILE` to reattach with the same broker option. Priorities decide

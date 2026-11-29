@@ -243,6 +243,9 @@ def execute_case(case, args, workspace, deadline, baseline_solution):
     elif checked.returncode != 0:
         record["status"] = "invalid_model"
         record["diagnostic"] = diagnostic(checked, "scenario failed model validation")
+    elif case.get("unsupported_reason"):
+        record["status"] = "unsupported"
+        record["diagnostic"] = case["unsupported_reason"]
     elif deadline - time.monotonic() <= 0:
         record["diagnostic"] = "total analysis budget exhausted before solving this case"
     else:
@@ -279,7 +282,7 @@ def execute_case(case, args, workspace, deadline, baseline_solution):
                                     and statuses[0] in FAILURE_STATUSES else "error")
                 record["diagnostic"] = diagnostic(process, "ORCAS returned no validated result")
     record["elapsed_seconds"] = round(time.monotonic() - started, 6)
-    if args.save_scenarios and record["status"] != "not_run":
+    if args.save_scenarios and record["status"] not in ("not_run", "unsupported"):
         destination = args.save_scenarios / (case["id"] + ".json")
         # Exclusive creation avoids replacing a file that appeared mid-study.
         with destination.open("xb") as output:
@@ -315,6 +318,8 @@ def print_plan(cases, details=False):
     if details:
         for case in cases:
             print(case["id"] + ": " + format_changes(case["changes"]), flush=True)
+            if case.get("unsupported_reason"):
+                print("  Unsupported: " + case["unsupported_reason"], flush=True)
         print("Preview only. Candidate models have not been validated or solved.", flush=True)
 
 
@@ -361,7 +366,7 @@ def print_report(report):
     if reductions.get("unresolved_case_ids"):
         print("Some reduction cases remain unresolved; the tested frontier is provisional.")
     for case in report["cases"]:
-        if case.get("diagnostic") and case["status"] in ("invalid_model", "error"):
+        if case.get("diagnostic") and case["status"] in ("invalid_model", "error", "unsupported"):
             print(case["id"] + ": " + case["diagnostic"], file=sys.stderr)
     print("Analysis seconds: {:.6f}".format(report["elapsed_seconds"]))
 
@@ -412,7 +417,7 @@ def run_study(args):
         print_report(report)
         if args.output:
             print("Report: " + str(args.output))
-        return 1 if any(record["status"] in ("error", "unbounded") for record in records) else 0
+        return 1 if any(record["status"] in ("error", "unbounded", "unsupported") for record in records) else 0
 
 
 def main(argv=None):

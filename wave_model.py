@@ -497,6 +497,33 @@ def _apply(model, dimension, value, resources, events):
             model.setdefault("event_start_locks", {})[key] = value
 
 
+def _clip_windows(model, original_horizon, events):
+    """Clip generated windows without repairing invalid authored intervals."""
+    horizon = model["simulation_duration"]
+    unsupported = None
+    for key, restriction in model.get("event_time_restrictions", {}).items():
+        clipped = []
+        for a, b in restriction["forbidden_run_intervals"]:
+            if a < 0 or b <= a or b > original_horizon:
+                # Native validation must still reject malformed authored data,
+                # even when that interval lies entirely outside the new horizon.
+                clipped.append([a, b])
+                continue
+            if events.get(int(key), {}).get("duration") == 0 and a <= horizon < b:
+                # A point event may start at T, but a valid window ends at most
+                # at T. Clipping would therefore silently permit a banned tick.
+                unsupported = unsupported or (
+                    f"Cannot shorten the horizon from {original_horizon} to {horizon}: "
+                    f"instantaneous event {key} is forbidden at the new final tick {horizon} "
+                    f"by [{a}, {b}), and current ORCAS windows cannot preserve that restriction "
+                    "without extending beyond the new horizon.")
+            end = min(horizon, b)
+            if a < end:
+                clipped.append([a, end])
+        restriction["forbidden_run_intervals"] = clipped
+    return unsupported
+
+
 def generate_cases(base, prepared, max_cases=200):
     """Generate baseline, single sweeps and declared pair sweeps; never triples."""
     maximum = _integer(max_cases, "max_cases", 1, SAFE_INTEGER)
@@ -525,16 +552,12 @@ def generate_cases(base, prepared, max_cases=200):
         # Shortened horizons clip absolute forbidden windows after every requested
         # write. Locks and terminal constraints retain their exact original meaning.
         horizon = candidate["simulation_duration"]
+        unsupported = None
         if horizon < model["simulation_duration"]:
-            for restriction in candidate.get("event_time_restrictions", {}).values():
-                intervals = restriction["forbidden_run_intervals"]
-                clipped = []
-                for a, b in intervals:
-                    if a < 0 or b < a:
-                        clipped.append([a, b])  # Keep malformed windows visible to ORCAS.
-                    elif a <= min(horizon, b):
-                        clipped.append([a, min(horizon, b)])
-                restriction["forbidden_run_intervals"] = clipped
-        cases.append({"id": "baseline" if index == 0 else f"case-{index:03d}",
-                      "changes": deepcopy(change), "model": candidate})
+            unsupported = _clip_windows(candidate, model["simulation_duration"], events)
+        case = {"id": "baseline" if index == 0 else f"case-{index:03d}",
+                "changes": deepcopy(change), "model": candidate}
+        if unsupported is not None:
+            case["unsupported_reason"] = unsupported
+        cases.append(case)
     return cases

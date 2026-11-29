@@ -77,6 +77,8 @@ if mode == "cooperative":
     problem["solution"].update(status="feasible", objective=21, best_bound=35)
 if mode == "badresult":
     problem["solution"]["objective"] = True
+if mode == "badbound":
+    problem["solution"]["best_bound"] = 25
 if mode == "oversize":
     problem["solution"]["huge"] = "x" * 100000
 if "--uniqueness" in sys.argv and mode != "missing_uniqueness":
@@ -233,7 +235,7 @@ class RemoteWorkerTests(unittest.TestCase):
         options = dict(zip(args[::2], args[1::2]))
         self.assertTrue(options.pop("--progress-file"))
         self.assertTrue(options.pop("--stop-file"))
-        self.assertEqual(options, {"--backend": "cp_sat", "--time-limit": "0", "--threads": "1"})
+        self.assertEqual(options, {"--backend": "cp_sat", "--time-limit": "0"})
         self.assertEqual(json.loads(result["problem_json"])["solution"]["status"], "optimal")
         self.assertEqual(self.worker.handle({"op": "ping"})["active_job"], None)
 
@@ -611,12 +613,14 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertIn("Status: error", result["stderr"])
 
     def test_bad_or_changed_result_is_rejected(self):
-        for mode in ("alter", "badresult"):
+        for mode in ("alter", "badresult", "badbound"):
             with self.subTest(mode=mode):
                 self.submit(mode, job_id=mode)
                 result = self.done(mode)
                 self.assertEqual(result["job"]["state"], "failed")
                 self.assertNotIn("problem_json", result)
+                if mode == "badbound":
+                    self.assertIn("upper bound", result["job"]["message"])
 
     def test_payload_output_and_retained_job_limits(self):
         self.worker.close()
@@ -725,7 +729,8 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(self.worker.handle({"op": "submit", "instance": "old", "job_id": "old", "problem_json": self.model()})["error"], "worker_restarted")
         for settings in ({"backend": []}, {"threads": True}, {"time_limit": 0.5},
                          {"time_limit": -1}, {"time_limit": 1}, {"seed": 2 ** 31}, {"arbitrary_arg": 1},
-                         {"backend": "cbc", "threads": 1}, {"backend": "glpk", "seed": 1}):
+                         {"backend": "cbc", "threads": 1}, {"backend": "glpk", "threads": 1},
+                         {"backend": "glpk", "seed": 1}):
             with self.subTest(settings=settings):
                 self.assertEqual(self.request("submit", problem_json=self.model(), settings=settings)["error"], "invalid_request")
         for job_id in ("", "a" * 65, "../file", 3):
@@ -733,13 +738,26 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(self.request("submit", problem_json="\ud800")["error"], "invalid_request")
         self.assertEqual(self.worker.handle({"op": "ping"})["retained_jobs"], 0)
 
-    def test_backend_defaults_do_not_pass_unsupported_thread_overrides(self):
-        for backend in ("cbc", "glpk", "highs", "scip"):
-            args_file = self.folder / backend
-            self.submit(job_id=backend, settings={"backend": backend}, args_file=str(args_file))
-            self.assertEqual(self.done(backend)["job"]["state"], "succeeded")
-            args = json.loads(args_file.read_text())
-            self.assertEqual("--threads" in args, backend in {"highs", "scip"})
+    def test_thread_selection_reaches_the_solver_process(self):
+        for backend in ("cp_sat", "highs", "scip", "cbc", "glpk"):
+            counts = (None, 0) if backend in {"cbc", "glpk"} else (None, 0, 8)
+            for count in counts:
+                with self.subTest(backend=backend, threads=count):
+                    job_id = f"{backend}-{count}"
+                    args_file = self.folder / job_id
+                    settings = {"backend": backend}
+                    if count is not None:
+                        settings["threads"] = count
+                    self.submit(job_id=job_id, settings=settings, args_file=str(args_file))
+                    job = self.done(job_id)["job"]
+                    self.assertEqual(job["state"], "succeeded")
+                    args = json.loads(args_file.read_text())
+                    if count is None:
+                        self.assertNotIn("threads", job["settings"])
+                        self.assertNotIn("--threads", args)
+                    else:
+                        self.assertEqual(job["settings"]["threads"], count)
+                        self.assertEqual(args[args.index("--threads") + 1], str(count))
 
     def test_real_solver_integral_spellings_and_zero_with_huge_exponent(self):
         root = Path(__file__).resolve().parents[1]

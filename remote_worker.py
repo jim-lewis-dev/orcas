@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import os
@@ -87,8 +87,6 @@ def _settings(value):
     if not isinstance(backend, str) or backend not in BACKENDS:
         raise _RequestError("invalid_request", "Unknown solver backend")
     result = {"backend": backend, "time_limit": 0}
-    if backend in {"cp_sat", "scip", "highs"}:
-        result["threads"] = 1
     for name in ("threads", "time_limit", "seed"):
         if name in value:
             number = value[name]
@@ -121,14 +119,17 @@ def _filename(value):
     return value
 
 
-def _strict_json(text):
+def parse_problem_json(text):
     def exact_number(token):
         # Zero is independent of its exponent. C++ accepts e.g. 0e999... even
         # when the exponent itself exceeds Decimal's representation range.
         coefficient = re.split("[eE]", token, maxsplit=1)[0]
         if all(character in "-0." for character in coefficient):
             return Decimal(0)
-        return Decimal(token)
+        try:
+            return Decimal(token)
+        except InvalidOperation:
+            raise ValueError("JSON number is outside the supported range") from None
 
     def unique(pairs):
         result = {}
@@ -144,9 +145,22 @@ def _strict_json(text):
     return json.loads(text, parse_float=exact_number, object_pairs_hook=unique, parse_constant=nonfinite)
 
 
+def saved_upper_bound(solution):
+    bound = solution.get("best_bound")
+    if bound is None:
+        return None
+    # Compare the original JSON numbers before conversion to protocol metadata.
+    if (type(bound) not in {int, Decimal} or not -sys.float_info.max <= bound <= sys.float_info.max
+            or bound < solution["objective"]):
+        raise ValueError("Saved upper bound must be finite and at least the objective")
+    if isinstance(bound, Decimal):
+        return int(bound) if bound == bound.to_integral_value() else float(bound)
+    return bound
+
+
 def _checked_output(original, saved, uniqueness=False):
     """The executable validates semantics; this checks its output boundary."""
-    before, after = _strict_json(original), _strict_json(saved)
+    before, after = parse_problem_json(original), parse_problem_json(saved)
     if not isinstance(before, dict) or not isinstance(after, dict):
         raise ValueError("Expected problem JSON objects")
     if {k: v for k, v in before.items() if k != "solution"} != \
@@ -182,12 +196,7 @@ def _checked_output(original, saved, uniqueness=False):
                 or report["status"] not in UNIQUENESS):
             raise ValueError("Solver did not save the requested uniqueness report")
         uniqueness_status = report["status"]
-    bound = solution.get("best_bound")
-    if isinstance(bound, Decimal):
-        bound = float(bound)
-    if type(bound) not in {int, float} or not objective <= bound <= sys.float_info.max:
-        bound = None
-    return solution["status"], objective, uniqueness_status, bound
+    return solution["status"], objective, uniqueness_status, saved_upper_bound(solution)
 
 
 def _live_progress(job):

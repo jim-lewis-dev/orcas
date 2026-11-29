@@ -329,6 +329,7 @@ class RemoteIntegrationTests(unittest.TestCase):
                 self.assertEqual(saved["solution"]["status"], "optimal")
                 self.assertEqual(saved["solution"]["objective"], 26)
                 self.assertEqual(saved["solution"]["backend"], backend)
+                self.assertIsNone(saved["solution"]["settings"]["threads"])
         saved["solution"]["objective"] = 999999
         job_id, _, _ = self.submit(worker, json.dumps(saved))
         reused = self.result(worker, job_id)
@@ -337,6 +338,20 @@ class RemoteIntegrationTests(unittest.TestCase):
         job_id, _, _ = self.submit(worker, json.dumps(saved))
         changed = self.result(worker, job_id)
         self.assertEqual(json.loads(changed["problem_json"])["solution"]["objective"], 13)
+
+    def test_cli_thread_selection_reaches_native_cp_sat(self):
+        worker = self.start_worker(self.start_broker())
+        source = self.folder / "camera.json"
+        source.write_text(self.camera_text)
+        for count in (None, 0, 2):
+            with self.subTest(threads=count):
+                output = self.folder / f"answer-{count}.json"
+                arguments = [] if count is None else ["--threads", count]
+                result = self.cli(worker, "solve", source, *arguments, "-o", output)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                saved = json.loads(output.read_text())["solution"]
+                self.assertEqual((saved["status"], saved["objective"]), ("optimal", 26))
+                self.assertEqual(saved["settings"]["threads"], count or None)
 
     def test_echo_cli_saves_result_and_failed_input_preserves_existing_output(self):
         worker = self.start_worker(self.start_broker())

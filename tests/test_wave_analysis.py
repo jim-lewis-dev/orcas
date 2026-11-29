@@ -77,9 +77,24 @@ class WaveAnalysisTests(unittest.TestCase):
                 self.assertEqual(case["utility_interval"], interval(10, None))
                 self.assertEqual(case["target_status"], "undetermined")
 
+    def test_fractional_bounds_are_floored_without_rounding_to_nearby_integers(self):
+        for objective, bound, upper, target in (
+                (10, 10.000000000000002, 10, 11),
+                (10, 10.999999999999998, 10, 11),
+                (-12, -10.000000000000002, -11, -10),
+                (-12, -9.999999999999998, -10, -9)):
+            with self.subTest(objective=objective, bound=bound):
+                case = self.analyze([record(), record("case", objective, {"r": 2},
+                                                       "feasible", bound)], target=target)["cases"][1]
+                self.assertEqual(case["best_bound"], bound)
+                self.assertEqual(case["utility_interval"], interval(objective, upper))
+                self.assertEqual(case["delta_interval"], interval(objective - 10, upper - 10))
+                self.assertEqual(case["target_status"], "excluded")
+
     def test_failure_statuses_are_not_zero_utility(self):
         records = [record()] + [record(status, None, {"r": 2}, status, 999)
-                                for status in ("infeasible", "error", "invalid_model", "not_run", "unbounded")]
+                                for status in ("infeasible", "error", "invalid_model", "unsupported",
+                                               "not_run", "unbounded")]
         cases = self.analyze(records, target=0)["cases"]
         for case in cases[1:]:
             with self.subTest(status=case["status"]):

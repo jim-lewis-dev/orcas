@@ -86,10 +86,12 @@ configures all five. Availability depends on the OR-Tools build; the tests check
 each adapter. Echo and Wayfinder can also be built without OR-Tools using
 `make bin/echo bin/wayfinder`.
 
-Use `--threads 1 --seed 1` for controlled CP-SAT experiments. A fixed seed alone
+Both local and remote solves use the backend's thread selection when you omit
+`--threads` or pass `--threads 0`. Pass a positive count with CP-SAT, HiGHS or SCIP
+to request that many threads. Use `--threads 1 --seed 1` for controlled CP-SAT experiments. A fixed seed alone
 does not guarantee identical schedules: parallel scheduling, wall-clock limits,
 solver versions, and multiple optima can change the result. Other adapters reject
-explicit seeds rather than pretend to apply them. CBC and GLPK reject explicit
+explicit seeds rather than pretend to apply them. CBC and GLPK reject positive
 thread overrides. The bundled HiGHS adapter uses OR-Tools' proto solve entry point
 because its MPSolver interface does not forward all requested parameters.
 
@@ -135,6 +137,12 @@ saved `solution` has these fields:
 | `settings` | Record applied threads, seed, time limit, and gap stops. `null` threads/seed mean backend defaults; `null` time limit means unlimited. |
 | `timing_seconds` | Separate model build, backend solve, and independent check costs. |
 | `uniqueness` | Optional analysis of whether another event schedule has the same optimal utility; see below. |
+
+For a proven optimum, `best_bound` equals the independently validated integer
+`objective`. For an unfinished solve, a finite upper bound retains its fractional
+value; it is not rounded to the incumbent or to a nearby integer. An upper bound
+below the validated objective is inconsistent and cannot be saved as valid
+evidence.
 
 Relative gap stops are set to zero; CP-SAT and HiGHS also explicitly set their
 absolute gap stops to zero. Build time covers the neutral model; solve time
