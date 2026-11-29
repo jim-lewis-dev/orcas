@@ -50,6 +50,20 @@ class wayfinder_tests(unittest.TestCase):
         self.assertEqual(problem["event_minimum_occurrences"]["{0}"], 3)
         self.assertEqual(problem["event_maximum_occurrences"]["{0}"], 3)
 
+    def test_corner_target_rewards_arrivals_and_stays(self):
+        fixture = Path(__file__).with_name("fixtures") / "wayfinder_target.json"
+        problem = self.generate(json.loads(fixture.read_text()))
+        moves = viewer.build_event_move_map(problem, viewer.parse_cells(problem))
+        rewarded_moves = {
+            moves[event["id"]]: event["utility"]
+            for event in problem["event_dictionary"]["events"] if event["utility"]
+        }
+        self.assertEqual(rewarded_moves, {
+            ((2, 1), (2, 2)): 100,
+            ((1, 2), (2, 2)): 100,
+            ((2, 2), (2, 2)): 100
+        })
+
     def test_reward_variants_both_count_as_stays(self):
         params = self.single_cell()
         params["cell_weight"] = [10]

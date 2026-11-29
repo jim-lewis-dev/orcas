@@ -361,10 +361,10 @@ Keep authored `.echo` files as source and compiled/solved JSON under `build/`.
 | `psplib/housebuilding/` | Resources, dependencies, windows, milestone | Optimal 619 |
 | `problems/batch_ends/` | Synchronized completions | Optimal 120 |
 | `problems/utility_cap/` | Capped event utility | Optimal 50 |
+| [Satellite Imaging and Downlink](../problems/satellite_imaging/README.md) | Schedule imaging, onboard processing, and transmission | CP-SAT found 1678 with a 30-second limit. The walkthrough proves 1678 is optimal for these inputs. |
 | `problems/capture_data/` | Larger camera/chiller experiment | Known feasible utility 400; a 15-second CP-SAT run returned no schedule |
 
-These are observed results, not runtime guarantees. The examples demonstrate
-the generic event/resource model; they do not define its scope.
+Solve times and reported bounds can vary between runs.
 
 ## Wayfinder and mazes
 
@@ -372,54 +372,13 @@ Wayfinder converts grid parameters into an ORCAS problem; ORCAS then solves it.
 It supports excluded cells, orthogonal/diagonal/self moves, required endpoints,
 move costs, visit/entry limits, and shared per-cell reward caps.
 
-Generate and view a maze **without running Wayfinder or ORCAS** (Python 3.10+
-and Matplotlib):
-
-```bash
-mkdir -p build/demo
-python3 problems/maze/maze_generator.py --rows 61 --cols 61 --seed 1 > build/demo/maze_parameters.json
-.venv/bin/python problems/maze/maze_viewer.py build/demo/maze_parameters.json
-```
-
-There is one generator, `problems/maze/maze_generator.py`. It uses the improved
-AI generator's one-cell-wide passages, with loops enabled by default. Add
-`--no-loops` for dead ends and exactly one route between any two open cells.
-`--rows` and `--cols` count actual cells, including border walls; both must be
-odd and at least 5. There are no room or island settings.
-
-The viewer accepts parameters or a generated problem, before or after solving.
-Green marks the start, cyan the goal (or final position if no goal is specified),
-and a saved solution adds a red route. Add `--grid` for cell lines or
-`--out build/demo/maze.png` to save an image. Parameters contain exact dimensions;
-for other problem statements, use `--rows`/`--cols` if inference is insufficient.
-Sonar plots timelines, not the spatial maze.
-
-The maze viewer recognizes moves from occupancy-resource effects, including
-delayed arrivals, even when event names change. A saved route with disconnected
-or conflicting moves is rejected rather than displayed as a guessed path.
-
-For a small optimization example:
-
-```bash
-make bin/wayfinder   # This target does not require OR-Tools.
-python3 problems/maze/maze_generator.py --rows 11 --cols 11 --seed 42 --duration 20 > build/demo/maze_parameters.json
-bin/wayfinder build/demo/maze_parameters.json > build/demo/maze.json
-bin/orcas build/demo/maze.json --threads 1 --time-limit 15
-.venv/bin/python problems/maze/maze_viewer.py build/demo/maze.json
-```
-
-This example has optimal utility **100** and reaches its required endpoint in
-20 moves. Its horizon equals the minimum route length. The generator rewards
-each goal arrival, including revisits, and has no move penalty; with the default
-longer horizon, repeated goal visits can be optimal. The generated parameters
-are a starting point for optimization experiments, not automatically a
-shortest-path objective. A large maze can be quick to generate but expensive
-to optimize; start with the small example when solving.
+The [seeded maze walkthrough](../problems/maze/README.md) generates an 11x11
+maze, solves it, and draws the route from the start to the goal. The shortest
+route takes 20 moves and earns 100 points.
 
 `problems/wayfinder/demo_parameters.json` has optimal utility **120**.
-`problems/maze/target_parameters.json` is a small target-reward case with optimum
-**100**. `problems/roomba/coverage_open_floor.json` is a 6x6 coverage experiment:
-a snake route proves optimum **-35**, but a 10-second CP-SAT run found no schedule.
+`problems/roomba/coverage_open_floor.json` is a 6x6 coverage experiment.
+A snake route proves an optimum of **-35**. A 10-second CP-SAT run found no schedule.
 
 There is one parameter schema: `grid.rows`, `grid.cols`, and
 `simulation.simulation_duration`; see `source/wayfinder.cpp` for all fields.

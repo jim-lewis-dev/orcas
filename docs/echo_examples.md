@@ -39,8 +39,11 @@ untouched; ORCAS saves a solution into the compiled JSON.
 | [Currency conversions](../psplib/conversions/problem_statement.echo) | Zero-duration conversions can pass USD through euros into yen and buy a teddy bear at one boundary. |
 | [Housebuilding](../psplib/housebuilding/problem_statement.echo) | Reusable resources, multiple prerequisites together, a forbidden inspection window, and a final one-time unlock. |
 | [Capture data](../problems/capture_data/problem_statement.echo) | A longer satellite scenario combines charging, aiming, cooling, storage, downlink windows, synchronized finishes, and immediate follow-on actions. |
+| [Satellite Imaging and Downlink](../problems/satellite_imaging/README.md) | Inspect three imaging cycles and 67 downlinks in Sonar. Work out the best possible score from capture time and available data. |
 | [Camera mission](drafts/camera_mission_example.echo) | A compact example of resource effects, capped utility, individual/set counts, forbidden intervals, both precedence modes, start/end batches, sequences, and all final-level forms. Its optimum is 26. |
 | [Replanning](../problems/replanning/problem_statement.echo) | Improve an embedded solution, or require an event start in the model. The same starting schedule yields optimum 14 as guidance and 4 when its start is mandatory. |
+
+Housebuilding and currency conversions are original ORCAS examples.
 
 The camera optimum is easy to audit: at most two captures earn 20 total,
 and two downlinks add 6. A schedule attaining 26 is prepare/cool/authorize

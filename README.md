@@ -210,6 +210,6 @@ Echo and Wayfinder can also be built without OR-Tools:
 
 ## License
 
-ORCAS project code is available under the [MIT License](LICENSE).
+Copyright (c) 2026 Jim Lewis. [MIT License](LICENSE).
 Bundled code and installed dependencies retain their own licenses; see
 [third-party notices](THIRD_PARTY_NOTICES.md).

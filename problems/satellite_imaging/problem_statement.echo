@@ -1,0 +1,88 @@
+// Camera modes share power and storage while collecting/processing data.
+// Pointing is followed immediately by cooling. Narrow data and downlinks
+// carry utility. Negative power levels encode the instantaneous power budget;
+// they are not a battery-energy integral. Original mode names/IDs are retained.
+
+simulation duration 100
+
+add resource "Power" id 0 minimum -300 maximum 0 units "watts" initial level 0
+
+add resource "L0 Storage - Total" id 1 minimum 0 maximum 500000 units "MB" initial level 0
+
+add resource "L0 Storage - Wide Data" id 10 minimum 0 maximum 500000 units "MB" initial level 0
+
+add resource "L0 Storage - Narrow Data" id 11 minimum 0 maximum 500000 units "MB" initial level 0
+
+add resource "L1 Storage" id 2 minimum 0 maximum 500000 units "MB" initial level 0
+
+add resource "Ground Storage" id 3 minimum 0 maximum 1000000000 units "MB" initial level 0
+
+add resource "Choose Narrow or Wide" id 4 minimum 0 maximum 0 units "choice" initial level 0
+
+add resource "Collecting Data" id 5 minimum 0 maximum 1 units "bool" initial level 0
+
+add event "Mode 0:  Point Camera" id 0 duration 5 utility 0
+using resources
+  "Power" 0 at start
+  "Collecting Data" +1 at start
+  "Collecting Data" -1 at end
+
+add event "Mode 2:  Idle" id 2 duration 1 utility 0
+using resources
+  "Power" -80 at start
+  "Power" +80 at end
+
+add event "Mode 3:  Cool Down Camera" id 3 duration 5 utility 0
+using resources
+  "Power" -150 at start
+  "Power" +150 at end
+  "Choose Narrow or Wide" -1 at end
+  "Collecting Data" +1 at start
+  "Collecting Data" -1 at end
+
+add event "Mode 4a:  Collect Wide Data" id 4 duration 1 utility 0
+using resources
+  "Power" -130 at start
+  "Power" +130 at end
+  "L0 Storage - Total" +20460 at start
+  "Choose Narrow or Wide" +1 at start
+  "Collecting Data" +1 at start
+  "Collecting Data" -1 at end
+  "L0 Storage - Wide Data" +20460 at start
+
+add event "Mode 4b:  Collect Narrow Data" id 5 duration 1 utility 1
+using resources
+  "Power" -130 at start
+  "Power" +130 at end
+  "L0 Storage - Total" +19440 at start
+  "Choose Narrow or Wide" +1 at start
+  "Collecting Data" +1 at start
+  "Collecting Data" -1 at end
+  "L0 Storage - Narrow Data" +19440 at start
+
+add event "Process Wide Data" id 6 duration 1 utility 0
+using resources
+  "Power" -90 at start
+  "Power" +90 at end
+  "L0 Storage - Total" -10230 at start
+  "L1 Storage" +320 at start
+  "L0 Storage - Wide Data" -10230 at start
+
+add event "Process Narrow Data" id 7 duration 1 utility 0
+using resources
+  "Power" -90 at start
+  "Power" +90 at end
+  "L0 Storage - Total" -9720 at start
+  "L1 Storage" +304 at start
+  "L0 Storage - Narrow Data" -9720 at start
+
+add event "Mode 9:  Downlink (X-Band)" id 9 duration 1 utility 25
+using resources
+  "Power" -75 at start
+  "Power" +75 at end
+  "L1 Storage" -25 at start
+  "Ground Storage" +25 at start
+  "Collecting Data" +1 at start
+  "Collecting Data" -1 at end
+
+sequence {"Mode 0:  Point Camera", "Mode 3:  Cool Down Camera"}
