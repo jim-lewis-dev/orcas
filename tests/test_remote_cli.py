@@ -43,6 +43,12 @@ class RemoteClientTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="orcas-remote-cli-")
         self.addCleanup(temporary.cleanup)
         self.folder = Path(temporary.name)
+        # Client tests own their settings, regardless of the user's installation.
+        environment = patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.folder / "config")})
+        environment.start()
+        self.addCleanup(environment.stop)
+        for setting in ("NATS_TOKEN", "NATS_CREDS", "ORCAS_NATS_SERVER", "ORCAS_WORKER"):
+            os.environ.pop(setting, None)
         self.source = self.folder / "source.json"
         self.source.write_text('{"simulation_duration":2}\n', encoding="utf-8")
         self.output = self.folder / "answer.json"

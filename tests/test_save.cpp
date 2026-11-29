@@ -6,6 +6,7 @@
 #include "../source/main.cpp"
 #undef main
 
+#include <exception>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -28,6 +29,21 @@ std::function<void(const NeutralModel &, const SolveOptions &, Solution &)> duri
 
 void require(bool condition, const std::string &message) {
 	if (!condition) throw std::runtime_error(message);
+}
+
+void expect_stderr(const std::string &expected, const std::function<void()> &check) {
+    std::ostringstream error;
+    struct RestoreStderr {
+        std::streambuf *previous;
+        std::ostringstream &error;
+        ~RestoreStderr() {
+            std::cerr.rdbuf(previous);
+            if (std::uncaught_exceptions()) std::cerr << error.str();
+        }
+    } restore{std::cerr.rdbuf(error.rdbuf()), error};
+    check();
+    require(error.str() == expected,
+            "stderr did not match expected diagnostic: " + expected);
 }
 
 void put(const std::filesystem::path &path, const std::string &bytes) {
@@ -483,28 +499,39 @@ void incumbent_snapshot_checks(const std::filesystem::path &folder,
     const auto valid_candidate = get(candidate);
     put(input, fixture);
     const auto retained_output = get(output);
-    require(export_incumbent(input, candidate, output) != 0 && get(output) == retained_output,
-            "export overwrote an existing output");
+    expect_stderr("Incumbent export failed: cannot atomically create fresh output file\n", [&] {
+        require(export_incumbent(input, candidate, output) != 0 && get(output) == retained_output,
+                "export overwrote an existing output");
+    });
     std::filesystem::remove(output);
     auto tampered = saved_json(candidate).object_items();
     tampered["objective"] = 2;
     put(candidate, Json(tampered).dump());
-    require(export_incumbent(input, candidate, output) != 0 && !std::filesystem::exists(output),
-            "export accepted a false score");
+    expect_stderr("Incumbent export failed: candidate objective differs from schedule replay\n", [&] {
+        require(export_incumbent(input, candidate, output) != 0 && !std::filesystem::exists(output),
+                "export accepted a false score");
+    });
     tampered = Json::parse(valid_candidate, edited_input).object_items();
     tampered["best_bound"] = 0;
     put(candidate, Json(tampered).dump());
-    require(export_incumbent(input, candidate, output) != 0, "export accepted a contradictory bound");
+    expect_stderr("Incumbent export failed: candidate bound contradicts schedule replay\n", [&] {
+        require(export_incumbent(input, candidate, output) != 0, "export accepted a contradictory bound");
+    });
     tampered = Json::parse(valid_candidate, edited_input).object_items();
     tampered["event_timeline"] = Json::object{{"simulation_duration", 1},
         {"starts", Json::array{Json::array{9999}, Json::array{}}}};
     put(candidate, Json(tampered).dump());
-    require(export_incumbent(input, candidate, output) != 0, "export accepted an invalid timeline");
+    expect_stderr("Incumbent export failed: candidate schedule is invalid: "
+                  "EventTimeline::validate_base(..):  unknown event id 9999 at t=0\n", [&] {
+        require(export_incumbent(input, candidate, output) != 0, "export accepted an invalid timeline");
+    });
     put(candidate, valid_candidate);
     auto changed = saved_json(input).object_items();
     changed["simulation_duration"] = 2;
     put(input, Json(changed).dump());
-    require(export_incumbent(input, candidate, output) != 0, "export accepted different original requirements");
+    expect_stderr("Incumbent export failed: candidate format or original requirements do not match\n", [&] {
+        require(export_incumbent(input, candidate, output) != 0, "export accepted different original requirements");
+    });
 
     // A valid saved zero answer is on disk before the backend enters presolve.
     clean();
@@ -544,7 +571,7 @@ void incumbent_snapshot_checks(const std::filesystem::path &folder,
     // A rendering failure leaves the last complete candidate and score intact;
     // a burst of queued improvements coalesces to the best, without regression.
     std::vector<double> published;
-    {
+    expect_stderr("Could not publish incumbent snapshot: injected snapshot validation failure\n", [&] {
         incumbent_snapshot::Publisher<int> publisher(candidate, true,
             [](int &value, std::string &error) -> Json {
                 if (value == 2) { error = "injected snapshot validation failure"; return {}; }
@@ -565,7 +592,7 @@ void incumbent_snapshot_checks(const std::filesystem::path &folder,
         publisher.flush();
         require(saved_json(candidate)["objective"] == Json(99) && published.back() == 99,
                 "coalesced candidates regressed or failed to flush");
-    }
+    });
     clean();
     no_temporary_files(folder);
 }

@@ -992,19 +992,35 @@ class RemoteIntegrationTests(unittest.TestCase):
         observer, log = self.start_cli(worker, "status", "1", "--live")
         self.wait_log(observer, log, "Phase: Solving")
         broker, config, broker_log = self.brokers[server]
-        self.stop_process(broker)
-        self.wait_log(observer, log, "Connection lost:", timeout=10)
-        replacement = subprocess.Popen([self.broker_binary, "-c", str(config)],
-                                       stdout=broker_log, stderr=broker_log)
-        self.addCleanup(self.stop_process, replacement)
-        self.wait_log(observer, log, "Connection restored:", timeout=15)
-        current = self.request(worker, self.job_request(worker, "status", job_id))
-        self.assertEqual((current["instance"], current["job"]["pid"]), (worker["instance"], pid))
-        self.assertEqual([job["job_id"] for job in self.jobs(worker)], [job_id])
-        (stages / "publish-primary").touch()
-        (stages / "finish").touch()
-        self.assertEqual(observer.wait(timeout=10), 0, log.read_text())
-        self.assertEqual(self.jobs(worker)[0]["job_id"], job_id)
+        # This test deliberately breaks its private broker connection. Capture
+        # those expected diagnostics without changing normal transport logging.
+        with self.assertLogs("nats_transport", level="WARNING") as diagnostics:
+            try:
+                self.stop_process(broker)
+                self.wait_log(observer, log, "Connection lost:", timeout=10)
+                replacement = subprocess.Popen([self.broker_binary, "-c", str(config)],
+                                               stdout=broker_log, stderr=broker_log)
+                self.addCleanup(self.stop_process, replacement)
+                self.wait_log(observer, log, "Connection restored:", timeout=15)
+                current = self.request(worker, self.job_request(worker, "status", job_id))
+                self.assertEqual((current["instance"], current["job"]["pid"]), (worker["instance"], pid))
+                self.assertEqual([job["job_id"] for job in self.jobs(worker)], [job_id])
+                (stages / "publish-primary").touch()
+                (stages / "finish").touch()
+                self.assertEqual(observer.wait(timeout=10), 0, log.read_text())
+                self.assertEqual(self.jobs(worker)[0]["job_id"], job_id)
+            except Exception as error:
+                raise AssertionError("Broker restart check failed; captured transport diagnostics:\n" +
+                                     "\n".join(diagnostics.output)) from error
+            finally:
+                # Close this in-process observer before test cleanup stops the
+                # replacement broker, so teardown does not emit another outage.
+                worker["client"].close()
+        expected_prefix = f"NATS connection failed for {server}: "
+        unexpected = [record.getMessage() for record in diagnostics.records
+                      if not any(record.getMessage().startswith(expected_prefix + kind)
+                                 for kind in ("UnexpectedEOF:", "ConnectionRefusedError:"))]
+        self.assertEqual(unexpected, [], "Unexpected transport diagnostic during broker restart")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process signals")
     def test_two_attached_clients_receive_success_at_the_same_output(self):
