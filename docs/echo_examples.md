@@ -1,7 +1,7 @@
 # Echo examples
 
-Every distinct, valid example under `problems/` and `psplib/`, plus the camera
-mission draft, has an Echo companion. The JSON originals remain available for comparison.
+The authored event/resource examples under `problems/` and `psplib/`, plus the
+camera mission draft, have Echo companions. The JSON originals remain available for comparison.
 Comments in each Echo file explain the model's purpose; numeric IDs are
 preserved so the two representations can be compared directly. Edit Echo
 as the authoring source and compile working JSON under `build/`.
@@ -98,17 +98,25 @@ a previous `solution` never makes its starts mandatory.
 ## Generated problems
 
 WAYFINDER, maze, and Roomba JSON files describe generator parameters rather
-than ORCAS models. Generate the scheduling model first, then convert it:
+than ORCAS models. The [furnished-room example](../problems/roomba/README.md)
+asks a robot to cover all 32 accessible cells in a 6x6 room, avoid furniture,
+and return to its dock using the fewest moves. Its pictured route is proved
+optimal at 34 moves. Generate the scheduling model first, then convert it:
 
 ```bash
-bin/wayfinder problems/roomba/coverage_open_floor.json > build/coverage.json
+mkdir -p build
+bin/wayfinder problems/roomba/coverage_furniture.json > build/coverage.json
 bin/echo --from-json build/coverage.json -o build/coverage.echo
 bin/echo build/coverage.echo -o build/coverage_model.json
-bin/orcas build/coverage_model.json --backend cp_sat --time-limit 60
+bin/orcas build/coverage_model.json --backend cp_sat --threads 8 --seed 1 --time-limit 10
+.venv/bin/python problems/maze/maze_viewer.py build/coverage_model.json --grid
 ```
 
 This supports generated problems without checking in thousands of repeated
-event declarations. Existing solved JSON also converts with `--from-json`;
+event declarations. The Echo conversion is optional: ORCAS also solves the
+generated JSON directly. A short solve may find a route without proving it
+optimal; see the walkthrough for the measured results and remote command.
+Existing solved JSON also converts with `--from-json`;
 the saved result is omitted from the authoring text.
 
 

@@ -129,6 +129,24 @@ also prove `unique` or report that it did not establish either conclusion.
 [Model and result details](docs/model_and_results.md) explain saved fields,
 validation, hint behavior, uniqueness, backend differences, and modeling limits.
 
+## Clean a furnished room
+
+Visit every accessible floor cell, steer around the couch and coffee table,
+and return to the charging dock with as little movement as possible. This
+6x6 room has 32 accessible cells; revisits are allowed when the route needs them.
+
+![Two optimal cleaning routes: an empty 6x6 room on the left takes 36 moves, and the furnished room on the right takes 34. Both cover every floor cell and return to the dock.](docs/images/roomba_furniture.png)
+
+*Left: 36 floor cells in 36 moves. Right: 32 floor cells around furniture in
+34 moves. Both routes return to the dock and are proved optimal.*
+
+Wayfinder turns the room into ordinary events and resources: each move
+transfers occupancy between neighboring cells. Required entries ensure full
+coverage, a final resource level brings the robot home, and a cost of one
+point per move favors shorter routes. Follow the
+[furnished-room walkthrough](problems/roomba/README.md) to generate, solve,
+and plot it locally or on a remote worker.
+
 ## Run solves remotely
 
 The installer includes the [Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger)
