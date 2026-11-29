@@ -24,5 +24,3 @@ ORCAS saves into its input JSON; Echo and WAVE leave their source inputs intact.
 
 `drafts/camera_mission_example.echo` is a runnable combined-constraint example.
 Its neighboring commented JSON is an authoring draft, not accepted JSON input.
-The research papers under `references/` and POD design notes under `POD/` are
-background material; the guides above describe the implemented interfaces.

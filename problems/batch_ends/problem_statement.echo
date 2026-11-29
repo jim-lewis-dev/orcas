@@ -1,6 +1,6 @@
 // Events of duration 1, 2, and 3 must finish at the same boundaries.
 // They may therefore start at different times. Occurrence limits constrain
-// whole batches. Empty [0,0) and self-precedence are retained from the JSON.
+// whole batches.
 
 simulation duration 10
 

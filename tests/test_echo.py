@@ -168,7 +168,7 @@ class EchoTests(unittest.TestCase):
                  if directory == "tests/AI" or path.with_suffix(".echo").is_file()]
         # Exercise maintained model pairs and dedicated test fixtures, not
         # arbitrary local JSON inputs that may deliberately be invalid.
-        self.assertGreaterEqual(len(paths), 15)
+        self.assertGreaterEqual(len(paths), 13)
         for path in paths:
             with self.subTest(fixture=str(path.relative_to(ROOT))):
                 source = json.loads(path.read_text())

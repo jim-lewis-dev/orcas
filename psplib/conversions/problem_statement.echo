@@ -13,7 +13,7 @@ add resource "Teddy Bears" id 3 minimum 0 maximum 2 units "" initial level 0
 
 add resource "EUROS" id 4 minimum 0 maximum 1000 units "" initial level 0
 
-add resource "Instant Event Doesn't check bounds (but does force immediate follow-on, that is sort of neat)" id 5 minimum 0 maximum 0 units "" initial level 0
+add resource "Same-tick conversion gate" id 5 minimum 0 maximum 0 units "" initial level 0
 
 add event "Work for USD" id 1 duration 3 utility 0
 using resources
@@ -23,16 +23,16 @@ add event "Convert EURO --> YEN" id 2 duration 0 utility 0
 using resources
   "YEN" +2000 at start
   "EUROS" -20 at start
-  "Instant Event Doesn't check bounds (but does force immediate follow-on, that is sort of neat)" +1 at start
+  "Same-tick conversion gate" +1 at start
 
 add event "Convert USD --> EURO" id 4 duration 0 utility 0
 using resources
   "USD" -20 at start
   "EUROS" +20 at start
-  "Instant Event Doesn't check bounds (but does force immediate follow-on, that is sort of neat)" -2 at start
+  "Same-tick conversion gate" -2 at start
 
 add event "Buy Teddy Bear in Yen" id 3 duration 0 utility 13
 using resources
   "YEN" -2000 at start
   "Teddy Bears" +1 at start
-  "Instant Event Doesn't check bounds (but does force immediate follow-on, that is sort of neat)" +1 at start
+  "Same-tick conversion gate" +1 at start

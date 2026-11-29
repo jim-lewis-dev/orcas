@@ -86,7 +86,7 @@
         "id": 5,
         "max": 0,
         "min": 0,
-        "name": "Instant Event Doesn't check bounds (but does force immediate follow-on, that is sort of neat)"
+        "name": "Same-tick conversion gate"
       }
     ]
   },

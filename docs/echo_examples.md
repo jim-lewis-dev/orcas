@@ -28,9 +28,6 @@ untouched; ORCAS saves a solution into the compiled JSON.
 | Echo file | What to learn |
 |---|---|
 | [Washer](../problems/washer_problem/problem_statement.echo) | Reserve and release a resource; consume dirty clothes; produce wet and dry clothes; value completed drying. |
-| [Two washers](../problems/2_washer_problem/problem_statement.echo) | Separate event IDs permit simultaneous instances while shared resources limit their combined capacity. |
-| [Washer with downtime](../problems/washer_problem_forbidden/problem_statement.echo) | Forbidden intervals exclude any overlapping run, not just starts inside the window. |
-| [Precedence](../problems/precedence/problem_statement.echo) | A one-time prerequisite unlocks drying nine time units after a washing start. |
 | [POD](../problems/pod/problem_statement.echo) | Completion tokens implement a consumable A → B → celebration chain; a bounded counter limits another event. |
 | [Synchronized finishes](../problems/batch_ends/problem_statement.echo) | Different-duration events finish together; counts and availability windows constrain the batches. |
 | [Utility cap](../problems/utility_cap/problem_statement.echo) | Seven instantaneous starts are required, but utility 10 capped at 51 rewards only five starts: objective 50. |
@@ -98,7 +95,7 @@ constraint on subsequent solves and requires the listed start; other starts
 remain available unless another requirement excludes them. Merely including
 a previous `solution` never makes its starts mandatory.
 
-## Generated problems and duplicate fixtures
+## Generated problems
 
 WAYFINDER, maze, and Roomba JSON files describe generator parameters rather
 than ORCAS models. Generate the scheduling model first, then convert it:
@@ -114,16 +111,6 @@ This supports generated problems without checking in thousands of repeated
 event declarations. Existing solved JSON also converts with `--from-json`;
 the saved result is omitted from the authoring text.
 
-`problems/ai/problem_statement.json`, `test01.json`, and `test02.json` repeat
-the utility-cap and two final-level examples. The misleadingly named
-`psplib/event_batch_starts/problem_statement.json` repeats the synchronized
-finish example. They do not need duplicate Echo companions.
-
-`problems/orbital_demo/initial_conditions.json` is an unfinished older model:
-its resource-effect vectors have `duration` entries instead of the required
-`duration + 1`. Echo rejects it until the intended boundary effects are
-specified. Its separate timeline JSON files and the capture-data solver
-output files are results, not additional model examples.
 
 The [language reference](echo_design.txt) documents the exact syntax and
 semantics. Echo is an authoring format, so it preserves model meaning rather

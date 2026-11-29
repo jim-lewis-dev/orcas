@@ -355,8 +355,6 @@ Keep authored `.echo` files as source and compiled/solved JSON under `build/`.
 | Input | Purpose | Verified result |
 |---|---|---|
 | `problems/washer_problem/` | Resource handoff | Optimal 200 |
-| `problems/2_washer_problem/` | Shared resource capacity | Optimal 400 |
-| `problems/precedence/` | Repeated prerequisites | Optimal 200 |
 | `psplib/conversions/` | Instantaneous resource conversions | Optimal 26 |
 | `psplib/housebuilding/` | Resources, dependencies, windows, milestone | Optimal 619 |
 | `problems/batch_ends/` | Synchronized completions | Optimal 120 |
