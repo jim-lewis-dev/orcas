@@ -52,7 +52,8 @@ occurrences "Authorize downlinks" exactly 1
 occurrences "Prepare camera" at most 2
 occurrences {"Capture image", "Downlink image"} at least 2
 occurrences {"Capture image", "Downlink image"} at most 4
-// Absolute forbidden run intervals. An event may touch their endpoints.
+// These positive-duration events may finish at the start of a forbidden
+// interval or start at its end.
 forbid "Capture image" during [0, 2)
 forbid "Capture image" during [8, 10)
 forbid "Downlink image" during [0, 3)

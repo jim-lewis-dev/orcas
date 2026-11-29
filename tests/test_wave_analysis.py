@@ -93,8 +93,7 @@ class WaveAnalysisTests(unittest.TestCase):
 
     def test_failure_statuses_are_not_zero_utility(self):
         records = [record()] + [record(status, None, {"r": 2}, status, 999)
-                                for status in ("infeasible", "error", "invalid_model", "unsupported",
-                                               "not_run", "unbounded")]
+                                for status in ("infeasible", "error", "invalid_model", "not_run", "unbounded")]
         cases = self.analyze(records, target=0)["cases"]
         for case in cases[1:]:
             with self.subTest(status=case["status"]):

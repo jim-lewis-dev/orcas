@@ -395,7 +395,7 @@ class Parser {
 			model.event_dictionary.events.push_back(std::move(decl.event));
 		}
 		std::map<int, int> event_durations;
-		if (!locks.empty()) {
+		if (!locks.empty() || !forbidden.empty()) {
 			for (const auto &event : model.event_dictionary.events) event_durations[event.id] = event.duration;
 		}
 		for (const auto &lock : locks) {
@@ -422,11 +422,12 @@ class Parser {
 						   key, limit.bound, limit.value, limit.at);
 			}
 		}
+		std::string error;
 		for (const auto &rule : forbidden) {
 			const int id = resolve(rule.event, event_ids, event_names, "event");
-			if (rule.begin < 0 || rule.end <= rule.begin || rule.end > *duration)
-				fail(rule.at, "forbidden interval must satisfy 0 <= start < end <= simulation duration");
-			model.event_time_restrictions[id].emplace_back(rule.begin, rule.end);
+			const std::pair<int,int> interval{rule.begin, rule.end};
+			if (!model.validate_forbidden_interval(id, event_durations.at(id), interval, error)) fail(rule.at, error);
+			model.event_time_restrictions[id].push_back(interval);
 		}
 		for (const auto &rule : precedences) {
 			const int dep = resolve(rule.dependent, event_ids, event_names, "event");
@@ -458,7 +459,6 @@ class Parser {
 				  (hi != model.final_resource_max_levels.end() && exact->second > hi->second))))
 				fail(level.at, "conflicting final resource levels");
 		}
-		std::string error;
 		if (!model.is_valid(error)) fail(duration_at, error);
 		return model;
 	}

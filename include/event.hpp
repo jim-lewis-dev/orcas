@@ -517,7 +517,7 @@ private:
 							  std::to_string(id) + " starts at t=" +
 							  std::to_string(t) +
 							  " overlaps forbidden interval [" +
-							  std::to_string(a) + "," + std::to_string(b) + "]";
+							  std::to_string(a) + "," + std::to_string(b) + ")";
 						return false;
 					}
 				}

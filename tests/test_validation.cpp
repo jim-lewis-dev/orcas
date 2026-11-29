@@ -162,7 +162,8 @@ int main() {
 
 	// Check both construction and independent replay against occupied integer times.
 	const std::vector<std::vector<std::pair<int,int>>> windows = {
-		{}, {{2,4}}, {{0,6}}, {{0,1}}, {{5,6}}, {{1,3},{3,5}}, {{4,6},{1,2},{2,5}}
+		{}, {{2,4}}, {{0,6}}, {{0,1}}, {{5,6}}, {{1,3},{3,5}}, {{4,6},{1,2},{2,5}},
+		{{6,7}}, {{4,7}}, {{0,7}}, {{6,7},{4,6}}, {{7,8}}
 	};
 	for (int duration : {0,1,2,4}) {
 		for (const auto &restrictions : windows) {
@@ -170,7 +171,14 @@ int main() {
 			timed.simulation_duration = 6;
 			timed.event_dictionary.events.emplace_back(1, "timed", duration, 1);
 			timed.event_time_restrictions[1] = restrictions;
-			expect(timed.is_valid(err), "valid half-open forbidden windows");
+			const bool valid = std::all_of(restrictions.begin(), restrictions.end(), [&](const auto &iv) {
+				return iv.second <= (duration == 0 ? 7 : 6);
+			});
+			expect(timed.is_valid(err) == valid, "enforce the event-specific limit on exclusive window ends");
+			ProblemStatement decoded;
+			expect(ProblemStatement::from_json(timed.to_json(), decoded, err) == valid,
+				"direct and JSON models agree on valid window ends");
+			if (!valid) continue;
 			const auto formulation = ModelBuilder::build_formulation_A(timed, err);
 			expect(err.empty(), "construct timed model");
 			for (int start = 0; start <= 6 - duration; ++start) {
@@ -193,6 +201,19 @@ int main() {
 		problem.event_time_restrictions[1] = {interval};
 		expect(!problem.is_valid(err), "reject empty and reversed forbidden intervals");
 		expect(err.find("start < end") != std::string::npos, "invalid interval explains endpoint ordering");
+	}
+	{
+		// Check the largest legal exclusive endpoint without allocating a timeline.
+		ProblemStatement large;
+		large.simulation_duration = INT_MAX - 2;
+		large.event_dictionary.events.emplace_back(1, "point", 0, 1);
+		large.event_time_restrictions[1] = {{INT_MAX - 2, INT_MAX - 1}};
+		ProblemStatement decoded;
+		expect(ProblemStatement::from_json(large.to_json(), decoded, err),
+			"point event can forbid the last tick at the largest supported horizon");
+		large.event_time_restrictions[1] = {{INT_MAX - 2, INT_MAX}};
+		expect(!ProblemStatement::from_json(large.to_json(), decoded, err),
+			"point event cannot forbid beyond the final tick even near INT_MAX");
 	}
 
 	problem = base();

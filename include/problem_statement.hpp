@@ -45,7 +45,7 @@ public:
 	// Optional: canonical set key "{a,b,c}" -> min number of starts required across that set; if omitted for a set, it is zero
 	std::map<std::string, int> event_set_minimum_occurrences;
 
-	// Optional: event_id -> list of forbidden [start, end) intervals in simulation time
+	// Point events may use an exclusive end of T+1 to forbid the final tick T.
 	std::map<int, std::vector<std::pair<int,int>>> event_time_restrictions;
 
 	// Optional: event_id -> list of order precedence rules that must be satisfied for this event's starts
@@ -79,6 +79,17 @@ public:
 	std::vector<std::vector<int>> event_batch_sequences;
 
 	ProblemStatement() = default;
+
+	bool validate_forbidden_interval(int event_id, int event_duration, std::pair<int,int> interval,
+									 std::string &err) const {
+		const auto [start, end] = interval;
+		const long long last_end = static_cast<long long>(simulation_duration) + (event_duration == 0);
+		if (start >= 0 && start < end && end <= last_end) return true;
+		err = "invalid forbidden interval [" + std::to_string(start) + "," + std::to_string(end) +
+		      ") for event " + std::to_string(event_id) + "; require 0 <= start < end <= " +
+		      std::to_string(last_end) + (event_duration == 0 ? " (simulation duration + 1)" : " (simulation duration)");
+		return false;
+	}
 
 	// Validate references even when the problem was built in memory rather than
 	// parsed from JSON. No solver may silently discard an unknown id.
@@ -179,11 +190,10 @@ public:
 				return fail("set minimum occurrences exceed maximum for " + kv.first);
 		}
 		for (const auto &kv : event_time_restrictions) {
-			if (!events.count(kv.first)) return fail("time restriction refers to unknown event id " + std::to_string(kv.first));
+			const auto event = events.find(kv.first);
+			if (event == events.end()) return fail("time restriction refers to unknown event id " + std::to_string(kv.first));
 			for (const auto &iv : kv.second) {
-				if (iv.first < 0 || iv.second <= iv.first || iv.second > simulation_duration)
-					return fail("invalid forbidden interval for event id " + std::to_string(kv.first) +
-						"; require 0 <= start < end <= simulation_duration");
+				if (!validate_forbidden_interval(kv.first, event->second->duration, iv, err)) return false;
 			}
 		}
 		for (const auto &kv : event_order_precedences) {
@@ -818,22 +828,8 @@ public:
 						err = "ProblemStatement::from_json(..):  forbidden_run_intervals entries must be integers";
 						return false;
 					}
-					int start = a.int_value();
-					int endi  = b.int_value();
-					if (start < 0 || endi <= start) {
-						err = "ProblemStatement::from_json(..):  invalid forbidden interval [" +
-								std::to_string(start) + "," + std::to_string(endi) + ") for event " + k +
-								"; require 0 <= start < end";
-						return false;
-					}
-					if (start > sim_dur || endi > sim_dur) {
-						err = "ProblemStatement::from_json(..):  forbidden interval [" +
-								std::to_string(start) + "," + std::to_string(endi) + "] exceeds simulation_duration " +
-							std::to_string(sim_dur) + " for event " + k;
-						return false;
-					}
-					intervals.emplace_back(start, endi);
-
+					// is_valid checks endpoints against the referenced event's duration.
+					intervals.emplace_back(a.int_value(), b.int_value());
 				}
 
 				etr[eid] = std::move(intervals);

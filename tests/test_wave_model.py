@@ -270,7 +270,30 @@ class WaveModelTests(unittest.TestCase):
         self.base["event_time_restrictions"]["1"]["forbidden_run_intervals"] = [[2, 6], [3, 5], [4, 6]]
         case = self.cases(experiment("short", "simulation_durations", [3]))[1]
         self.assertEqual(case["model"]["event_time_restrictions"]["1"]["forbidden_run_intervals"], [[2, 3]])
-        self.assertNotIn("unsupported_reason", case)
+
+    def test_point_windows_clip_to_boundary_after_the_new_final_tick(self):
+        for horizon in (4, 5):
+            with self.subTest(horizon=horizon):
+                source = model()
+                source["simulation_duration"] = horizon
+                source["event_time_restrictions"]["2"] = {"forbidden_run_intervals": [[2, 5]]}
+                cases = self.cases(experiment("short", "simulation_durations", [3, 2, 1]), base=source)
+                self.assertEqual([case["model"]["event_time_restrictions"]["2"]
+                                  ["forbidden_run_intervals"] for case in cases],
+                                 [[[2, 5]], [[2, 4]], [[2, 3]], []])
+
+    def test_duration_only_change_clips_inherited_point_window_but_not_authored_alternative(self):
+        source = model()
+        source["event_time_restrictions"]["2"] = {"forbidden_run_intervals": [[6, 7]]}
+        duration = experiment("duration", "event_alternatives",
+                              [{"duration": 1, "resource_use": {}}], event_id=2)
+        changed = self.cases(duration, base=source)[1]["model"]
+        self.assertEqual(changed["event_time_restrictions"]["2"]["forbidden_run_intervals"], [])
+        window = experiment("window", "forbidden_intervals", [[[6, 7]]], event_id=2)
+        for dimensions in ((duration, window), (window, duration)):
+            cases = self.cases(*dimensions, interactions=[["duration", "window"]])
+            self.assertEqual(cases[-1]["model"]["event_time_restrictions"]["2"]
+                             ["forbidden_run_intervals"], [[6, 7]])
 
     def test_strict_study_schema_selectors_names_and_duplicate_values(self):
         valid = experiment("good", "initial_levels", [3], resource_id=1)

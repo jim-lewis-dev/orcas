@@ -299,23 +299,20 @@ required. Omitted `delay` means wait for completion; an explicit delay is
 measured from the antecedent's start. `one_time_gate` defaults to false.
 
 Final requirements apply after effects at the final boundary. Horizon changes
-keep calendar times absolute and intersect forbidden intervals with the new
-horizon. They do not rescale time or invent repeated windows. Existing locks
-and final requirements remain in force; a lock that no longer fits is invalid.
-Shortening an event's duration likewise does not move its locks. Empty
-intersections created by clipping are discarded. Authored empty or reversed
-intervals remain invalid; clipping never repairs them.
+keep calendar times absolute. WAVE intersects each forbidden window with
+`[0,T)` for a positive-duration event or `[0,T+1)` for an instantaneous event,
+where `T` is the new horizon. It discards empty intersections. An explicitly
+authored empty or reversed interval is invalid.
 
-An instantaneous event can start at the final tick. If shortening the horizon
-would turn an originally forbidden tick into that new final tick, WAVE reports
-the case as `unsupported`: the current window format cannot preserve that ban
-while requiring every window to end within the new horizon. For example,
-shortening to 2 with a point event forbidden in `[1,4)` or `[2,4)` is unsupported.
-That case is neither solved nor exported as a scenario; other cases continue,
-the report retains its diagnostic, and the solve command exits nonzero. Preview
-lists the unsupported transformation without solving or writing outputs. A window
-already ending at 2 leaves tick 2 legal and can be preserved normally. WAVE
-does not assume that horizon changes are monotone.
+For example, `[2,5)` forbids an instantaneous event at ticks 2, 3 and 4.
+Shorten the horizon to 3 and WAVE writes `[2,4)`, preserving the ban at 2 and 3.
+Shorten it to 2 and `[2,3)` still forbids tick 2. At a horizon of 1, none of
+the forbidden ticks remain and WAVE drops the interval. For a positive-duration
+event, shortening the horizon to 2 clips `[1,4)` to `[1,2)`.
+
+Existing locks and final requirements remain in force. A lock that no longer
+fits is invalid. Shortening an event's duration also keeps its locks at their
+original times. WAVE does not assume that horizon changes are monotone.
 
 `combine` supports pairs, not triples. A pair that overwrites the same model
 field is rejected; this includes combining a whole event alternative with an
@@ -400,7 +397,6 @@ field uses the same public `experiment`/`combine` format as the input.
 | `infeasible` | The solver proved that no valid schedule exists. |
 | `unknown` | The solve was inconclusive, including a case stopped during solving. |
 | `invalid_model` | The proposed change produced an invalid ORCAS model. |
-| `unsupported` | The requested transformation cannot be represented without changing its constraints; other cases continue. |
 | `error` | Validation/solver execution or result processing failed. |
 | `unbounded` | The backend reported an unbounded objective. |
 | `not_run` | The case could not reach the solve within the overall budget. |

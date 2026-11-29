@@ -20,12 +20,16 @@ solve or the [Echo reference](echo_design.txt) for every authoring statement.
 - Constraints include forbidden run intervals, individual/event-set occurrence
   bounds, committed starts, final resource levels, precedence, batch starts/ends, and sequences.
   Batch relationships expand into synthetic resource gates.
-- Forbidden intervals are nonempty and half-open: `[a,b)` requires `a < b`.
-  Positive-duration events cannot overlap the forbidden window. An instantaneous
-  event is blocked when its occurrence time is in the window, so `[2,4)` blocks
-  times 2 and 3 but permits 4. Empty or reversed intervals are invalid input.
-  Remove empty-interval placeholders from older models. Omit a restriction or
-  use an empty interval list when there are no forbidden times.
+- A forbidden interval `[a,b)` includes `a` and excludes `b`. For an event with
+  positive duration, `0 <= a < b <= T` and its run must avoid that interval. A run
+  may finish at `a` or start at `b`.
+- For an instantaneous event, `0 <= a < b <= T+1`. Its occurrence at time `t`
+  is forbidden exactly when `a <= t < b`. Thus `[2,4)` forbids times 2 and 3
+  and permits 4. Use `[T,T+1)` to forbid only the final boundary. The last
+  possible occurrence time is still `T`.
+- ORCAS rejects authored empty intervals such as `[1,1)` and reversed intervals
+  such as `[5,3)`. For an event with no forbidden times, omit the restriction or
+  supply an empty list.
 - An explicit precedence `delay` is measured from the antecedent's **start**.
   Omitting it waits for completion; `delay: 0` permits simultaneous starts.
   The default counts eligible antecedent occurrences; `one_time_gate: true`

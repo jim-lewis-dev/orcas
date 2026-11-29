@@ -497,31 +497,32 @@ def _apply(model, dimension, value, resources, events):
             model.setdefault("event_start_locks", {})[key] = value
 
 
-def _clip_windows(model, original_horizon, events):
-    """Clip generated windows without repairing invalid authored intervals."""
+def _clip_windows(model, original_horizon, original_events, events, explicit_windows):
+    """Intersect shrinking event domains without repairing authored intervals."""
     horizon = model["simulation_duration"]
-    unsupported = None
     for key, restriction in model.get("event_time_restrictions", {}).items():
+        identifier = int(key)
+        point = events[identifier]["duration"] == 0
+        limit = horizon + point
+        if identifier in explicit_windows:
+            # New windows use the chosen event duration. They may be authored
+            # for an extended horizon, or intersected by a shorter horizon.
+            original_limit = max(original_horizon, horizon) + point
+        else:
+            original_limit = original_horizon + (original_events[identifier]["duration"] == 0)
+        if limit >= original_limit:
+            continue
         clipped = []
         for a, b in restriction["forbidden_run_intervals"]:
-            if a < 0 or b <= a or b > original_horizon:
+            if a < 0 or b <= a or b > original_limit:
                 # Native validation must still reject malformed authored data,
-                # even when that interval lies entirely outside the new horizon.
+                # even when that interval lies outside the new event domain.
                 clipped.append([a, b])
                 continue
-            if events.get(int(key), {}).get("duration") == 0 and a <= horizon < b:
-                # A point event may start at T, but a valid window ends at most
-                # at T. Clipping would therefore silently permit a banned tick.
-                unsupported = unsupported or (
-                    f"Cannot shorten the horizon from {original_horizon} to {horizon}: "
-                    f"instantaneous event {key} is forbidden at the new final tick {horizon} "
-                    f"by [{a}, {b}), and current ORCAS windows cannot preserve that restriction "
-                    "without extending beyond the new horizon.")
-            end = min(horizon, b)
+            end = min(limit, b)
             if a < end:
                 clipped.append([a, end])
         restriction["forbidden_run_intervals"] = clipped
-    return unsupported
 
 
 def generate_cases(base, prepared, max_cases=200):
@@ -537,6 +538,7 @@ def generate_cases(base, prepared, max_cases=200):
         total += len(values[left]) * len(values[right])
     if total > maximum:
         _fail("study", f"would generate {total} cases, exceeding max_cases={maximum}")
+    original_events = _index(model, "event_dictionary", "events")
     changes = [{}]
     for dimension in dimensions:
         changes.extend({dimension["name"]: value} for value in values[dimension["name"]])
@@ -549,15 +551,11 @@ def generate_cases(base, prepared, max_cases=200):
         events = _index(candidate, "event_dictionary", "events")
         for name, value in change.items():
             _apply(candidate, names[name], value, resources, events)
-        # Shortened horizons clip absolute forbidden windows after every requested
-        # write. Locks and terminal constraints retain their exact original meaning.
-        horizon = candidate["simulation_duration"]
-        unsupported = None
-        if horizon < model["simulation_duration"]:
-            unsupported = _clip_windows(candidate, model["simulation_duration"], events)
-        case = {"id": "baseline" if index == 0 else f"case-{index:03d}",
-                "changes": deepcopy(change), "model": candidate}
-        if unsupported is not None:
-            case["unsupported_reason"] = unsupported
-        cases.append(case)
+        # Intersect absolute windows only after all horizon/duration writes.
+        # Locks and terminal constraints retain their exact original meaning.
+        explicit_windows = {names[name]["event_id"] for name in change
+                            if names[name]["kind"] == "forbidden_intervals"}
+        _clip_windows(candidate, model["simulation_duration"], original_events, events, explicit_windows)
+        cases.append({"id": "baseline" if index == 0 else f"case-{index:03d}",
+                      "changes": deepcopy(change), "model": candidate})
     return cases

@@ -10,7 +10,7 @@ import math
 
 
 STATUSES = {"optimal", "feasible", "infeasible", "unknown", "invalid_model",
-            "error", "unbounded", "not_run", "unsupported"}
+            "error", "unbounded", "not_run"}
 INCUMBENT_STATUSES = {"optimal", "feasible"}
 REDUCTION_KINDS = {"resource_initial", "resource_max", "horizon"}
 
@@ -68,7 +68,7 @@ def _attainment(record, interval, value):
     status = record["status"]
     if status == "infeasible":
         return "excluded"
-    if status in {"invalid_model", "error", "not_run", "unbounded", "unsupported"}:
+    if status in {"invalid_model", "error", "not_run", "unbounded"}:
         return status
     if interval["lower"] is not None and interval["lower"] >= value:
         return "attained"

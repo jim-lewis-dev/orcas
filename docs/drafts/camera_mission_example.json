@@ -114,11 +114,12 @@
   "event_maximum_occurrences": {"1": 2, "5": 1, "{3,4}": 4},
   // Equal min/max fixes a count. Maximum 0 disables an event or entire set.
 
-  // Optional forbidden RUN intervals [a,b), with 0 <= a < b <= T.
-  // These block overlap, not just starts. A duration-2 event forbidden in
-  // [4,6) cannot start at 3,4,5; it may end at 4 or start at 6.
-  // Empty/reversed intervals are invalid. For a duration-0 event, [4,6)
-  // forbids occurrence at 4 or 5, and permits occurrence at 6.
+  // For positive-duration events, [a,b) requires 0 <= a < b <= T.
+  // A duration-2 event forbidden in [4,6) may end at 4 or start at 6.
+  // Starts at 3, 4 or 5 would overlap the window.
+  // For duration-0 events, 0 <= a < b <= T+1. Here [4,6) forbids
+  // occurrences at 4 and 5, and [10,11) forbids only the final boundary.
+  // Empty and reversed intervals are invalid. An empty list is valid.
   "event_time_restrictions": {
     "3": {"forbidden_run_intervals": [[0, 2], [8, 10]]},
     "4": {"forbidden_run_intervals": [[0, 3]]}

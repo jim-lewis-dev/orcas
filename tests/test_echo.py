@@ -395,6 +395,31 @@ class EchoTests(unittest.TestCase):
                 self.failed(result, position=True)
                 self.assertIn("start < end", result.stderr)
 
+    def test_instantaneous_final_tick_forbidden_windows_roundtrip(self):
+        for horizon in (4, 5):
+            with self.subTest(horizon=horizon):
+                problem = self.tiny()
+                problem["simulation_duration"] = horizon
+                problem["event_dictionary"]["events"] = [
+                    {"id": 1, "name": "A", "duration": 0, "utility": 1}]
+                problem["event_time_restrictions"] = {"1": {"forbidden_run_intervals": [[2, 5]]}}
+                _text, converted = self.roundtrip(problem)
+                self.assertEqual(converted["event_time_restrictions"]["1"]
+                                 ["forbidden_run_intervals"], [[2, 5]])
+
+    def test_forbidden_window_limits_distinguish_points_from_running_events(self):
+        for duration, interval in ((0, [3, 6]), (1, [3, 5]), (1, [4, 5])):
+            with self.subTest(duration=duration, interval=interval):
+                problem = self.tiny()
+                problem["simulation_duration"] = 4
+                problem["event_dictionary"]["events"] = [
+                    {"id": 1, "name": "A", "duration": duration, "utility": 1}]
+                problem["event_time_restrictions"] = {"1": {"forbidden_run_intervals": [interval]}}
+                self.failed(self.cli("--from-json", "-", text=json.dumps(problem)))
+                text = (f'simulation duration 4 add event "A" duration {duration} utility 1 '
+                        f'forbid "A" during [{interval[0]},{interval[1]})')
+                self.failed(self.cli("-", text=text))
+
     def test_unknown_json_model_fields_and_comments_fail(self):
         for location in ("root", "resource", "event"):
             problem = self.complete()
