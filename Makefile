@@ -77,15 +77,23 @@ ECHO_DEPS := $(ECHO_OBJS:.o=.d)
 TEST_VALIDATION := $(OBJDIR)/tests/test_validation
 TEST_SAVE := $(OBJDIR)/tests/test_save
 TEST_SOLVERS := $(OBJDIR)/tests/test_solvers
+TEST_SCIP := $(OBJDIR)/tests/test_scip
 TEST_GUIDANCE := $(OBJDIR)/tests/test_guidance
 TEST_JSON := $(OBJDIR)/tests/test_json
 TEST_UNIQUENESS := $(OBJDIR)/tests/test_uniqueness
 SOLVER_OBJS := $(filter $(OBJDIR)/source/solver_%.o,$(OBJS))
 
-.PHONY: all test clean rebuild
+.PHONY: all test clean rebuild native-fixes
 
 # === Default target ===
 all: $(TARGET) $(WAYFINDER_TARGET) $(ECHO_TARGET)
+
+# A normal make/update repairs the pinned native dependency before using it.
+# Order-only keeps verified shared-library reuse from forcing ORCAS relinks.
+native-fixes:
+	$(PYTHON) native_fixes.py
+
+$(TARGET) $(TEST_SOLVERS) $(TEST_SCIP) $(TEST_UNIQUENESS): | native-fixes
 
 # Link final binary
 $(TARGET): $(OBJS) Makefile | $(BINDIR)
@@ -111,6 +119,10 @@ $(TEST_SOLVERS): tests/test_solvers.cpp $(SOLVER_OBJS) include/solver_api.hpp Ma
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_solvers.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
 
+$(TEST_SCIP): tests/test_scip.cpp $(SOLVER_OBJS) include/solver_api.hpp Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) tests/test_scip.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
+
 $(TEST_GUIDANCE): tests/test_guidance.cpp third_party/json11/json11.cpp $(wildcard include/*.hpp)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_guidance.cpp third_party/json11/json11.cpp -o $@
@@ -123,10 +135,11 @@ $(TEST_UNIQUENESS): tests/test_uniqueness.cpp $(SOLVER_OBJS) include/solver_api.
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_uniqueness.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
 
-test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_GUIDANCE) $(TEST_JSON) $(TEST_UNIQUENESS)
+test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_SCIP) $(TEST_GUIDANCE) $(TEST_JSON) $(TEST_UNIQUENESS)
 	$(TEST_VALIDATION)
 	$(TEST_SAVE)
 	$(TEST_SOLVERS)
+	$(TEST_SCIP)
 	$(TEST_GUIDANCE)
 	$(TEST_JSON)
 	$(TEST_UNIQUENESS)

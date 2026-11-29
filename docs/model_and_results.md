@@ -100,6 +100,11 @@ thread overrides. CBC, HiGHS, and GLPK use their native APIs so a stop request
 can interrupt search cooperatively and retain an available incumbent. SCIP uses
 its OR-Tools adapter with native stop callbacks.
 
+SCIP maximization uses an equivalent minimization objective internally to avoid
+a sign error in the bundled solver's concurrent gap test. ORCAS restores the
+original objective and bound signs in its results; verbose native SCIP logs can
+therefore show the negative of the utility being maximized.
+
 GLPK uses its native API with an objective comparison tolerance of `1e-20`
 and a zero relative MIP gap. This prevents its default relative objective
 tolerance from discarding small integer improvements at large utility totals.
@@ -123,6 +128,27 @@ is independently checked against the current problem before it can be retained.
 Failure exits nonzero and retains the input file,
 including any previous solution. A successful save replaces the file atomically
 after checking that its contents have not changed during the solve.
+
+## Stop a local solve
+
+Ctrl-C requests one graceful stop for the whole local job, including hint
+completion, the main search and optional uniqueness analysis. All five backends
+receive the same cooperative stop request. ORCAS retains the best validated
+schedule available, including a valid starting schedule if search has not
+improved it. Without a feasible schedule, it leaves the input unchanged and
+reports an inconclusive outcome instead of inventing an answer.
+
+Stopping can wait for model preparation to reach a cooperative boundary.
+Validation and atomic saving finish before exit; repeated Ctrl-C remains a
+graceful request. An interrupted uniqueness check keeps the primary answer and
+reports that uniqueness was not established, unless it already obtained a
+definitive result. A stopped search does not gain an optimality proof.
+
+For queues, priorities, pause/resume and detachable monitoring on one computer,
+run an `orcas-remote` worker there. The worker and NATS broker can both run
+locally; this uses the same job controls as a worker on another computer.
+
+## Saved result fields
 
 A saved result belongs to the requirements that were solved. If you later
 reduce an initial resource level or change an event's effects, the saved starts

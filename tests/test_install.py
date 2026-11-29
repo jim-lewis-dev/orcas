@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import install
+import native_fixes
 
 
 class InstallTests(unittest.TestCase):
@@ -53,6 +54,10 @@ class InstallTests(unittest.TestCase):
         cache += [f"{flag}:BOOL={'OFF' if flag == missing_flag else 'ON'}"
                   for flag in install.NATIVE_FLAGS]
         (self.source / "build/CMakeCache.txt").write_text("\n".join(cache))
+        _, library, stamp = native_fixes.paths(self.source)
+        stamp.write_text(json.dumps({"fix": native_fixes.FIX,
+                                     "source_sha256": native_fixes.PATCHED_SHA256,
+                                     "library_sha256": native_fixes.digest(library)}))
 
     def source_tree(self):
         (self.source / ".git").mkdir(parents=True)
@@ -63,6 +68,13 @@ class InstallTests(unittest.TestCase):
         with patch.object(install, "run") as run:
             install.ensure_native(2, self.env, self.root)
         run.assert_not_called()
+
+    def test_native_repair_failure_uses_the_installer_error_path(self):
+        self.native_tree()
+        with patch.object(native_fixes, "ensure_highs_fix", side_effect=
+                          native_fixes.NativeFixError("Unknown dependency source")):
+            with self.assertRaisesRegex(install.InstallError, "Unknown dependency source"):
+                install.ensure_native(2, self.env, self.root)
 
     def test_requires_compatible_version_all_backends_and_headers(self):
         self.native_tree(version="9.15.0")
@@ -133,8 +145,12 @@ class InstallTests(unittest.TestCase):
                 self.native_tree()
 
         with patch.object(install.shutil, "which", return_value="/usr/bin/cmake"), \
-                patch.object(install, "run", side_effect=execute):
+                patch.object(install, "run", side_effect=execute), \
+                patch.object(native_fixes, "prepare_highs_fix") as prepare, \
+                patch.object(native_fixes, "record_fixed_build") as verify:
             install.ensure_native(3, self.env, self.root)
+        prepare.assert_called_once_with(self.source)
+        verify.assert_called_once_with(self.source)
         configure = next(command for command in commands if command[:2] == ["cmake", "-S"])
         for backend in ("USE_COINOR", "USE_GLPK", "USE_HIGHS", "USE_SCIP"):
             self.assertIn(f"-D{backend}=ON", configure)
@@ -159,7 +175,9 @@ class InstallTests(unittest.TestCase):
                 self.native_tree()
 
         with patch.object(install.shutil, "which", return_value="/usr/bin/cmake"), \
-                patch.object(install, "run", side_effect=execute):
+                patch.object(install, "run", side_effect=execute), \
+                patch.object(native_fixes, "prepare_highs_fix"), \
+                patch.object(native_fixes, "record_fixed_build"):
             install.ensure_native(1, self.env, self.root)
         self.assertFalse(any(command[:2] == ["git", "clone"] for command in commands))
 

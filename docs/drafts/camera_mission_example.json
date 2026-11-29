@@ -22,7 +22,8 @@
 // All IDs, durations, levels, deltas, counts, and utilities should be integers.
 // IDs need not be consecutive; references must name real dictionary entries.
 // Use integer scaling for fractions (e.g. millijoules instead of joules).
-// The current core does not consistently reject fractions/unknown fields/IDs.
+// Fractional integer fields, unknown model fields, and references to unknown
+// event or resource IDs are rejected.
 {
   // T=10 means ten intervals [0,1), ... [9,10), with boundaries 0..10.
   // Duration d>0 permits starts 0..T-d. Duration 0 permits starts 0..T.
@@ -178,9 +179,8 @@
   "final_resource_min_levels": {"1": 6},
   "final_resource_max_levels": {"3": 0},
   "final_resource_levels": {"2": 1}
-  // For one resource, use an exact final level OR min/max bounds.
-  // Currently, combining exact with min/max requires the supplied values to
-  // be identical, even when a wider interval would mathematically contain it.
+  // An exact final level may be combined with min/max bounds for the same
+  // resource when the exact value lies within those bounds.
 }
 
 // After comment stripping, this complete example is feasible with optimum 26:
@@ -197,7 +197,8 @@
 // input JSON. It contains objective, event_timeline, and resource_timeline.
 // event_timeline.starts has T+1 lists; starts[t] lists event IDs starting at t.
 // resource_timeline.levels maps each resource ID to T+2 levels L[0]..L[T+1].
-// An existing solution is not loaded as a solver hint or treated as proof.
+// An existing solution's event timeline is validated and used as a hint.
+// Its starts may change, and its previous optimality claim is not reused.
 // Solve a copy if you want to keep this annotated authoring template intact.
 //
 // Not implemented: variable durations, preemption, nonlinear effects,

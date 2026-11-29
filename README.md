@@ -80,7 +80,7 @@ copied working files under `build/`. Echo leaves its source untouched.
 | Echo (`bin/echo`) | Converts readable `.echo` definitions to model JSON and back. |
 | ORCAS (`bin/orcas`) | Solves the model and saves a checked event/resource schedule. |
 | Sonar (`sonar.py`) | Plots events, resource levels, and accumulated utility. |
-| Remote ORCAS (`orcas-remote`) | Runs and monitors jobs on another computer, with priorities and pause/resume. |
+| Remote ORCAS (`orcas-remote`) | Queues and monitors jobs on this computer or another, with priorities and pause/resume. |
 | WAVE (`wave.py`) | Compares the effect of specified changes to a model. |
 | Wayfinder (`bin/wayfinder`) | Generates scheduling models from grid-planning parameters. |
 
@@ -106,6 +106,11 @@ A problem without a `solution` starts from scratch. With a saved solution,
 ORCAS checks it against the current requirements and can move, add, or remove
 starts. No hint file or hint switch is needed. A new solve does not inherit the
 previous run's optimality claim.
+
+Press Ctrl-C during a local solve to request a graceful stop and save the best
+validated schedule available. If none is available, the input remains unchanged.
+ORCAS finishes checking and saving before it exits. For pause/resume, priorities,
+or detachable monitoring, use a remote worker on the same computer or another.
 
 To see whether a schedule has an equally good alternative, use the bundled
 camera mission:

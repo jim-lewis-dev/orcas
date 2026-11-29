@@ -384,6 +384,84 @@ void job_budget_checks(const std::filesystem::path &folder, const std::filesyste
     inspect_saved_primary.reset();
 }
 
+// Exercise the actual CLI handler and restoration at phase boundaries without
+// depending on how long a particular native search happens to take.
+void interrupt_checks(const std::filesystem::path &input) {
+    const auto previous_handler = std::signal(SIGINT, SIG_IGN);
+    struct RestoreSignal {
+        decltype(previous_handler) previous;
+        ~RestoreSignal() { std::signal(SIGINT, previous); }
+    } restore{previous_handler};
+    auto interrupt_search = [](const SolveOptions &options) {
+        require(options.stop_token.stop_possible(), "local CLI did not provide a job stop token");
+        std::raise(SIGINT);
+        std::raise(SIGINT); // Repeated requests remain graceful through saving.
+        const auto until = Clock::now() + std::chrono::seconds(3);
+        while (!options.stop_token.stop_requested() && Clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        require(options.stop_token.stop_requested(), "Ctrl-C did not reach the active solve");
+    };
+    std::string error;
+    auto zero = Json::parse(fixture, error).object_items();
+    auto event = zero.at("event_dictionary")["events"][0].object_items();
+    event["utility"] = 0;
+    zero["event_dictionary"] = Json::object{{"events", Json::array{event}}};
+    const auto zero_fixture = Json(zero).dump();
+    for (const std::string backend : {"cp_sat", "cbc", "highs", "glpk", "scip"}) {
+        // A primary incumbent survives interruption; optional analysis cannot
+        // start another solve after the request.
+        primary_status = SolveStatus::Optimal;
+        during_primary = [&](const NeutralModel &, const SolveOptions &options, Solution &) {
+            interrupt_search(options);
+        };
+        put(input, zero_fixture);
+        auto result = run_cli(input, false, {"--backend", backend, "--uniqueness"});
+        require(result.code == 0 && fault_backend_calls == 1 &&
+                saved_json(input)["solution"]["status"] == Json("optimal") &&
+                saved_json(input)["solution"]["uniqueness"]["status"] == Json("undetermined"),
+                "Ctrl-C discarded primary or started another solve: " + result.error);
+        require(std::signal(SIGINT, SIG_IGN) == SIG_IGN, "CLI failed to restore its signal handler");
+
+        // No answer means no overwritten input or invented feasible result.
+        primary_status = SolveStatus::Unknown;
+        put(input, fixture);
+        result = run_cli(input, false, {"--backend", backend});
+        require(result.code != 0 && get(input) == fixture && fault_backend_calls == 1 &&
+                result.error.find("unknown") != std::string::npos,
+                "Ctrl-C without an incumbent changed input or invented a result");
+
+        // Signal state is per invocation; a subsequent normal run must work.
+        during_primary = {};
+        primary_status = SolveStatus::Optimal;
+        check_status = SolveStatus::Unknown;
+        inspect_saved_primary = input;
+        during_check = [&](const NeutralModel &, const SolveOptions &options, Solution &solution) {
+            require(!primary_saved_before_check.empty(), "primary missing before interrupted uniqueness");
+            interrupt_search(options);
+            solution = Solution{};
+        };
+        put(input, zero_fixture);
+        result = run_cli(input, false, {"--backend", backend, "--uniqueness"});
+        require(result.code == 0 && fault_backend_calls == 2 &&
+                saved_json(input)["solution"]["status"] == Json("optimal") &&
+                saved_json(input)["solution"]["uniqueness"]["status"] == Json("undetermined"),
+                "Ctrl-C during uniqueness lost the saved primary: " + result.error);
+        require(std::signal(SIGINT, SIG_IGN) == SIG_IGN, "CLI did not restore the original signal disposition");
+        during_check = {};
+        inspect_saved_primary.reset();
+    }
+    primary_status = SolveStatus::Feasible;
+    // A request recorded during preparation is visible immediately when the
+    // job controller is created; it cannot become a fresh unrestricted solve.
+    {
+        SolverInterrupt interrupt;
+        std::raise(SIGINT);
+        SolverJobControl job(0, Clock::now(), {}, interrupt.flag());
+        require(job.stop_requested() && job.stop_token().stop_requested(),
+                "a Ctrl-C recorded during preparation was lost");
+    }
+}
+
 // Control the two solve stages independently. This verifies the provenance of
 // a proof/bound and recovery behavior without relying on solver timing luck.
 class GuidanceBackend : public ISolverBackend {
@@ -394,6 +472,7 @@ public:
 	bool main_ok = true;
 	bool corrupt_seed = false;
 	bool exhaust_budget = false;
+    bool interrupt_seed = false;
 	int calls = 0;
 	std::vector<NeutralModel> models;
 	std::vector<double> budgets;
@@ -414,6 +493,13 @@ public:
 		if (seed) sol.best_bound = -3; // Conditional proof; never a global bound.
 		else sol.best_bound = main_bound;
 		if (seed && exhaust_budget) std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        if (seed && interrupt_seed) {
+            std::raise(SIGINT);
+            const auto until = Clock::now() + std::chrono::seconds(3);
+            while (!options.stop_token.stop_requested() && Clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            require(options.stop_token.stop_requested(), "hint completion did not receive Ctrl-C");
+        }
 		if (!seed && !main_ok) err = "injected backend failure";
 		return seed || main_ok;
 	}
@@ -507,6 +593,23 @@ void guidance_checks() {
 		require(solution.status == (seed_found ? SolveStatus::Feasible : SolveStatus::Unknown) &&
 				!solution.best_bound, "budget exhaustion retained a conditional proof or invented a result");
 	}
+    for (bool seed_found : {false, true}) {
+        SolverInterrupt interrupt;
+        require(interrupt.installed(), "could not install the test interrupt handler");
+        SolverJobControl job(0, Clock::now(), {}, interrupt.flag());
+        auto model = fresh();
+        GuidanceBackend backend;
+        backend.interrupt_seed = true;
+        if (!seed_found) backend.seed_status = SolveStatus::Unknown;
+        SolveOptions interrupted;
+        interrupted.stop_token = job.stop_token();
+        Solution solution;
+        require(solve_with_guidance(problem, model, interrupted, backend, solution, err) &&
+                backend.calls == 1 && !solution.best_bound &&
+                solution.status == (seed_found ? SolveStatus::Feasible : SolveStatus::Unknown),
+                "Ctrl-C during hint completion started a fresh solve or lost its validated incumbent");
+    }
+
 }
 
 void embedded_candidate_checks(const std::filesystem::path &input) {
@@ -746,6 +849,7 @@ int main() {
         embedded_candidate_checks(input);
         incumbent_snapshot_checks(folder, input);
         job_budget_checks(folder, input);
+        interrupt_checks(input);
 		put(input, fixture);
 		corrupt_assignment = true;
 		const auto rejected = run_cli(input);

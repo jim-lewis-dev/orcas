@@ -122,7 +122,11 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
         }
         sol.applied_threads = opts.threads;
     }
-    if (!solver->SetSolverSpecificParametersAsString("limits/absgap = 0")) {
+    // A managed job owns SIGINT across hint completion, search and uniqueness.
+    // Do not let SCIP replace its handler for only this native invocation.
+    std::string parameters = "limits/absgap = 0\n";
+    if (opts.stop_token.stop_possible()) parameters += "misc/catchctrlc = FALSE\n";
+    if (!solver->SetSolverSpecificParametersAsString(parameters)) {
         return fail(SolveStatus::Error, "SCIP rejected exact stopping parameters");
     }
     if (opts.log_to_stdout) solver->EnableOutput();
@@ -174,19 +178,23 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
             ct->SetCoefficient(vars[t.v.idx], coef);
         }
     }
+    // SCIP 9.2 concurrent synchronization assumes a minimization objective when
+    // comparing the primal and dual bounds against its absolute-gap limit.
+    // Express maximization as min(-objective), preserving the feasible set and
+    // every search thread, then restore public objective/bound signs on return.
+    const double objective_sign = model.maximize ? -1.0 : 1.0;
     auto *obj = solver->MutableObjective();
     for (const auto &t : model.objective) {
         if (t.v.idx < 0 || t.v.idx >= n) {
             return fail(SolveStatus::InvalidModel, "Objective references an invalid VarId");
         }
-        const double coef = obj->GetCoefficient(vars[t.v.idx]) + static_cast<double>(t.coef);
+        const double coef = obj->GetCoefficient(vars[t.v.idx]) + objective_sign * static_cast<double>(t.coef);
         if (std::abs(coef) > exact_integer_limit) {
             return fail(SolveStatus::InvalidModel, "Combined objective coefficient is outside the MIP exact range");
         }
         obj->SetCoefficient(vars[t.v.idx], coef);
     }
-    if (model.maximize) obj->SetMaximization();
-    else obj->SetMinimization();
+    obj->SetMinimization();
 
     if (!model.solution_hint.empty()) {
         std::vector<std::pair<const MPVariable *, double>> hint;
@@ -253,11 +261,11 @@ bool ScipBackend::Solve(const NeutralModel &model, const SolveOptions &opts,
     }
     if (!sol.has_solution()) return true;
 
-    sol.objective_value = obj->Value();
+    sol.objective_value = objective_sign * obj->Value();
     if (!std::isfinite(sol.objective_value)) {
         return fail(SolveStatus::Error, "SCIP returned a non-finite objective");
     }
-    sol.best_bound = obj->BestBound();
+    sol.best_bound = objective_sign * obj->BestBound();
     sol.var_values.reserve(n);
     for (const auto *var : vars) {
         const double value = var->solution_value();

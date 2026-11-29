@@ -213,6 +213,7 @@ def check_platform(root=ROOT):
 def require_source_tree(root):
     required = (
         "Makefile", "requirements.txt", "requirements-remote.txt",
+        "native_fixes.py",
         "remote.py", "remote_worker.py", "remote_config.py", "completion.py", "completions/orcas.bash",
         "source/main.cpp", "source/echo.cpp",
         "source/wayfinder.cpp", "source/solver_factory.cpp",
@@ -366,8 +367,18 @@ def configure_command(source):
 
 
 def ensure_native(jobs, env, root=ROOT, *, log_path=None, verbose=False):
+    import native_fixes
+    try:
+        return _ensure_native(jobs, env, root, log_path=log_path, verbose=verbose)
+    except native_fixes.NativeFixError as error:
+        raise InstallError(str(error)) from error
+
+
+def _ensure_native(jobs, env, root, *, log_path=None, verbose=False):
+    import native_fixes
     source = root / "third_party/or-tools"
     if native_ready(source):
+        native_fixes.ensure_highs_fix(source, jobs, env, run, log_path=log_path, verbose=verbose)
         version = read_cache(source / "build/CMakeCache.txt")["CMAKE_PROJECT_VERSION"]
         print(f"Reusing OR-Tools {version}; all five adapters will be tested.", flush=True)
         return
@@ -399,11 +410,13 @@ def ensure_native(jobs, env, root=ROOT, *, log_path=None, verbose=False):
     print("Building OR-Tools and its solver dependencies. The first build can take a while.", flush=True)
     run(configure_command(source), cwd=root, env=env, log_path=log_path,
         verbose=verbose, label="Configuring native dependencies")
+    native_fixes.prepare_highs_fix(source)
     run(["cmake", "--build", source / "build", "--config", "Release",
          "--target", "ortools", "--parallel", jobs], cwd=root, env=env,
         log_path=log_path, verbose=verbose, label="Compiling native dependencies")
     if not native_ready(source):
         raise InstallError("Native build finished without the required headers, libraries, or solver settings.")
+    native_fixes.record_fixed_build(source)
 
 
 def build_and_check(jobs, python, env, root=ROOT, *, log_path=None):
@@ -767,7 +780,7 @@ def main(argv=None):
         elif args.install_command:
             install_command_links(ROOT)
         print(f"Total installation time: {time.monotonic() - started:.1f} seconds", flush=True)
-    except (InstallError, OSError, subprocess.CalledProcessError) as error:
+    except (InstallError, OSError, subprocess.SubprocessError) as error:
         print(f"Installation stopped: {error}", file=sys.stderr)
         print("Fix the reported problem and rerun the same command; existing files are retained.", file=sys.stderr)
         return 1

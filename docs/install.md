@@ -24,6 +24,12 @@ appears in the terminal, and full build output is written to
 `build/install.log`. Rerunning the same command reuses a compatible dependency
 build and resumes an interrupted source build where possible.
 
+The pinned HiGHS 1.11 build includes a narrow correction for contradictory
+integer bounds during preprocessing. Installation and ordinary `make` updates
+apply it automatically to the matching source and rebuild HiGHS once. A small
+native check verifies the corrected behavior before that library is reused.
+This keeps preprocessing enabled and does not change solver versions.
+
 When the GitHub repository is published, obtain the checkout with:
 
 ```bash
@@ -293,6 +299,14 @@ After updates that change dependencies or installation requirements, rerun
 selected dependencies and reuses compatible native dependencies. Keep a Git
 checkout in place when updating it. See the worker instructions above before
 restarting a service after updates.
+
+An existing full native source build can apply the HiGHS correction in place.
+An older archive containing only headers and uncorrected libraries cannot:
+use a fresh source installation or a corrected native archive. A corrected
+archive must retain `build/orcas-native-fixes.json` alongside its matching
+libraries inside `third_party/or-tools`. Unknown dependency edits and CMake
+caches from another location are preserved, with an error explaining why repair
+could not proceed.
 
 Echo and Wayfinder can be built independently of OR-Tools:
 

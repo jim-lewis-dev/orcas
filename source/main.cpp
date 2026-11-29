@@ -598,6 +598,11 @@ static bool parse_backend(const std::string &s, SolverBackend &out) {
 
 int main(int argc, char** argv) {
     const auto job_started = Clock::now();
+    SolverInterrupt interrupt;
+    if (!interrupt.installed()) {
+        std::cerr << "Status: error\nCannot install Ctrl-C handler\n";
+        return 1;
+    }
 	std::cout<<"ORCAS -- Killer Scheduling"<<std::endl;
 	if (argc < 2) {
 		print_usage(argv[0]);
@@ -868,7 +873,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    SolverJobControl job(opts.time_limit_seconds, job_started, stop_path);
+    SolverJobControl job(opts.time_limit_seconds, job_started, stop_path, interrupt.flag());
     opts.stop_token = job.stop_token();
 	const Json root = Json::parse(original, err);
 	ProblemStatement init;

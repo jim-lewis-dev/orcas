@@ -164,6 +164,10 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	p.set_relative_gap_limit(0.0);
 	const int seed = opts.random_seed.value_or(1);
 	p.set_random_seed(seed);
+    // The CLI's stop token covers hint completion, the primary search and
+    // uniqueness. Native SIGINT capture would stop just this Solve invocation
+    // and swallow the request before the CLI can record it.
+    if (opts.stop_token.stop_possible()) p.set_catch_sigint_signal(false);
 	sol.applied_seed = seed;
 	// Helpful: stream progress lines: bound, incumbent, gap, etc.
 	

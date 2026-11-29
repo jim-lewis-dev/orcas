@@ -90,6 +90,69 @@ void check_cooperative_stop(SolverBackend backend, int threads = 1, int variable
         require(result.sol.var_values.empty(), "Unknown interruption must not expose candidate values");
     }
 }
+void check_highs_integer_substitution() {
+    // Presolve substitutes x3 = 4*z + 3 for this equation. Binary x3 then
+    // gives rounded bounds 0 <= z <= -1: an empty domain, not a solution.
+    NeutralModel model;
+    model.var_domain.assign(4, Domain::Binary);
+    model.var_bounds.assign(4, {0, 1});
+    model.objective = {{{0}, 14}, {{0}, 2}, {{1}, -17}, {{1}, 0},
+                       {{2}, 20}, {{2}, 1}, {{3}, 12}};
+    model.constraints.push_back({{{{0}, 4}, {{1}, 0}, {{2}, -4}, {{3}, 3}}, 1, '='});
+    SolveOptions options;
+    options.threads = 1;
+    std::stop_source unused_stop;
+    options.stop_token = unused_stop.get_token();
+    auto check = [&] {
+        bool feasible = false;
+        long long best = 0;
+        // Exhaustive enumeration is independent of the presolve reductions.
+        for (long long x0 = model.var_bounds[0].first; x0 <= model.var_bounds[0].second; ++x0)
+            for (long long x1 = model.var_bounds[1].first; x1 <= model.var_bounds[1].second; ++x1)
+                for (long long x2 = model.var_bounds[2].first; x2 <= model.var_bounds[2].second; ++x2)
+                    for (long long x3 = model.var_bounds[3].first; x3 <= model.var_bounds[3].second; ++x3) {
+                        if (4 * x0 - 4 * x2 + 3 * x3 != model.constraints[0].rhs) continue;
+                        const long long objective = 16 * x0 - 17 * x1 + 21 * x2 + 12 * x3;
+                        if (!feasible || (model.maximize ? objective > best : objective < best)) best = objective;
+                        feasible = true;
+                    }
+        const auto result = solve(SolverBackend::HIGHS, model, options);
+        require(result.ok && result.sol.status == (feasible ? SolveStatus::Optimal : SolveStatus::Infeasible),
+                "HiGHS integer substitution must preserve feasibility: " + result.err);
+        if (!feasible) {
+            require(!result.sol.has_solution() && result.sol.var_values.empty(),
+                    "An infeasible integer substitution must not expose an assignment");
+            return;
+        }
+        require(result.sol.var_values.size() == 4, "HiGHS returned incomplete substitution values");
+        const auto &x = result.sol.var_values;
+        for (std::size_t i = 0; i < x.size(); ++i)
+            require(x[i] >= model.var_bounds[i].first && x[i] <= model.var_bounds[i].second,
+                    "HiGHS substituted values must respect the original bounds");
+        require(4 * x[0] - 4 * x[2] + 3 * x[3] == model.constraints[0].rhs,
+                "HiGHS substituted values must satisfy the original equation");
+        require(result.sol.objective_value == best &&
+                16 * x[0] - 17 * x[1] + 21 * x[2] + 12 * x[3] == best,
+                "HiGHS substituted objective must match exhaustive enumeration");
+    };
+    check();
+    model.var_domain.assign(4, Domain::Int);
+    model.var_bounds = {{0, 2}, {0, 1}, {0, 2}, {1, 2}};
+    model.constraints[0].rhs = 0; // x3 = 4*z also has an empty domain.
+    check();
+    for (const auto bounds : std::vector<std::pair<long long, long long>>{
+             {0, 1}, {1, 2}, {-2, -1}, {-3, 3}, {0, 0}, {1, 1}}) {
+        model.var_bounds = {{-1, 2}, {0, 1}, {-1, 2}, bounds};
+        for (int rhs = -5; rhs <= 8; ++rhs) {
+            model.constraints[0].rhs = rhs;
+            for (bool maximize : {false, true}) {
+                model.maximize = maximize;
+                check();
+            }
+        }
+    }
+}
+
 void check_glpk_integer_objectives() {
     // Enumerating these choices proves a gain of 54. With its default native
     // objective tolerance, GLPK can accept only 50 beside a large fixed score.
@@ -357,6 +420,7 @@ void check_backend(SolverBackend backend, const std::string &name) {
         check_glpk_large_signed_terms();
         check_glpk_native_boundaries();
     }
+    if (backend == SolverBackend::HIGHS) check_highs_integer_substitution();
     check_cooperative_stop(backend);
     if (backend == SolverBackend::SCIP) {
         // Exercise a concurrent configuration while presolve is still active;
