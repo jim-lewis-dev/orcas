@@ -12,10 +12,9 @@ finish together before each capture; processing and storage prepare the data for
 transmission. Charging and reaction-wheel desaturation keep the mission within
 its resource limits. The last downlink finishes at tick 500.
 
-The [saved result](optimal_result.json) records both utility and upper bound
-**400**. A remote CP-SAT run improved a previously saved 300-point schedule and
-proved optimality in **342.3 active seconds**. That is a measured run with a
-supplied hint; a fresh search can take a different amount of time.
+The solver proved an optimal utility of **400**, with a matching upper bound
+of **400**. The [saved result](optimal_result.json) includes the complete schedule
+and resource timelines.
 
 ## View the result
 
@@ -44,7 +43,5 @@ bin/echo problems/capture_data/problem_statement.echo -o build/large_satellite.j
 bin/orcas build/large_satellite.json --time-limit 600
 ```
 
-These commands start from the authored model without a supplied solution.
-The budget stops gracefully with the best validated answer found; it does not
-guarantee a proof within 600 seconds. This optional model is for exploration;
-the washer remains the quick installation demonstration.
+The time limit stops the solve gracefully and saves the best validated schedule
+found. Omit `--time-limit 600` to run without a time limit.
