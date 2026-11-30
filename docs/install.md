@@ -32,7 +32,7 @@ apply it automatically to the matching source and rebuild HiGHS once. A small
 native check verifies the corrected behavior before that library is reused.
 This keeps preprocessing enabled and does not change solver versions.
 
-When the GitHub repository is published, obtain the checkout with:
+Clone the repository and install:
 
 ```bash
 mkdir -p "$HOME/projects" &&

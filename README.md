@@ -1,19 +1,24 @@
-# ORCAS
+# ORCAS -- Killer Scheduling
 
-**Schedule valuable events within real resource limits.**
+**Optimal Resource Constrained Activity Scheduler** finds the most valuable
+schedule your resources can support.
 
-ORCAS chooses which events to run and when, maximizing utility over an integer
-time horizon. Describe resource use, dependencies and timing requirements; solve
+Describe events, resource use, dependencies and timing requirements; solve
 with CP-SAT, CBC, HiGHS, GLPK or SCIP; then inspect the checked schedule in Sonar.
 The same model covers production, mission planning and movement through a grid.
 
 ## Install and see a result
 
-From a source checkout or complete source archive, on Ubuntu 24.04 x86_64:
+On Ubuntu 24.04 x86_64:
 
 ```bash
+git clone https://github.com/jim-lewis-dev/orcas.git
+cd orcas
 ./install.py --install-command
 ```
+
+From a complete source archive, enter the extracted `orcas` directory and run
+the same installer.
 
 Run as your normal user. The installer prepares dependencies, builds all five
 backends, runs the tests and solves the washer example: **optimal utility 200**.
