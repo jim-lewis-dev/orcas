@@ -22,7 +22,7 @@ import uuid
 import unicodedata
 
 from remote_worker import SolveWorker, parse_problem_json, saved_upper_bound, worker_identity_lock
-from remote_config import checked_server, checked_worker, config_path, display_server, resolve_remote, save_remote
+from remote_config import DEFAULT_WORKER, checked_server, checked_worker, config_path, display_server, resolve_remote, save_remote
 
 
 ROOT = Path(__file__).resolve().parent
@@ -833,7 +833,7 @@ def workers_text(cache):
                 raise RemoteError("Worker returned invalid queue counts")
         rows.append((name, hostname or "-", number_text(hardware.get("logical_cpus")),
                      bytes_text(hardware.get("memory_available_bytes")) + "/" + bytes_text(hardware.get("memory_total_bytes")),
-                     number_text(load), number_text(counts.get("running")), number_text(counts.get("queued")),
+                     f"{load:.2f}" if load is not None else "-", number_text(counts.get("running")), number_text(counts.get("queued")),
                      number_text(counts.get("paused")), number_text(counts.get("held")),
                      f"{len(jobs)}/{ready['max_jobs']}" if "max_jobs" in ready else "-",
                      "stale / unavailable" if info.get("stale") else "available"))
@@ -1313,7 +1313,7 @@ def parser():
         part.add_argument("--request-timeout", type=positive, default=5.0,
                           help="seconds per request or discovery scan (default: 5); does not limit the solve")
         if command == "worker":
-            part.add_argument("--name", default="orcas-dibbles", help="worker Messenger name")
+            part.add_argument("--name", default=DEFAULT_WORKER, help="worker Messenger name")
             part.add_argument("--executable", type=Path, default=ROOT / "bin/orcas")
             part.add_argument("--max-jobs", type=positive_integer, default=16,
                               help="maximum retained jobs, including queued, paused and completed jobs")

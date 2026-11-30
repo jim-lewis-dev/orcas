@@ -33,7 +33,7 @@ An embedded solution remains the usual hint; no separate hint format is needed.
 
 The worker accepts a request without waiting for the solve to finish. Each
 accepted job gets a private temporary directory and a name based on the input
-filename, such as `camera_mission_example-00001`. Commands accept the full name,
+filename, such as `problem_statement-00001`. Commands accept the full name,
 `1`, or `00001`. Numbers belong to one worker session and are not reused during
 that session. A worker restart clears its queue and restarts numbering.
 

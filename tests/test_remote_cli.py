@@ -464,7 +464,7 @@ class RemoteClientTests(unittest.TestCase):
     def test_empty_list_is_clear(self):
         code, _ = self.run_client(["list"], lambda request: {"ok": True, "instance": INSTANCE, "jobs": []})
         self.assertEqual(code, 0)
-        self.assertIn("Worker: orcas-dibbles via nats://127.0.0.1:4222.", self.stdout.getvalue())
+        self.assertIn("Worker: orcas-worker via nats://127.0.0.1:4222.", self.stdout.getvalue())
         self.assertTrue(self.stdout.getvalue().endswith("No jobs.\n"))
 
     def test_list_is_a_readable_table_without_protocol_identifiers(self):
@@ -1699,7 +1699,7 @@ class RemoteClientTests(unittest.TestCase):
                                     "ORCAS_WORKER": "different-client-default"}, clear=True), \
                 patch.object(remote, "run_worker", return_value=0) as run:
             self.assertEqual(remote.main(["worker"]), 0)
-            self.assertEqual(run.call_args.args[0].name, "orcas-dibbles")
+            self.assertEqual(run.call_args.args[0].name, "orcas-worker")
             self.assertEqual(remote.main(["worker", "--name", "explicit-service-name"]), 0)
             self.assertEqual(run.call_args.args[0].name, "explicit-service-name")
 

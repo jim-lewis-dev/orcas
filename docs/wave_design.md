@@ -5,6 +5,20 @@ solves the original model, then solves copies containing the changes you
 request. Every case starts from the original model. Changes never accumulate
 from one experiment to the next.
 
+## Start with a camera mission
+
+The [camera example](../problems/camera_mission/README.md) compares two battery
+budgets while keeping a six-unit final reserve. Starting with 20 units permits
+two imaging/downlink cycles for optimal utility **26**; starting with 13 permits
+one for **13**.
+
+```bash
+.venv/bin/python wave.py problems/camera_mission/problem_statement.echo \
+  problems/camera_mission/battery_study.json --threads 1 -o build/camera_battery.json
+```
+
+The small models below are reference examples for the study format.
+
 ## The files and the command
 
 ```bash
@@ -39,7 +53,7 @@ to display. Cases that never start are not exported.
 
 ## The original model
 
-All examples in this guide use [model.echo](../problems/wave/model.echo), also
+The reference examples below use [model.echo](../problems/wave/model.echo), also
 provided as [model.json](../problems/wave/model.json).
 
 There are two resources, R (ID 1) and S (ID 2). Each initially has 3 units and

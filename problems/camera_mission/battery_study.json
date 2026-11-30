@@ -1,0 +1,11 @@
+{
+  "experiment": [
+    {
+      "name": "Starting battery",
+      "resource_id": 1,
+      "initial_levels": [
+        13
+      ]
+    }
+  ]
+}

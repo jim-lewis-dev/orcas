@@ -1,35 +1,29 @@
 # ORCAS documentation
 
-Start with the [project README](../README.md) to install ORCAS, solve a small
-problem, and view its schedule. These guides provide the details as needed.
+Start with the [project README](../README.md) to install ORCAS and solve a small
+problem. The [examples](echo_examples.md) show what to try next.
 
-![Optimal cleaning routes for an empty 6x6 room on the left and a furnished room on the right: 36 and 34 moves respectively, each covering every floor cell and returning to the dock.](images/roomba_furniture.png)
+![Optimal cleaning routes for an empty 6x6 room and a furnished room: 36 and 34 moves, each covering every floor cell and returning to the dock.](images/roomba_furniture.png)
 
-The empty room needs 36 moves; the furnished room needs 34 to cover its
-32 accessible cells. Both are proved optimal.
-[Generate, solve, and view the furnished-room example](../problems/roomba/README.md).
+[Clean a room and return to the dock](../problems/roomba/README.md).
 
 | Guide | Contents |
 |---|---|
-| [Installation](install.md) | One-command setup, dependencies, troubleshooting, updates, and source archives. |
-| [Models and results](model_and_results.md) | Event/resource semantics, backends, validation, saved fields, hints, uniqueness, and examples. |
-| [Echo language reference](echo_design.txt) | Every supported authoring statement and its scheduling semantics. |
-| [Echo example catalog](echo_examples.md) | Runnable models and what each demonstrates. |
-| [Furnished-room cleaning](../problems/roomba/README.md) | Cover every floor cell, avoid furniture, and return to the dock while minimizing movement. |
-| [Remote execution](remote_execution.md) | Worker discovery, saved defaults, live queues, priorities, pause/resume, and retrieving answers. |
-| [Remote execution design](remote_execution_plan.md) | Process ownership, result validation, queue rules, and acceptance checks. |
-| [WAVE](wave_design.md) | Experiments, combinations, event alternatives, study fields, and result interpretation. |
-| [Wayfinder](WAYFINDER/Wayfinder%20README.txt) | Grid parameters, counts, rewards, and model generation. |
-| [Interval fixtures](../tests/AI/README.md) | Forbidden-run boundaries and expected outcomes. |
+| [Installation](install.md) | Local setup, optional remote support, and troubleshooting. |
+| [Examples](echo_examples.md) | Runnable problems, useful results, and viewing instructions. |
+| [Models and results](model_and_results.md) | Scheduling rules, backends, hints, uniqueness, and saved answers. |
+| [Echo language](echo_design.txt) | Author readable event/resource models. |
+| [Remote execution](remote_execution.md) | Discover workers, manage queues, watch progress, and retrieve answers. |
+| [WAVE](wave_design.md) | Compare changes to a model and interpret their results. |
+| [Wayfinder](WAYFINDER/Wayfinder%20README.txt) | Turn grid parameters into scheduling models. |
 
-The main workflow is Echo -> model JSON -> ORCAS -> Sonar. WAVE accepts either
-Echo or model JSON plus a study; it solves and compares the requested
-alternatives. Wayfinder generates model JSON from grid parameters.
+The usual workflow is **Echo -> ORCAS -> Sonar**: describe, solve, and view.
+WAVE compares model variations; Wayfinder generates models for grid problems.
 
 Keep authored models as source and generated or solved files under `build/`.
-Local ORCAS saves into its input JSON; Echo, WAVE, and remote submission leave
+Local ORCAS saves into its input JSON. Echo, WAVE, and remote submission leave
 their source inputs intact. Remote results default to the client's current
-directory, or the path selected with `-o`.
+directory, or the path chosen with `-o`.
 
-`drafts/camera_mission_example.echo` is a runnable combined-constraint example.
-Its neighboring commented JSON is an authoring draft, not accepted JSON input.
+Implementation details: [remote execution design](remote_execution_plan.md)
+and [interval test fixtures](../tests/AI/README.md).

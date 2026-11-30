@@ -1,0 +1,144 @@
+{
+  "event_batch_ends": [
+    [ 2, 3 ]
+  ],
+  "event_batch_sequences": [
+    [ 1, 3 ]
+  ],
+  "event_batch_starts": [
+    [ 1, 2 ]
+  ],
+  "event_dictionary": {
+    "events": [
+      {
+        "duration": 2,
+        "id": 1,
+        "name": "Prepare camera",
+        "resource_use": {
+          "1": [ -1, -1, 0 ],
+          "2": [ -1, 0, 1 ]
+        },
+        "utility": 0
+      },
+      {
+        "duration": 3,
+        "id": 2,
+        "name": "Run cooler",
+        "resource_use": {
+          "1": [ -1, -1, -1, 0 ]
+        },
+        "utility": 0
+      },
+      {
+        "duration": 1,
+        "id": 3,
+        "max_utility": 25,
+        "name": "Capture image",
+        "resource_use": {
+          "1": [ -1, 0 ],
+          "2": [ -1, 1 ],
+          "3": [ 0, 1 ]
+        },
+        "utility": 10
+      },
+      {
+        "duration": 1,
+        "id": 4,
+        "name": "Downlink image",
+        "resource_use": {
+          "1": [ -1, 0 ],
+          "3": [ -1, 0 ]
+        },
+        "utility": 3
+      },
+      {
+        "duration": 0,
+        "id": 5,
+        "name": "Authorize downlinks",
+        "resource_use": {},
+        "utility": 0
+      }
+    ]
+  },
+  "event_maximum_occurrences": {
+    "1": 2,
+    "5": 1,
+    "{3,4}": 4
+  },
+  "event_minimum_occurrences": {
+    "1": 1,
+    "5": 1,
+    "{3,4}": 2
+  },
+  "event_order_precedences": {
+    "3": {
+      "precedences": [
+        {
+          "antecedent": 1
+        }
+      ]
+    },
+    "4": {
+      "precedences": [
+        {
+          "antecedent": 5,
+          "delay": 0,
+          "one_time_gate": true
+        }
+      ]
+    }
+  },
+  "event_time_restrictions": {
+    "3": {
+      "forbidden_run_intervals": [
+        [ 0, 2 ],
+        [ 8, 10 ]
+      ]
+    },
+    "4": {
+      "forbidden_run_intervals": [
+        [ 0, 3 ]
+      ]
+    }
+  },
+  "final_resource_levels": {
+    "2": 1
+  },
+  "final_resource_max_levels": {
+    "3": 0
+  },
+  "final_resource_min_levels": {
+    "1": 6
+  },
+  "initial_resource_levels": {
+    "1": 20,
+    "2": 1,
+    "3": 0
+  },
+  "resource_dictionary": {
+    "resources": [
+      {
+        "id": 1,
+        "max": 20,
+        "min": 0,
+        "name": "Battery",
+        "units": "energy units"
+      },
+      {
+        "id": 2,
+        "max": 1,
+        "min": 0,
+        "name": "Camera free",
+        "units": "cameras"
+      },
+      {
+        "id": 3,
+        "max": 2,
+        "min": 0,
+        "name": "Image buffer",
+        "units": "images"
+      }
+    ]
+  },
+  "simulation_duration": 10
+}

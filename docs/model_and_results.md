@@ -39,11 +39,10 @@ solve or the [Echo reference](echo_design.txt) for every authoring statement.
 - `max_utility` rewards only whole occurrences up to the cap. It does not forbid
   additional occurrences; use an occurrence bound for that.
 
-[The commented camera mission](drafts/camera_mission_example.echo) is a
-complete Echo example combining the main scheduling constraints, with optimal
-utility 26. [Replanning](../problems/replanning/problem_statement.echo) demonstrates
-soft hints and committed starts. The older commented camera JSON draft remains
-as reference material.
+[The camera mission](../problems/camera_mission/README.md) combines the main
+scheduling constraints in a small model with optimal utility 26. The
+[replanning reference model](../problems/replanning/problem_statement.echo)
+demonstrates soft hints and required starts.
 
 ### Event definitions and WAVE alternatives
 
@@ -229,9 +228,42 @@ other requirements forbid them. Locks are never relaxed. The optional `--lock`
 importer still accepts a saved schedule or start list, but is unnecessary when
 the requirements are already in the problem.
 
-The [replanning walkthrough](echo_examples.md#reuse-a-solution-or-require-a-start)
-shows an embedded schedule worth **4** improving to **14**, while making its
-start mandatory leaves the optimum at **4**.
+### Hint versus required start
+
+The [replanning model](../problems/replanning/problem_statement.echo) shares one
+resource between a three-tick routine check worth 4 and a two-tick priority
+event worth 10. Both fit in five ticks. A routine check suggested at time 1
+leaves only one free tick at each end, so improving the answer requires moving it.
+
+```bash
+bin/echo problems/replanning/problem_statement.echo -o build/replan.json
+python3 - <<'PYTHON'
+import json
+from pathlib import Path
+
+path = Path("build/replan.json")
+problem = json.loads(path.read_text())
+problem["solution"] = {"event_timeline": {
+    "simulation_duration": 5,
+    "starts": [[], [1], [], [], [], []]
+}}
+path.write_text(json.dumps(problem, indent=2) + "\n")
+PYTHON
+bin/orcas build/replan.json --threads 1
+```
+
+The hinted schedule earns **4**; ORCAS can move its start and prove **14**.
+To make the same start a requirement instead:
+
+```bash
+cp problems/replanning/problem_statement.echo build/committed.echo
+printf '\nlock "Routine check" at 1\n' >> build/committed.echo
+bin/echo build/committed.echo -o build/committed.json
+bin/orcas build/committed.json --threads 1
+```
+
+The mandatory time-1 start leaves an optimum of **4**. Reusing a saved schedule
+alone never creates that requirement.
 
 ## Optional uniqueness check
 
@@ -380,23 +412,30 @@ its output only after successful parsing and validation; otherwise output goes
 to stdout. Use `-` for stdin. `--check` validates without producing output.
 
 [The Echo language reference](echo_design.txt) specifies the syntax and
-semantics. [The example catalog](echo_examples.md) describes every distinct
-working problem example and how to convert generated Wayfinder/maze problems.
+semantics. [The example catalog](echo_examples.md) presents the showcase problems
+and links to their solving and viewing instructions.
 Keep authored `.echo` files as source and compiled/solved JSON under `build/`.
 
-## Examples
+## Reference models
 
-| Input | Purpose | Verified result |
+The [example catalog](echo_examples.md) introduces complete scheduling stories.
+These smaller models isolate individual rules and remain useful for learning
+and regression checks:
+
+| Input | Rule to inspect | Expected result |
 |---|---|---|
-| `problems/washer_problem/` | Resource handoff | Optimal 200 |
-| `psplib/conversions/` | Instantaneous resource conversions | Optimal 26 |
-| `psplib/housebuilding/` | Resources, dependencies, windows, milestone | Optimal 619 |
-| `problems/batch_ends/` | Synchronized completions | Optimal 120 |
-| `problems/utility_cap/` | Capped event utility | Optimal 50 |
-| [Satellite Imaging and Downlink](../problems/satellite_imaging/README.md) | Schedule imaging, onboard processing, and transmission | CP-SAT found 1678 with a 30-second limit. The walkthrough proves 1678 is optimal for these inputs. |
-| `problems/capture_data/` | Larger camera/chiller experiment | Known feasible utility 400; a 15-second CP-SAT run returned no schedule |
+| [Completion tokens](../problems/pod/problem_statement.echo) | Consume a token to allow one follow-on event per completed prerequisite. | Follow the token resources through the event chain. |
+| [Synchronized finishes](../problems/batch_ends/problem_statement.echo) | Events of different durations finish together. | Optimal utility **120**. |
+| [Utility cap](../problems/utility_cap/problem_statement.echo) | Required occurrences can exceed the count that earns utility. | Seven required starts, but only five earn utility: **50**. |
+| [Exact final level](../problems/final_resource_bounds/exact.echo) | Require a resource to finish at a specified level. | Three instantaneous increments reach exactly **5**. |
+| [Final range](../problems/final_resource_bounds/min_max.echo) | Require a final level within inclusive bounds. | Initial level **2** already satisfies the range **2 to 4**. |
+| [Hints and required starts](../problems/replanning/problem_statement.echo) | A hint can move; a required start cannot. | The hinted optimum is **14**; requiring the supplied start leaves **4**. |
+| [WAVE reference studies](wave_design.md#run-every-example) | Inspect the supported experiment fields and combinations. | See each study's documented cases. |
 
-Solve times and reported bounds can vary between runs.
+The [larger satellite model](../problems/capture_data/problem_statement.echo)
+has a measured remote result of feasible utility **300**, upper bound **400**,
+after **451.515 active seconds**. This is an unfinished proof, not an optimality
+claim. Results and time-limited bounds can differ between runs.
 
 ## Wayfinder and mazes
 
@@ -409,8 +448,9 @@ maze, solves it, and draws the route from the start to the goal. The shortest
 route takes 20 moves and earns 100 points.
 
 `problems/wayfinder/demo_parameters.json` has optimal utility **120**.
-`problems/roomba/coverage_open_floor.json` is a 6x6 coverage experiment.
-A snake route proves an optimum of **-35**. A 10-second CP-SAT run found no schedule.
+The [room walkthrough](../problems/roomba/README.md) covers every floor cell
+and returns to the dock. The empty 6x6 room has optimal utility **-36**
+(36 moves); the furnished room has optimal utility **-34** (34 moves).
 
 There is one parameter schema: `grid.rows`, `grid.cols`, and
 `simulation.simulation_duration`; see `source/wayfinder.cpp` for all fields.

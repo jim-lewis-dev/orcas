@@ -21,7 +21,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 REMOTE = ROOT / "remote.py"
-CAMERA = ROOT / "docs/drafts/camera_mission_example.echo"
+CAMERA = ROOT / "problems/camera_mission/problem_statement.echo"
 TERMINAL = {"succeeded", "failed", "cancelled"}
 
 

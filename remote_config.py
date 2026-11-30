@@ -10,7 +10,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 DEFAULT_SERVER = "nats://127.0.0.1:4222"
-DEFAULT_WORKER = "orcas-dibbles"
+DEFAULT_WORKER = "orcas-worker"
 
 
 class RemoteConfigError(ValueError):
@@ -34,7 +34,7 @@ def checked_server(server, *, saving=False):
                 or parts.port == 0 or parts.netloc.endswith(":")):
             raise ValueError
     except ValueError:
-        raise RemoteConfigError("Specify a valid NATS broker URL, for example nats://dibbles.local:4222.") from None
+        raise RemoteConfigError("Specify a valid NATS broker URL, for example nats://BROKER_HOST:4222.") from None
     if saving and (parts.username is not None or "?" in url or "#" in url):
         raise RemoteConfigError("Save a broker URL without credentials, query, or fragment. "
                                 "Supply authentication through NATS_TOKEN or NATS_CREDS.")

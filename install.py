@@ -425,14 +425,13 @@ def build_and_check(jobs, python, env, root=ROOT, *, log_path=None):
             log_path=log_path, verbose=True, label="ORCAS build and tests")
     with stage("5/5 Compile and solve the Echo demonstration"):
         demo = solve_demo(env, root)
-    print("\nORCAS is ready. All checks passed; washer optimal utility: 200.", flush=True)
     print("Saved demonstration: " + str(demo))
     print("View it on a desktop:")
     print("  " + shlex.join([str(python), str(root / "sonar.py"), str(demo)]))
     print("Run the WAVE example:")
     print("  " + shlex.join([str(python), str(root / "wave.py"),
-                             str(root / "problems/wave/model.echo"),
-                             str(root / "problems/wave/study.json"), "--threads", "1",
+                             str(root / "problems/camera_mission/problem_statement.echo"),
+                             str(root / "problems/camera_mission/battery_study.json"), "--threads", "1",
                              "-o", str(root / "build/demo/wave.json")]))
 
 
@@ -755,6 +754,7 @@ def main(argv=None):
         if args.remote_only:
             install_remote_dependencies(ROOT)
             setup_remote(ROOT, args)
+            print("Remote support is ready.", flush=True)
             return 0
         first_install = not (ROOT / ".venv/pyvenv.cfg").exists()
         resources = build_resources()
@@ -779,6 +779,7 @@ def main(argv=None):
             setup_remote(ROOT, args, first_install)
         elif args.install_command:
             install_command_links(ROOT)
+        print("\nORCAS is ready. All checks passed; washer optimal utility: 200.", flush=True)
         print(f"Total installation time: {time.monotonic() - started:.1f} seconds", flush=True)
     except (InstallError, OSError, subprocess.SubprocessError) as error:
         print(f"Installation stopped: {error}", file=sys.stderr)

@@ -323,7 +323,7 @@ class InstallTests(unittest.TestCase):
         home = self.root / "home"
         home.mkdir()
         environment = {"HOME": str(home), "PATH": os.defpath}
-        args = ["--remote-only", "--install-command", "--remote-server", "nats://dibbles:4222",
+        args = ["--remote-only", "--install-command", "--remote-server", "nats://broker.example:4222",
                 "--remote-worker", "worker-1"]
         with patch.dict(os.environ, environment, clear=True), patch.object(install, "ROOT", self.root), \
                 patch.object(install, "check_platform"), patch.object(install, "build_resources") as build, \
@@ -338,7 +338,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(len(installs), 2)
             self.assertTrue(all(command[-2:] == ["-r", self.root / "requirements-remote.txt"]
                                 for command in installs))
-            self.assertEqual(remote_config.resolve_remote(), ("nats://dibbles:4222", "worker-1"))
+            self.assertEqual(remote_config.resolve_remote(), ("nats://broker.example:4222", "worker-1"))
             command = home / ".local/bin/orcas-remote"
             self.assertEqual(command.resolve(), self.root / ".venv/bin/orcas-remote")
             self.assertEqual((command.parent / "orcas").resolve(), self.root / "bin/orcas")
@@ -384,7 +384,7 @@ class InstallTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_remote_configuration_requires_explicit_remote_installation(self):
-        for args in (["--remote-server", "nats://dibbles:4222"], ["--remote-worker", "worker-1"]):
+        for args in (["--remote-server", "nats://broker.example:4222"], ["--remote-worker", "worker-1"]):
             with self.subTest(args=args), patch.object(install, "check_platform") as check, \
                     self.assertRaises(SystemExit) as failure:
                 install.main(args)
@@ -562,6 +562,60 @@ class InstallTests(unittest.TestCase):
             native.assert_called_once_with(expected, self.env, log_path=log, verbose=verbose)
             build.assert_called_once_with(expected, Path("python"), self.env, log_path=log)
             self.assertIn(f"{expected} compile job(s)", log.read_text())
+
+    def test_ready_waits_for_requested_command_or_remote_setup(self):
+        cases = ((["--install-command"], "install_command_links"),
+                 (["--remote"], "setup_remote"))
+        for argv, setup_name in cases:
+            for fail in (False, True):
+                with self.subTest(argv=argv, fail=fail):
+                    self.console.seek(0)
+                    self.console.truncate()
+
+                    def finish_setup(*args, **kwargs):
+                        self.assertNotIn("ORCAS is ready", self.console.getvalue())
+                        if fail:
+                            raise install.InstallError("Requested setup failed")
+                        print("Requested setup complete")
+
+                    with patch.object(install, "ROOT", self.root), \
+                            patch.object(install, "check_platform"), \
+                            patch.object(install, "build_resources", return_value=(2, 8 * install.GIB)), \
+                            patch.object(install, "ensure_prerequisites"), \
+                            patch.object(install, "ensure_python", return_value=(Path("python"), self.env)), \
+                            patch.object(install, "ensure_native"), \
+                            patch.object(install, "run"), \
+                            patch.object(install, "solve_demo", return_value=self.root / "build/demo/washer.json"), \
+                            patch.object(install, setup_name, side_effect=finish_setup):
+                        self.assertEqual(install.main(argv), 1 if fail else 0)
+                    printed = self.console.getvalue()
+                    self.assertIn("Saved demonstration:", printed)
+                    if fail:
+                        self.assertNotIn("ORCAS is ready", printed)
+                    else:
+                        self.assertLess(printed.index("Requested setup complete"),
+                                        printed.index("ORCAS is ready"))
+
+    def test_remote_only_ready_waits_for_setup_and_does_not_claim_full_checks(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                self.console.seek(0)
+                self.console.truncate()
+
+                def finish_setup(*args, **kwargs):
+                    self.assertNotIn("Remote support is ready", self.console.getvalue())
+                    if fail:
+                        raise install.InstallError("Worker setup failed")
+
+                with patch.object(install, "ROOT", self.root), \
+                        patch.object(install, "check_platform"), \
+                        patch.object(install, "install_remote_dependencies"), \
+                        patch.object(install, "setup_remote", side_effect=finish_setup):
+                    self.assertEqual(install.main(["--remote-only"]), 1 if fail else 0)
+                printed = self.console.getvalue()
+                self.assertNotIn("ORCAS is ready", printed)
+                self.assertNotIn("All checks passed", printed)
+                self.assertEqual("Remote support is ready" in printed, not fail)
 
     def test_quiet_build_keeps_warnings_in_log_and_reports_live_progress(self):
         log = self.root / "build/install.log"

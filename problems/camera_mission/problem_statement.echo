@@ -1,4 +1,4 @@
-// A small camera mission exercising every current ORCAS constraint family.
+// Plan image captures and downlinks while preserving an energy reserve.
 // Prepare/cool together, capture immediately afterward, and downlink images.
 // The optimum is 26: two rewarded captures (20) plus two downlinks (6).
 // One feasible optimum: t=0 prepare/cool/authorize; t=2 capture;

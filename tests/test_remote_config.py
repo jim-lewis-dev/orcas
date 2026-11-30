@@ -24,7 +24,7 @@ class ConfigTests(unittest.TestCase):
     def test_paths_and_default_resolution_do_not_write_files(self):
         path = self.home / ".config/orcas/remote.json"
         self.assertEqual(config.config_path(), path)
-        self.assertEqual(config.resolve_remote(), ("nats://127.0.0.1:4222", "orcas-dibbles"))
+        self.assertEqual(config.resolve_remote(), ("nats://127.0.0.1:4222", "orcas-worker"))
         self.assertFalse(path.parent.exists())
         os.environ["XDG_CONFIG_HOME"] = "relative"
         self.assertEqual(config.config_path(), path)

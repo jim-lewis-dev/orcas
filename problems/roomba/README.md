@@ -1,36 +1,18 @@
-# Clean a furnished room and return to the dock
+# Clean Room and Return to Dock
 
-A robot vacuum starts at its charging dock in the lower-left corner of a
-6x6 room. A couch occupies three cells and a coffee table occupies one.
-Visit all 32 accessible floor cells, avoid the furniture, and finish at the
-dock. Among routes that satisfy those requirements, minimize total movement.
+Cover every floor cell and return to the charging dock with as little movement
+as possible. Compare an empty 6x6 room with the same room containing a couch
+and coffee table. Furniture blocks four cells; revisits are allowed.
 
-![Two grid routes: the empty room on the left covers 36 cells in 36 moves; the furnished room on the right covers 32 cells in 34 moves. Both return to the dock.](../../docs/images/roomba_furniture.png)
+![Optimal routes for an empty room and a furnished room, both returning to the dock.](../../docs/images/roomba_furniture.png)
 
-Both pictured routes are actual ORCAS results, proved optimal. The empty
-room on the left has 36 floor cells and takes 36 moves. The furnished room
-on the right has 32 accessible cells and takes **34 moves**, with full
-coverage and a return to the dock. Revisiting a cell is allowed. The
-furnished layout requires some repeated visits even in a shortest closed route.
+| Room | Floor cells | Shortest closed route | Utility |
+|---|---:|---:|---:|
+| [Empty](coverage_open_floor.json) | 36 | 36 moves | -36 |
+| [Furnished](coverage_furniture.json) | 32 | 34 moves | -34 |
 
-## What the model says
-
-The [room parameters](coverage_furniture.json) specify a 40-tick horizon.
-Each move takes one tick and goes to an orthogonally adjacent floor cell;
-diagonal moves and furniture cells are unavailable. Waiting is allowed and
-does not count as movement.
-
-Wayfinder generates an ordinary ORCAS event/resource model. A resource
-represents occupancy of each floor cell, and a move transfers occupancy from
-one cell to its neighbor. Each floor cell requires at least one entry from
-another cell, including the dock on return. The final occupancy requirement
-puts the robot back at the dock at the end of the horizon.
-
-Coverage is a requirement in this example. Cell rewards are zero, and every
-move has utility **-1**, so the solver maximizes utility by minimizing the
-number of moves. A score of **-34** means 34 moves. Repeated visits earn no
-extra credit and still cost a move. The 40-tick horizon allows unused time;
-it does not require 40 moves.
+Both pictured routes are proved optimal. Furniture can force repeated visits
+even on the shortest route. The dock is the lower-left cell in both rooms.
 
 ## Run it
 
@@ -38,44 +20,46 @@ From the repository root after installation:
 
 ```bash
 mkdir -p build
-bin/wayfinder problems/roomba/coverage_furniture.json > build/roomba_furniture.json
-bin/orcas build/roomba_furniture.json --backend cp_sat --threads 8 --seed 1 --time-limit 10
-.venv/bin/python problems/maze/maze_viewer.py build/roomba_furniture.json --grid
+bin/wayfinder problems/roomba/coverage_furniture.json > build/room.json
+bin/orcas build/room.json --threads 8 --seed 1 --time-limit 30
+.venv/bin/python problems/maze/maze_viewer.py build/room.json --grid
 ```
 
-The generator creates a fresh problem with no supplied route. ORCAS saves its
-answer into the generated JSON; the parameter file stays unchanged. Add
-`--out build/roomba_furniture.png` to the viewer command to save an image.
-The viewer draws your saved route, which can differ from the furnished-room
-route pictured at right.
+For the empty room, replace `coverage_furniture.json` with
+`coverage_open_floor.json`. The generator starts without a supplied route.
+ORCAS saves into the generated JSON; the room parameters stay unchanged.
+Add `--out build/room.png` to the viewer command to save your route as an image.
 
-Fresh local checks with eight CP-SAT threads found a 34-move route within
-10 seconds for each of three tested seeds. They ended `feasible`, with an
-upper bound of -32: they had found the best route but had not proved it.
-Runtime and the route found within a time limit depend on the computer and
-search settings.
-
-The furnished-room run pictured at right used eight CP-SAT threads on Dibbles
-and started with an existing 34-move route as a hint. It took about
-**12 minutes 32 seconds** to
-finish the optimality proof, closing the upper bound to -34. Finding a good
-route and proving no shorter route exists are separate achievements; a short
-run is not guaranteed to prove optimality.
+A short run may find a good route without proving it optimal. The empty-room
+model proved 36 moves in about 7 seconds in a local eight-thread trial. The
+pictured furnished-room run started with a 34-move hint and took about
+752 active seconds on a remote worker to prove that no shorter route exists.
+These are measured runs, not runtime guarantees; your route may also differ.
 
 ## Run it remotely
 
-With the worker, broker, and client defaults configured as described in the
-[remote execution guide](../../docs/remote_execution.md):
+After configuring a worker and client defaults using the
+[remote guide](../../docs/remote_execution.md), generate a fresh model and submit it:
 
 ```bash
 mkdir -p build
-bin/wayfinder problems/roomba/coverage_furniture.json > build/roomba_furniture.json
-orcas-remote run build/roomba_furniture.json --threads 8 \
-  -o build/roomba_furniture_remote.json
-.venv/bin/python problems/maze/maze_viewer.py build/roomba_furniture_remote.json --grid
+bin/wayfinder problems/roomba/coverage_furniture.json > build/room.json
+orcas-remote run build/room.json --threads 8 --time-limit 60 -o build/room_remote.json
+.venv/bin/python problems/maze/maze_viewer.py build/room_remote.json --grid
 ```
 
-Regenerating the model starts this remote search without a hint. To reuse a
-previous route instead, submit its solved JSON: ORCAS validates the embedded
-schedule before using it as guidance. A hint does not make its moves mandatory
-or carry an old optimality claim into the new run.
+The budget stops gracefully with the best answer found. Omit `--time-limit 60`
+to keep searching. To provide a hint, submit a previously solved JSON instead;
+its route can change and its old optimality claim does not carry into the new run.
+
+## How ORCAS models the room
+
+Wayfinder creates ordinary events and resources: each one-tick move transfers
+occupancy between orthogonally adjacent cells. Every accessible cell requires
+at least one entry, including the dock on return. Final occupancy must be at
+the dock. No diagonal move or move through furniture is available.
+
+Each move costs one utility point; cells award no utility. Maximizing utility
+therefore minimizes movement while full coverage remains mandatory. Both models
+allow 40 ticks, with free waiting between moves. The solver need not use all 40
+moves or clean a cell again for credit.

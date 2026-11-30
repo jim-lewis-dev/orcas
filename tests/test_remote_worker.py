@@ -1235,7 +1235,7 @@ class RemoteWorkerTests(unittest.TestCase):
         if not (root / "bin/orcas").is_file() or not (root / "bin/echo").is_file():
             self.skipTest("Build ORCAS and Echo for the real JSON boundary test")
         original = subprocess.run(
-            [str(root / "bin/echo"), str(root / "docs/drafts/camera_mission_example.echo")],
+            [str(root / "bin/echo"), str(root / "problems/camera_mission/problem_statement.echo")],
             check=True, capture_output=True, text=True, timeout=10,
         ).stdout
         original = re.sub(r'("simulation_duration"\s*:\s*)10\b', r'\g<1>1e1', original)

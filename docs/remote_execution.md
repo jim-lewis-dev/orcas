@@ -19,7 +19,7 @@ install both command names in `~/.local/bin` and save the client's default desti
 
 ```bash
 ./install.py --remote --install-command \
-  --remote-server nats://dibbles.local:4222 --remote-worker orcas-dibbles
+  --remote-server nats://BROKER_HOST:4222 --remote-worker orcas-worker
 ```
 
 For an existing installation that already builds and runs, add or update the remote
@@ -27,7 +27,7 @@ dependencies and commands without rebuilding native dependencies:
 
 ```bash
 ./install.py --remote-only --install-command \
-  --remote-server nats://dibbles.local:4222 --remote-worker orcas-dibbles
+  --remote-server nats://BROKER_HOST:4222 --remote-worker orcas-worker
 ```
 
 The installer reports if `~/.local/bin` is not on PATH; it does not edit shell
@@ -35,27 +35,29 @@ profiles. The project-local remote command is `.venv/bin/orcas-remote`.
 Change or inspect the saved defaults at any time:
 
 ```bash
-orcas-remote config --server nats://dibbles.local:4222 --worker orcas-dibbles
+orcas-remote config --server nats://BROKER_HOST:4222 --worker orcas-worker
 orcas-remote config
 ```
+
+Replace `BROKER_HOST` with the hostname of your NATS broker.
 
 Settings are per user, in `$XDG_CONFIG_HOME/orcas/remote.json` or
 `~/.config/orcas/remote.json`. An explicit `--server` or `--worker` wins over
 `ORCAS_NATS_SERVER` or `ORCAS_WORKER`, which win over saved settings. Without
-any setting, the defaults are `nats://127.0.0.1:4222` and `orcas-dibbles`.
+any setting, the defaults are `nats://127.0.0.1:4222` and `orcas-worker`.
 `127.0.0.1` always refers to the computer running that command.
 
-On Dibbles, start the worker and keep its terminal open:
+On a solving computer, start the worker and keep its terminal open:
 
 ```bash
-orcas-remote worker --name orcas-dibbles --server nats://127.0.0.1:4222
+orcas-remote worker --name orcas-worker --server nats://BROKER_HOST:4222
 ```
 
 Wait for its ready message. On another solver computer, use a different name
 and a broker address that computer can reach:
 
 ```bash
-orcas-remote worker --name orcas-second --server nats://dibbles.local:4222
+orcas-remote worker --name orcas-second --server nats://BROKER_HOST:4222
 ```
 
 A worker's `--name` is its registration identity. The client's saved worker
@@ -75,19 +77,19 @@ different computers.
 
 ## Run and inspect a job
 
-On Custard, with the defaults saved above:
+On the client, with the defaults saved above:
 
 ```bash
-orcas-remote run docs/drafts/camera_mission_example.echo --uniqueness
+orcas-remote run problems/camera_mission/problem_statement.echo --uniqueness
 ```
 
 The client compiles Echo locally, submits the model and stays attached. It prints
-the accepted name, such as `camera_mission_example-00001`, and the absolute
+the accepted name, such as `problem_statement-00001`, and the absolute
 output path. This example reaches optimal utility **26** and finds multiple
 optimal schedules. View its saved JSON with Sonar:
 
 ```bash
-.venv/bin/python sonar.py camera_mission_example-00001.result.json
+.venv/bin/python sonar.py problem_statement-00001.result.json
 ```
 
 By default, output is saved **on the client, in the directory where the command
@@ -99,7 +101,7 @@ exports. The authored input is unchanged unless you explicitly choose it as
 output.
 
 Only `run` creates a new job. Short numbers, padded numbers and exact full names
-all select an existing job: `5`, `00005` and `roomba_furniture_rewards_hint-00005`.
+all select an existing job: `5`, `00005` and `roomba_furniture-00005`.
 Numbers belong to the selected worker, so include `--worker NAME` when needed.
 
 | Command | Behavior |
@@ -136,7 +138,7 @@ orcas-remote resume 4
 Use numbers from your own queue. To send a separate job to the second computer:
 
 ```bash
-orcas-remote run docs/drafts/camera_mission_example.echo --worker orcas-second
+orcas-remote run problems/camera_mission/problem_statement.echo --worker orcas-second
 ```
 
 Each worker runs one solver process at a time; that process can use multiple
@@ -224,7 +226,12 @@ active elapsed seconds, not CPU seconds summed across solver threads.
 Pausing keeps the process and its internal search state in RAM. It does not
 free that memory. Queued jobs have no solver process until first selected.
 `workers` reports available system memory and current queue/load information;
-these are observations, not predicted solve speed or completion time. A worker
+these are observations, not predicted solve speed or completion time.
+**LOAD 1M** is the whole host's one-minute load average, not a percentage:
+it includes runnable tasks and tasks in uninterruptible waits, often disk I/O.
+For CPU-bound work, compare it with the logical CPU count. A load of 1 on a
+16-CPU host is light; around 16 suggests those CPUs are busy. Memory availability
+and CPU differences matter too; load alone does not rank solver speed. A worker
 missing from discovery did not reply within that discovery window; it is not
 proof that the machine has crashed.
 
@@ -334,6 +341,6 @@ With remote dependencies and a `nats-server` executable available:
 REQUIRE_NATS_SERVER=1 .venv/bin/python -m unittest discover -s tests -p 'test_remote*.py' -v
 ```
 
-The tests start isolated loopback brokers and do not contact Dibbles. Set
+The tests start isolated loopback brokers; they do not contact your configured workers. Set
 `NATS_SERVER_BIN` if the executable is not on PATH. Without the required flag,
 normal project tests skip broker integration if prerequisites are unavailable.

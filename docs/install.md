@@ -7,11 +7,13 @@ such as `~/projects/orcas`.
 
 ## Install from source
 
-From a complete ORCAS checkout, run:
+From a complete ORCAS checkout, install and add the command with:
 
 ```bash
-./install.py
+./install.py --install-command
 ```
+
+Omit `--install-command` to use `bin/orcas` directly from the project directory.
 
 Run it as your normal user. The installer uses `sudo` when Ubuntu system
 packages are missing, or to enable boot startup when you explicitly request a
@@ -36,7 +38,7 @@ When the GitHub repository is published, obtain the checkout with:
 mkdir -p "$HOME/projects" &&
 git clone https://github.com/jim-lewis-dev/orcas.git "$HOME/projects/orcas" &&
 cd "$HOME/projects/orcas" &&
-./install.py
+./install.py --install-command
 ```
 
 Git and Python 3 must already be available for this block. The clone destination
@@ -131,7 +133,7 @@ noninteractive runs and CI do not prompt; use the explicit options below.
 Save the client's broker address and default worker once:
 
 ```bash
-.venv/bin/orcas-remote config --server nats://BROKER_HOST:4222 --worker orcas-dibbles
+.venv/bin/orcas-remote config --server nats://BROKER_HOST:4222 --worker orcas-worker
 ```
 
 Replace `BROKER_HOST` with the broker's reachable address. Later commands can
@@ -148,7 +150,7 @@ the launcher and command links, and save defaults without repeating the native b
 
 ```bash
 ./install.py --remote-only --install-command \
-  --remote-server nats://BROKER_HOST:4222 --remote-worker orcas-dibbles
+  --remote-server nats://BROKER_HOST:4222 --remote-worker orcas-worker
 ```
 
 `--remote-server` and `--remote-worker` require `--remote` or `--remote-only`.
@@ -167,7 +169,7 @@ Manual startup remains available. To run a worker now and automatically after
 reboot and logout, use a normal login session on a systemd host:
 
 ```bash
-./install.py --remote-only --worker-service orcas-dibbles \
+./install.py --remote-only --worker-service orcas-worker \
   --remote-server nats://BROKER_HOST:4222
 ```
 
@@ -176,7 +178,7 @@ runs as your normal user and uses absolute paths into this project. Keep that
 directory, its virtual environment and its native dependencies in place.
 Project paths must not contain spaces, quotes or backslashes.
 
-The service name is `orcas-worker-orcas-dibbles.service`. Choose a unique worker
+The service name is `orcas-worker-orcas-worker.service`. Choose a unique worker
 registration name for each machine; it is separate from `--remote-worker`, which
 selects a client's default target. The installer pins the resolved broker in the
 unit: an explicit `--remote-server` wins over `ORCAS_NATS_SERVER`, saved settings,
@@ -198,7 +200,7 @@ create a file outside the project, owned by you with mode `600`, and explicitly
 pass its path:
 
 ```bash
-./install.py --remote-only --worker-service orcas-dibbles \
+./install.py --remote-only --worker-service orcas-worker \
   --remote-server nats://BROKER_HOST:4222 \
   --worker-service-env-file "$HOME/.config/orcas/worker.env"
 ```
@@ -214,8 +216,8 @@ the installing shell, service setup refuses to guess a boot configuration.
 Check the service and its worker connection:
 
 ```bash
-systemctl --user status orcas-worker-orcas-dibbles.service
-journalctl --user -u orcas-worker-orcas-dibbles.service -n 30 --no-pager
+systemctl --user status orcas-worker-orcas-worker.service
+journalctl --user -u orcas-worker-orcas-worker.service -n 30 --no-pager
 .venv/bin/orcas-remote workers --server nats://BROKER_HOST:4222
 ```
 
@@ -236,14 +238,14 @@ loses them; automatic startup begins with a new queue.
 To stop and disable the service:
 
 ```bash
-systemctl --user disable --now orcas-worker-orcas-dibbles.service
+systemctl --user disable --now orcas-worker-orcas-worker.service
 ```
 
 Keep using manual startup after disabling it, or remove the unit file and run
 `systemctl --user daemon-reload` before removing the project. Disable lingering
 with `loginctl disable-linger "$USER"` only if you no longer need any user
-services to run without login. Logout and reboot acceptance still need checking
-on the destination machine; automated tests mock service-management commands.
+services to run without login. After enabling startup, reboot and check discovery
+from another computer before logging into the worker host.
 When moving the project, disable its old service and remove the old unit before
 creating the service from the new location. A unit owned by another installation
 is never replaced automatically, even when stopped.
@@ -265,9 +267,9 @@ The solved demonstration is `build/demo/washer.json`. On a desktop, view it with
 Compile and solve a different model:
 
 ```bash
-bin/echo problems/wave/model.echo -o build/demo/wave.json
-bin/orcas build/demo/wave.json --time-limit 15
-.venv/bin/python sonar.py build/demo/wave.json
+bin/echo problems/camera_mission/problem_statement.echo -o build/demo/camera.json
+bin/orcas build/demo/camera.json --uniqueness
+.venv/bin/python sonar.py build/demo/camera.json
 ```
 
 ORCAS writes its checked solution into the input JSON. Keep authored models in
@@ -277,8 +279,10 @@ Compiling Echo first keeps the original text unchanged.
 Preview or run an experiment study:
 
 ```bash
-.venv/bin/python wave.py problems/wave/model.echo problems/wave/study.json --preview
-.venv/bin/python wave.py problems/wave/model.echo problems/wave/study.json -o build/demo/study.json
+.venv/bin/python wave.py problems/camera_mission/problem_statement.echo \
+  problems/camera_mission/battery_study.json --preview
+.venv/bin/python wave.py problems/camera_mission/problem_statement.echo \
+  problems/camera_mission/battery_study.json -o build/demo/study.json
 ```
 
 On a server without a graphical session, solving, WAVE and tests work normally;
@@ -325,7 +329,7 @@ mkdir -p "$HOME/projects" &&
 test ! -e "$HOME/projects/orcas" &&
 tar -xzf "$HOME/Downloads/ORCAS-source.tar.gz" -C "$HOME/projects" &&
 cd "$HOME/projects/orcas" &&
-./install.py
+./install.py --install-command
 ```
 
 The archive contains an `orcas/` directory and preserves executable permissions.
@@ -341,66 +345,6 @@ installation. Do not delete an existing tree until its wanted files are safe.
 A source-archive installation has no Git history. To move to a clone later,
 keep authored models and wanted results, clone into a new directory, and copy
 those files across. The same installer works in either installation.
-
-## Maintainer updates and source exports
-
-The maintainer's local `update.py` and `export.py` helpers support the existing
-ZIP workflow. They and their two tests are excluded from the public repository;
-they are not required to build or run ORCAS from a Git checkout.
-
-| File | Purpose |
-|---|---|
-| `ORCAS-source.tar.gz` | Complete source for installation on another computer |
-| `ORCAS.zip` | Changed files for an existing Git checkout; not a complete installation |
-| `ORCAS-snapshot.zip` | Source and Git/environment context for review |
-
-To apply an update saved as `~/Downloads/ORCAS.zip`, run from the main checkout:
-
-```bash
-python3 update.py
-```
-
-The updater applies the package, runs `make -j2 test` using `.venv/bin/python`
-when available, commits changed versioned project files, and removes the ZIP
-after the checks and any required commit succeed. The four known maintenance
-files can be updated while ignored and untracked without being added to Git;
-an update affecting only those local files needs no commit. Already tracked
-helpers stay tracked until the explicit publication preparation step. The
-updater refuses existing tracked changes and other conflicting untracked
-destinations; unrelated untracked files are preserved.
-If checks fail, the applied changes and ZIP remain, and no update commit is
-made. Inspect `git status` and finish or undo those changes before retrying.
-See `python3 update.py --help` for an explicit archive path or destination.
-
-Create the installation archive from the main checkout:
-
-```bash
-python3 export.py --source
-```
-
-This writes `ORCAS-source.tar.gz` in the project directory. It exports current
-contents of tracked source files, including local edits and newly staged files.
-Add intended new source files and stage deletions before exporting. The four
-known local maintenance files (`update.py`, `export.py`, `tests/test_update.py`
-and `tests/test_export.py`) are also included when present, even if untracked.
-Other untracked files are omitted. The exporter itself does not stage or commit.
-It preserves executable permissions and excludes Git history, generated results,
-builds, environments, other archives and the downloaded OR-Tools tree. A missing
-tracked file, included symlink, submodule or unresolved conflict stops the
-export; an unsuccessful export preserves any previous archive.
-
-To prepare an independent review snapshot, run:
-
-```bash
-python3 export.py
-```
-
-The snapshot includes uncommitted project work and `project-state.json` with
-Git/environment context, while excluding generated builds and dependencies.
-Both export types exclude `.creds`, `.env`, and `.env.*` credential files;
-`.env.example` remains included. Snapshot Git diffs also omit credential
-contents, including when those files are tracked.
-For custom output paths, use `python3 export.py --help`.
 
 ## Installation choices and recovery
 
@@ -423,7 +367,7 @@ measurement of peak compiler memory use.
 | `--worker-service-env-file PATH` | Reference a protected boot authentication file with `--worker-service` |
 
 Compile parallelism does not change solver thread settings. The Ubuntu package
-list is `build-essential git cmake pkg-config patch python3-venv python3-tk
+list is `build-essential git cmake pkg-config patch bash-completion python3-venv python3-tk
 ca-certificates`. Other Linux distributions need equivalent tools; their package
 managers are not automated.
 
