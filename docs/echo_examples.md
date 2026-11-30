@@ -49,13 +49,12 @@ such as synchronized finishes, final resource bounds, and required starts.
 
 ## A longer satellite schedule
 
-![A feasible satellite schedule with four downlinks over 500 ticks.](images/large_satellite_schedule.png)
+![An optimal satellite schedule: four observations and four downlinks over 500 ticks, earning utility 400.](images/large_satellite_schedule.png)
 
-The pictured archived schedule earns **400**, revalidated by ORCAS against the
-current model; it is feasible, without a solver proof of optimality. A separate
-remote run reached **300** with upper bound **400** after about 452 active seconds.
-The [larger satellite walkthrough](../problems/capture_data/README.md) provides
-the unchanged model and commands. This optional example adds observation windows,
-charging, storage and reaction-wheel management; it can take longer to solve.
+Four observations and four downlinks earn **optimal utility 400**. This larger
+mission coordinates observation windows, charging, processing, storage and
+reaction-wheel management. The [walkthrough](../problems/capture_data/README.md)
+includes the saved optimal result to open in Sonar immediately, plus commands to
+solve the unchanged model yourself.
 
 The [Echo language reference](echo_design.txt) documents the authoring syntax.

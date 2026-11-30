@@ -62,6 +62,10 @@ The camera mission earns **26** in more than one way. `--uniqueness` finds an
 alternative optimum, and Sonar shows both schedules. The
 [camera walkthrough](problems/camera_mission/README.md) explains why 26 is best.
 
+For a longer mission, the [500-tick satellite example](problems/capture_data/README.md)
+coordinates four observations and downlinks for **optimal utility 400**. Its saved
+result opens directly in Sonar.
+
 ## Describe a model
 
 Echo is ORCAS's readable input language. This model can afford two captures,

@@ -5,13 +5,27 @@ processing, storage and reaction-wheel momentum. Charging, pointing, cooling
 and transmission compete for time and resources. This is an optional larger
 model after the [compact camera mission](../camera_mission/README.md).
 
-![A feasible satellite schedule with four downlinks across 500 ticks.](../../docs/images/large_satellite_schedule.png)
+![An optimal satellite schedule: four observations and four downlinks across 500 ticks, earning utility 400.](../../docs/images/large_satellite_schedule.png)
 
-The pictured archived schedule earns **400** from four downlinks. ORCAS has
-revalidated it against the current model; it is a feasible schedule, not a solver
-proof of optimality or a claim that a fresh search finds it quickly.
-A separate remote run reached **300**, with upper bound **400**, after about
-452 active seconds. Results and bounds vary with the run.
+Four observations, four downlinks, **optimal utility 400**. Pointing and cooling
+finish together before each capture; processing and storage prepare the data for
+transmission. Charging and reaction-wheel desaturation keep the mission within
+its resource limits. The last downlink finishes at tick 500.
+
+The [saved result](optimal_result.json) records both utility and upper bound
+**400**. A remote CP-SAT run improved a previously saved 300-point schedule and
+proved optimality in **342.3 active seconds**. That is a measured run with a
+supplied hint; a fresh search can take a different amount of time.
+
+## View the result
+
+Open the pictured schedule immediately, without running a solve:
+
+```bash
+.venv/bin/python sonar.py problems/capture_data/optimal_result.json --events
+```
+
+Omit `--events` to inspect resource levels and accumulated utility too.
 
 ## Run it
 
@@ -30,7 +44,7 @@ bin/echo problems/capture_data/problem_statement.echo -o build/large_satellite.j
 bin/orcas build/large_satellite.json --time-limit 600
 ```
 
-The budget stops gracefully with the best validated answer found. A short run
-can end before finding a useful schedule; this model is included for exploration,
-not as the installation demonstration. The authored observation and downlink
-windows are unchanged.
+These commands start from the authored model without a supplied solution.
+The budget stops gracefully with the best validated answer found; it does not
+guarantee a proof within 600 seconds. This optional model is for exploration;
+the washer remains the quick installation demonstration.
