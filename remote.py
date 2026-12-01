@@ -213,7 +213,16 @@ def run_worker(args):
         previous[sig] = signal.signal(sig, lambda signum, frame: stopping.set())
     try:
         with connection(args, incoming) as (messenger, transport):
-            worker = SolveWorker(args.executable, max_jobs=args.max_jobs, max_payload=transport.max_payload)
+            from cooperative_worker import CooperativeWorker
+
+            base = SolveWorker(args.executable, max_jobs=args.max_jobs, max_payload=transport.max_payload)
+
+            def peer_call(name, payload):
+                if name == messenger.name:
+                    return base.handle(payload)
+                return decode(messenger.request(name, encode(payload), timeout=args.request_timeout))
+
+            worker = CooperativeWorker(base, messenger.name, peer_call)
             print(f"{messenger.name} ready; priority queue, one running solve.", flush=True)
             while not stopping.is_set():
                 try:
@@ -632,12 +641,16 @@ class Progress:
         self.search = (None, None)
         self.budget = None
         self.expired = False
+        self.workers = None
 
     def show(self, reply):
         job = reply["job"]
         if self.name is None:
             self.name = job["name"]
             print(f"Job: {self.name}", flush=True)
+        if job.get("workers") and job["workers"] != self.workers:
+            self.workers = list(job["workers"])
+            print("Cooperative workers: " + ", ".join(self.workers), flush=True)
         label = state_label(job)
         if label != self.state:
             print("State: " + styled(label, state_color(job)), flush=True)
@@ -693,6 +706,15 @@ def show_job(reply, details=False):
         print(f"Number: {job['number']:05d}")
         print(f"Priority: {job['priority']}")
         print(f"Backend: {job['backend']}")
+        if job.get("workers"):
+            print("Workers: " + ", ".join(job["workers"]))
+            if job.get("timing_estimated"):
+                print("Active time: estimated from participant activity")
+            shared = job.get("cooperative", {})
+            if isinstance(shared, dict):
+                counts = [f"{key}: {shared[key]}" for key in ("pending", "running", "completed") if key in shared]
+                if counts:
+                    print("Search regions: " + "; ".join(counts))
         if job["held"]:
             print("Hold: manual; use resume to make this job eligible again")
         elif job["state"] == "paused":
@@ -1180,6 +1202,13 @@ def run_client(args):
                         display.show(reply["jobs"])
                         time.sleep(1.0)
             if args.command == "run":
+                selected_workers = getattr(args, "workers", None)
+                if selected_workers:
+                    if ready.get("cooperative") is not True:
+                        raise RemoteError("This coordinator does not support cooperative search; update its worker first.")
+                    if args.uniqueness:
+                        raise RemoteError("Cooperative uniqueness is not implemented in this experimental branch. "
+                                          "Run a separate uniqueness check on the saved result.")
                 job_id = uuid.uuid4().hex
                 settings = {"backend": args.backend, "time_limit": args.time_limit}
                 if args.threads is not None:
@@ -1191,6 +1220,9 @@ def run_client(args):
                 payload = {"op": "submit", "instance": instance, "job_id": job_id,
                            "filename": args.input.name, "problem_json": problem,
                            "settings": settings, "priority": args.priority}
+                if selected_workers:
+                    payload["workers"] = selected_workers
+                    payload["cooperative_strategy"] = args.cooperative_strategy
                 pending_submission = True
                 try:
                     accepted = request(messenger, args, payload)
@@ -1284,6 +1316,16 @@ def positive_integer(value):
     return number
 
 
+def worker_names(value):
+    try:
+        names = [checked_worker(name.strip()) for name in value.split(",")]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+    if len(names) < 2 or len(names) != len(set(names)):
+        raise argparse.ArgumentTypeError("provide at least two distinct worker names, separated by commas")
+    return names
+
+
 def parser():
     result = argparse.ArgumentParser(prog="orcas-remote", description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
@@ -1326,6 +1368,10 @@ def parser():
             part.add_argument("--live", action="store_true", help="keep discovering and observing workers until Ctrl-C")
         if command == "run":
             part.add_argument("input", type=Path, help="problem JSON or Echo source")
+            part.add_argument("--workers", type=worker_names, metavar="NAME,NAME",
+                              help="experimental cooperative search on these workers; --worker selects its coordinator")
+            part.add_argument("--cooperative-strategy", choices=("partition", "neighborhood"), default="partition",
+                              help="experimental shared-search strategy with --workers (default: partition)")
             part.add_argument("--backend", choices=("cp_sat", "cbc", "highs", "glpk", "scip"), default="cp_sat")
             part.add_argument("--priority", type=nonnegative, default=0,
                               help="higher values run first; equal priorities use submission order")

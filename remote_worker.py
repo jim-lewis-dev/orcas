@@ -32,6 +32,7 @@ LOG_LIMIT = 8192
 PRIMARY_POLL_SECONDS = 0.1
 INT_MAX = 2147483647
 COPY_RETENTION_SECONDS = 120
+COOPERATIVE_LEASE_SECONDS = 30
 
 
 def _worker_lock_key(server, name):
@@ -135,6 +136,9 @@ class _Job:
     best_bound: int | float | None = None
     uniqueness: str | None = None
     message: str | None = None
+    cooperative_task: dict | None = None
+    task_result: dict | None = None
+    cooperative_last_seen: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -204,6 +208,38 @@ def _filename(value):
     except UnicodeError:
         raise _RequestError("invalid_request", "filename must be valid UTF-8 text") from None
     return value
+
+
+def _cooperative_task(value, max_payload):
+    """Validate the private partition request before it enters the queue."""
+    allowed = {"version", "task_id", "bounds", "cutoff", "settings", "hint_values", "stop_file"}
+    if (not isinstance(value, dict) or set(value) - allowed
+            or type(value.get("version")) is not int or value["version"] != 1):
+        raise _RequestError("invalid_request", "Invalid cooperative task version or fields")
+    task_id = value.get("task_id")
+    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", task_id):
+        raise _RequestError("invalid_request", "Invalid cooperative task identity")
+    bounds = value.get("bounds")
+    if not isinstance(bounds, list) or any(
+            not isinstance(bound, list) or len(bound) != 3
+            or any(type(number) is not int for number in bound)
+            or bound[0] < 0 or bound[1] > bound[2] for bound in bounds):
+        raise _RequestError("invalid_request", "Cooperative bounds must contain variable/lower/upper triples")
+    cutoff = value.get("cutoff")
+    if cutoff is not None and type(cutoff) is not int:
+        raise _RequestError("invalid_request", "Cooperative cutoff must be an integer")
+    hint = value.get("hint_values")
+    if hint is not None and (not isinstance(hint, list) or any(type(item) is not int for item in hint)):
+        raise _RequestError("invalid_request", "Cooperative hint must contain integers")
+    settings = _settings(value.get("settings", {}))
+    if settings.get("uniqueness"):
+        raise _RequestError("invalid_request", "Cooperative tasks cannot run a local uniqueness check")
+    copied = {**value, "settings": settings}
+    copied.pop("stop_file", None)  # The worker owns its private process-control path.
+    encoded = json.dumps(copied, allow_nan=False).encode("utf-8")
+    if max_payload is not None and len(encoded) > max_payload:
+        raise _RequestError("document_too_large", "Cooperative task exceeds the broker payload limit")
+    return json.loads(encoded)
 
 
 def parse_problem_json(text):
@@ -389,6 +425,11 @@ class SolveWorker:
             "phase": job.phase,
             "primary_available": job.primary is not None or job.result is not None,
         }
+        if job.cooperative_task is not None:
+            result["cooperative_task"] = True
+            result["task_id"] = job.cooperative_task["task_id"]
+            if job.task_result is not None:
+                result["task_status"] = job.task_result["status"]
         if job.keep_best_requested:
             result["keep_best_requested"] = True
         if job.stop_reason is not None:
@@ -434,7 +475,7 @@ class SolveWorker:
                     raise _RequestError("invalid_request", "Unknown operation")
                 fields = {"op"} if op == "ping" else {"op", "instance"}
                 if op == "submit":
-                    fields |= {"job_id", "problem_json", "settings", "priority", "filename"}
+                    fields |= {"job_id", "problem_json", "settings", "priority", "filename", "cooperative_task"}
                 elif op == "ack":
                     fields.add("job_id")
                 elif op == "snapshot":
@@ -452,6 +493,7 @@ class SolveWorker:
                             counts["held" if job.held and job.state != "running" else job.state] += 1
                     return self._reply(active_job=self._active, retained_jobs=len(self._jobs),
                                        max_jobs=self.max_jobs, keep_best=True, snapshot=True,
+                                       cooperative=True,
                                        hardware=_hardware(), job_counts=counts, backend_options=sorted(BACKENDS),
                                        observed_backend_versions=dict(self._observed_versions))
                 if request.get("instance") != self.instance:
@@ -498,7 +540,9 @@ class SolveWorker:
                         self._finish(job)
                 self._condition.notify()
                 reply = self._reply(job=self._snapshot(job))
-                if op == "result" and job.state == "succeeded":
+                if op == "result" and job.task_result is not None:
+                    reply["cooperative_result"] = job.task_result
+                elif op == "result" and job.state == "succeeded":
                     reply["problem_json"] = job.result
                     reply["result_kind"] = "final"
                 elif op == "result" and job.primary is not None:
@@ -535,6 +579,8 @@ class SolveWorker:
                 job = next((job for job in self._jobs.values() if job.name == selector), None)
         if job is None:
             raise _RequestError("unknown_job", "Job is unknown or its final outcome was already delivered; use list")
+        if job.cooperative_task is not None:
+            job.cooperative_last_seen = time.monotonic()
         return job
 
     def _remember_delivery(self, job):
@@ -658,13 +704,21 @@ class SolveWorker:
             raise _RequestError("document_too_large", f"Problem is {len(encoded)} bytes; "
                                 f"the broker payload limit is {self.max_payload} bytes")
         settings = _settings(request.get("settings", {}))
+        cooperative_task = None
+        if "cooperative_task" in request:
+            cooperative_task = _cooperative_task(request["cooperative_task"], self.max_payload)
+            if settings != cooperative_task["settings"]:
+                raise _RequestError("invalid_request", "Cooperative task and worker settings must match")
         priority = _priority(request.get("priority", 0))
         fingerprint = hashlib.sha256(encoded + b"\0" + json.dumps(
-            {"settings": settings, "priority": priority, "filename": filename}, sort_keys=True).encode()).hexdigest()
+            {"settings": settings, "priority": priority, "filename": filename,
+             "cooperative_task": cooperative_task}, sort_keys=True).encode()).hexdigest()
         previous = self._jobs.get(job_id)
         if previous is not None:
             if previous.fingerprint != fingerprint:
                 raise _RequestError("conflict", "This job_id already identifies a different submission")
+            if previous.cooperative_task is not None:
+                previous.cooperative_last_seen = time.monotonic()
             return self._reply(job=self._snapshot(previous))
         self._expire_deliveries(time.monotonic())
         if job_id in self._delivered:
@@ -674,6 +728,7 @@ class SolveWorker:
         self._sequence += 1
         name = f"{Path(filename).stem or filename}-{self._sequence:05d}"
         job = _Job(job_id, fingerprint, settings, original, priority, self._sequence, filename, name)
+        job.cooperative_task = cooperative_task
         self._jobs[job_id] = job
         self._condition.notify()
         return self._reply(job=self._snapshot(job))
@@ -770,6 +825,14 @@ class SolveWorker:
             if job.settings["backend"] == "cp_sat":
                 argv += ["--progress-file", "progress.json",
                          "--incumbent-file", "incumbent.json"]
+            if job.cooperative_task is not None:
+                task_path = Path(job.folder.name) / "task.json"
+                native_task = {**job.cooperative_task,
+                               "settings": {**job.settings, "time_limit": 0},
+                               "stop_file": str(Path(job.folder.name) / "stop")}
+                task_path.write_text(json.dumps(native_task, allow_nan=False), encoding="utf-8")
+                argv = [str(self.executable), "--cooperative-task", str(job.model),
+                        str(task_path), str(Path(job.folder.name) / "task_result.json")]
             job.process = subprocess.Popen(
                 [sys.executable, "-I", str(Path(__file__).resolve()), "--run-child", str(os.getpid()), *argv],
                 cwd=job.folder.name, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -801,7 +864,7 @@ class SolveWorker:
         return data.decode("utf-8")
 
     def _capture_primary(self, job):
-        if (job.primary is not None or not job.settings.get("uniqueness")
+        if (job.cooperative_task is not None or job.primary is not None or not job.settings.get("uniqueness")
                 or job.model is None or job.original_identity is None):
             return
         try:
@@ -823,6 +886,44 @@ class SolveWorker:
         job.outcome, job.objective, job.uniqueness, job.best_bound = outcome, objective, uniqueness, bound
         job.phase = "uniqueness"
 
+    def _cooperative_output(self, job):
+        path = Path(job.folder.name) / "task_result.json"
+        with path.open("rb") as stream:
+            data = stream.read(-1 if self.max_payload is None else self.max_payload + 1)
+        if self.max_payload is not None and len(data) > self.max_payload:
+            raise ValueError("Cooperative result exceeds the broker payload limit")
+        result = json.loads(data)
+        allowed = {"version", "task_id", "status", "objective", "upper_bound", "values", "problem_json", "message"}
+        if (not isinstance(result, dict) or set(result) - allowed
+                or type(result.get("version")) is not int or result["version"] != 1
+                or result.get("task_id") != job.cooperative_task["task_id"]
+                or result.get("status") not in {"optimal", "feasible", "infeasible", "unknown"}):
+            raise ValueError("Cooperative result has an invalid identity, version or status")
+        objective, upper = result.get("objective"), result.get("upper_bound")
+        values, saved = result.get("values"), result.get("problem_json")
+        if objective is not None and (type(objective) is not int or not -(1 << 63) <= objective < (1 << 63)):
+            raise ValueError("Cooperative result has an invalid objective")
+        if upper is not None and (type(upper) not in {int, float}
+                                   or not -sys.float_info.max <= upper <= sys.float_info.max
+                                   or objective is not None and upper < objective):
+            raise ValueError("Cooperative result has an invalid upper bound")
+        if values is not None and (not isinstance(values, list) or any(type(value) is not int for value in values)):
+            raise ValueError("Cooperative result has invalid variable values")
+        if result.get("message") is not None and not isinstance(result["message"], str):
+            raise ValueError("Cooperative result has an invalid message")
+        if result["status"] in {"optimal", "feasible"}:
+            if not isinstance(saved, str) or objective is None or values is None:
+                raise ValueError("Cooperative candidate is incomplete")
+            outcome, checked_objective, uniqueness, _ = _checked_output(
+                job.original, saved, observed_versions=self._observed_versions)
+            if outcome != "feasible" or checked_objective != objective or uniqueness not in {None, "not_checked"}:
+                raise ValueError("Cooperative candidate makes an invalid global claim")
+            if result["status"] == "optimal" and upper != objective:
+                raise ValueError("Cooperative local optimum has inconsistent bounds")
+        elif any(value is not None for value in (objective, values, saved)):
+            raise ValueError("Cooperative result unexpectedly contains a candidate")
+        return result
+
     def _finish(self, job, error=None):
         cancelled = job.state == "cancelling"
         self._deactivate(job)
@@ -837,7 +938,17 @@ class SolveWorker:
             try:
                 if error is not None:
                     raise RuntimeError(error)
-                if job.exit_code != 0:
+                if job.cooperative_task is not None:
+                    if job.exit_code != 0:
+                        raise ValueError("ORCAS cooperative task did not complete successfully")
+                    job.task_result = self._cooperative_output(job)
+                    saved = job.task_result.get("problem_json")
+                    outcome = "feasible" if saved is not None else job.task_result["status"]
+                    objective = job.task_result.get("objective")
+                    bound = job.task_result.get("upper_bound")
+                    if saved is None:
+                        error = "Partition completed without a feasible candidate; see cooperative_result"
+                elif job.exit_code != 0:
                     match = re.search(r"^Status:\s*(optimal|feasible|infeasible|unbounded|unknown|invalid_model|error)\s*$",
                                       job.stderr, re.MULTILINE)
                     outcome = match.group(1) if match else "error"
@@ -854,6 +965,7 @@ class SolveWorker:
                         job.original, saved, job.settings.get("uniqueness", False), self._observed_versions)
             except Exception as failure:
                 saved, outcome, error = None, "error", str(failure)
+                job.task_result = None
         job.state = "cancelled" if cancelled else ("succeeded" if saved is not None and error is None else "failed")
         job.phase = None
         job.result = saved if job.state == "succeeded" else None
@@ -886,6 +998,17 @@ class SolveWorker:
             self._expire_deliveries(now)
             self._next_receipt_cleanup = now + 1
         for job in self._jobs.values():
+            if (job.cooperative_task is not None and job.state not in TERMINAL | {"cancelling"}
+                    and not job.keep_best_requested
+                    and now - job.cooperative_last_seen >= COOPERATIVE_LEASE_SECONDS):
+                # An absent coordinator must not leave a paused process in RAM
+                # forever. Existing graceful finalization preserves any answer;
+                # unstarted work can be cancelled without launching a process.
+                if job.process is None:
+                    job.state = "cancelling"
+                    self._finish(job)
+                else:
+                    self._request_keep_best(job)
             if job.process is None:
                 continue
             self._drain(job)

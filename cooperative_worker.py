@@ -1,0 +1,636 @@
+"""Worker-owned coordination of bounded, disjoint cooperative search tasks.
+
+The controller stays on the accepting worker when a client disconnects. Search
+state is session-local, just like ordinary remote jobs. Participants use their
+existing priority queues; no solver or transport work runs on the request thread.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+
+from remote_worker import (TERMINAL, COPY_RETENTION_SECONDS, _RequestError,
+                           _filename, _priority, _settings, _checked_output,
+                           parse_problem_json)
+
+
+class _PeerError(Exception):
+    def __init__(self, reply):
+        self.code = reply.get("error", "worker_error")
+        super().__init__(reply.get("message", self.code))
+
+
+def _exact_json(value):
+    # Preserve decimal requirements while changing only solution metadata.
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(k) + ":" + _exact_json(v) for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(_exact_json(v) for v in value) + "]"
+    return json.dumps(value, allow_nan=False)
+
+
+@dataclass
+class _Group:
+    job_id: str
+    number: int
+    filename: str
+    original: str
+    settings: dict
+    priority: int
+    workers: tuple
+    fingerprint: str
+    strategy: str = "partition"
+    submitted: float = field(default_factory=time.monotonic)
+    state: str = "queued"
+    held: bool = False
+    stopping: bool = False
+    cancelling: bool = False
+    stop_reason: str | None = None
+    message: str | None = None
+    result: str | None = None
+    objective: int | None = None
+    bound: int | float | None = None
+    outcome: str | None = None
+    elapsed: float | None = None
+    active: float = 0.0
+    last_tick: float = field(default_factory=time.monotonic)
+    improvement_active: float | None = None
+    ledger: object | None = None
+    participants: dict = field(default_factory=dict)
+    thread: threading.Thread | None = None
+    plan_process: subprocess.Popen | None = None
+
+    @property
+    def name(self):
+        return f"{Path(self.filename).stem or self.filename}-{self.number:05d}"
+
+
+class CooperativeWorker:
+    """Wrap a SolveWorker with worker-owned cooperative parent jobs.
+
+    ``call(worker, request)`` must be safe from several background threads and
+    return the normal decoded protocol reply. Calls to this worker should route
+    to ``base.handle`` so participant tasks do not recursively create parents.
+    """
+    def __init__(self, base, name, call):
+        self.base, self.name, self.call = base, name, call
+        self.instance = base.instance
+        self._lock = threading.RLock()
+        self._groups = {}
+        self._delivered = {}
+        self._copies = {}
+        self._closed = threading.Event()
+
+    def _reply(self, **fields):
+        return {"ok": True, "instance": self.instance, **fields}
+
+    def _tick(self, group):
+        now = time.monotonic()
+        # A sampled union of participating searches, not their summed CPU time.
+        # A stale running observation conservatively continues consuming budget.
+        running = any(p.get("state") in {"running", "stopping"}
+                      for p in group.participants.values())
+        if group.state not in TERMINAL and running:
+            group.active += max(0.0, now - group.last_tick)
+        group.last_tick = now
+        limit = group.settings.get("time_limit", 0)
+        if limit and group.active >= limit and group.state not in TERMINAL:
+            group.stopping = True
+            group.stop_reason = "time_limit"
+        if group.state not in TERMINAL:
+            if group.cancelling:
+                group.state = "cancelling"
+            elif group.stopping:
+                group.state = "running" if running else "queued"
+            elif group.held:
+                # Do not acknowledge a pause until each active child does.
+                group.state = "running" if running else "paused"
+            elif running:
+                group.state = "running"
+            elif group.ledger is not None and any(p.get("state") == "paused" for p in group.participants.values()):
+                group.state = "paused"
+            else:
+                group.state = "queued"
+
+    def _snapshot(self, group):
+        self._tick(group)
+        terminal = group.state in TERMINAL
+        result = {"job_id": group.job_id, "number": group.number, "name": group.name,
+                  "filename": group.filename, "priority": group.priority, "held": group.held,
+                  "pid": None, "backend": group.settings["backend"],
+                  "settings": dict(group.settings), "state": group.state,
+                  "phase": None if terminal or group.ledger is None else "solving",
+                  "active_seconds": round(group.active, 3),
+                  "elapsed_seconds": round(group.elapsed if terminal else time.monotonic() - group.submitted, 3),
+                  "primary_available": group.result is not None,
+                  "cooperative": group.ledger.snapshot() if group.ledger else {"pending": 0, "running": 0, "completed": 0, "outcome": "planning"}, "workers": list(group.workers),
+                  "timing_estimated": True,
+                  "participants": {name: {k: v for k, v in peer.items()
+                                             if k in {"state", "job_id", "name", "message"}}
+                                   for name, peer in group.participants.items()}}
+        if group.objective is not None:
+            result["best_score"] = group.objective
+            if group.improvement_active is not None:
+                result["seconds_since_improvement"] = max(0.0, round(group.active - group.improvement_active, 3))
+        if group.bound is not None:
+            result["best_bound"] = group.bound
+        if group.stopping:
+            result["keep_best_requested"] = True
+        if group.stop_reason:
+            result["stop_reason"] = group.stop_reason
+        if terminal:
+            result.update(outcome=group.outcome, exit_code=0 if group.state == "succeeded" else 1,
+                          stdout="", stderr="")
+            if group.result is not None:
+                result["objective"] = group.objective
+            if group.message:
+                result["message"] = group.message
+        return result
+
+    def _find(self, request):
+        if "job_id" in request:
+            key = request["job_id"]
+            found = self._groups.get(key)
+            if found is None and request.get("op") in {"status", "result", "snapshot"}:
+                receipt = self._delivered.get(key)
+                if receipt and time.monotonic() - receipt[1] < COPY_RETENTION_SECONDS:
+                    self._delivered[key] = (receipt[0], time.monotonic())
+                    found = receipt[0]
+            return found
+        selector = request.get("job")
+        if not isinstance(selector, str):
+            return None
+        return next((g for g in self._groups.values()
+                     if g.name == selector or selector.isdecimal() and g.number == int(selector)), None)
+
+    def handle(self, request):
+        try:
+            with self._lock:
+                if not isinstance(request, dict):
+                    return self.base.handle(request)
+                op = request.get("op")
+                if op == "ping":
+                    reply = self.base.handle(request)
+                    if reply.get("ok"):
+                        reply["cooperative"] = True
+                        reply["retained_jobs"] += len(self._groups)
+                    return reply
+                if request.get("instance") != self.instance:
+                    return self.base.handle(request)
+                if op == "submit" and "workers" in request:
+                    return self._submit(request)
+                if op == "list":
+                    reply = self.base.handle(request)
+                    if reply.get("ok"):
+                        reply["jobs"].extend(self._snapshot(g) for g in self._groups.values())
+                        reply["jobs"].sort(key=lambda j: (-j["priority"], j["number"]))
+                    return reply
+                group = self._find(request)
+                if group is None:
+                    if op == "submit":
+                        with self.base._condition:
+                            if len(self.base._jobs) + len(self._groups) >= self.base.max_jobs:
+                                # Retries of an existing ordinary job are still valid.
+                                if request.get("job_id") not in self.base._jobs:
+                                    raise _RequestError("capacity", "Worker job capacity reached")
+                    return self.base.handle(request)
+                allowed = {"op", "instance", "job_id", "job"}
+                if op == "priority":
+                    allowed.add("priority")
+                if op == "snapshot":
+                    allowed.add("request_id")
+                if set(request) - allowed:
+                    raise _RequestError("invalid_request", "Request contains unsupported fields")
+                if op == "ack":
+                    if group.state not in TERMINAL:
+                        raise _RequestError("job_running", "Final delivery cannot be acknowledged while work remains")
+                    self._delivered[group.job_id] = (group, time.monotonic())
+                    self._groups.pop(group.job_id, None)
+                    self._expire_receipts()
+                    return self._reply(acknowledged=group.job_id)
+                if op in {"pause", "resume", "priority"}:
+                    if group.state in TERMINAL or group.stopping or group.cancelling:
+                        raise _RequestError("job_finished", "This job is finished or stopping")
+                    if op == "priority":
+                        group.priority = _priority(request.get("priority"))
+                    else:
+                        group.held = op == "pause"
+                elif op == "stop" and group.state not in TERMINAL:
+                    group.stopping = True
+                elif op == "cancel" and group.state not in TERMINAL:
+                    group.cancelling = True
+                elif op not in {"status", "result", "snapshot", "stop", "cancel"}:
+                    raise _RequestError("invalid_request", "Unknown operation")
+                reply = self._reply(job=self._snapshot(group))
+                if op == "result" and group.result is not None:
+                    reply.update(problem_json=group.result, result_kind="final")
+                if op == "snapshot":
+                    token = request.get("request_id")
+                    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", token):
+                        raise _RequestError("invalid_request", "A snapshot requires a request_id")
+                    old = self._copies.get(token)
+                    if old is not None and time.monotonic() - old[2] < COPY_RETENTION_SECONDS:
+                        if old[0] != group.job_id:
+                            raise _RequestError("conflict", "This snapshot token belongs to a different job")
+                        return old[1]
+                    saved = group.result or self._saved(group, optimal=False)
+                    if saved is None:
+                        raise _RequestError("snapshot_unavailable", "No checked cooperative schedule is available yet")
+                    reply.update(request_id=token, snapshot_state="ready", problem_json=saved)
+                    self._copies = {key: value for key, value in self._copies.items() if time.monotonic() - value[2] < COPY_RETENTION_SECONDS}
+                    if len(self._copies) >= max(16, self.base.max_jobs):
+                        raise _RequestError("snapshot_busy", "Too many recent snapshot requests; retry shortly")
+                    self._copies[token] = (group.job_id, reply, time.monotonic())
+                return reply
+        except _RequestError as error:
+            return {"ok": False, "instance": self.instance, "error": error.code, "message": error.message}
+
+    def _expire_receipts(self):
+        now = time.monotonic()
+        self._delivered = {key: value for key, value in self._delivered.items()
+                           if now - value[1] < COPY_RETENTION_SECONDS}
+        while len(self._delivered) > max(16, self.base.max_jobs):
+            del self._delivered[min(self._delivered, key=lambda k: self._delivered[k][1])]
+
+    def _submit(self, request):
+        if self._closed.is_set():
+            raise _RequestError("closed", "The worker is shutting down")
+        allowed = {"op", "instance", "job_id", "problem_json", "settings", "priority", "filename", "workers", "cooperative_strategy"}
+        if set(request) - allowed:
+            raise _RequestError("invalid_request", "Request contains unsupported fields")
+        workers = request.get("workers")
+        if (not isinstance(workers, list) or len(workers) < 2 or len(workers) > 32
+                or any(not isinstance(w, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", w) for w in workers)
+                or len(set(workers)) != len(workers)):
+            raise _RequestError("invalid_request", "Cooperative work requires 2-32 distinct worker names")
+        strategy = request.get("cooperative_strategy", "partition")
+        if strategy not in {"partition", "neighborhood"}:
+            raise _RequestError("invalid_request", "Unknown cooperative strategy")
+        settings = _settings(request.get("settings", {}))
+        if settings.get("uniqueness"):
+            raise _RequestError("invalid_request", "Cooperative uniqueness is not implemented; run uniqueness on the final result separately")
+        original = request.get("problem_json")
+        if not isinstance(original, str):
+            raise _RequestError("invalid_request", "problem_json must contain the original JSON text")
+        if self.base.max_payload is not None and len(original.encode("utf-8")) > self.base.max_payload:
+            raise _RequestError("document_too_large", "Problem exceeds the broker payload limit")
+        filename = _filename(request.get("filename"))
+        priority = _priority(request.get("priority", 0))
+        job_id = request.get("job_id")
+        if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
+            raise _RequestError("invalid_request", "Invalid internal job identity")
+        fingerprint = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+        previous = self._groups.get(job_id)
+        if previous:
+            if previous.fingerprint != fingerprint:
+                raise _RequestError("conflict", "This job_id already identifies a different submission")
+            return self._reply(job=self._snapshot(previous))
+        with self.base._condition:
+            if job_id in self.base._jobs or job_id in self._delivered or job_id in self.base._delivered:
+                raise _RequestError("conflict", "This job identity has already been used")
+            if len(self.base._jobs) + len(self._groups) >= self.base.max_jobs:
+                raise _RequestError("capacity", "Worker job capacity reached")
+            self.base._sequence += 1
+            group = _Group(job_id, self.base._sequence, filename, original, settings,
+                           priority, tuple(workers), fingerprint, strategy)
+            self._groups[job_id] = group
+        group.thread = threading.Thread(target=self._coordinate, args=(group,),
+                                        name=f"orcas-group-{group.number}", daemon=True)
+        group.thread.start()
+        return self._reply(job=self._snapshot(group))
+
+    def _peer(self, worker, request):
+        if worker == self.name and request.get("op") == "submit":
+            with self._lock, self.base._condition:
+                if request.get("job_id") not in self.base._jobs and len(self.base._jobs) + len(self._groups) >= self.base.max_jobs:
+                    raise _PeerError({"error": "capacity", "message": "Worker job capacity reached"})
+                reply = self.call(worker, request)
+        else:
+            reply = self.call(worker, request)
+        if not isinstance(reply, dict) or not reply.get("ok"):
+            raise _PeerError(reply if isinstance(reply, dict) else {"message": "Invalid worker reply"})
+        return reply
+
+    def _coordinate(self, group):
+        try:
+            from cooperative_search import Ledger
+            with tempfile.TemporaryDirectory(prefix="orcas-cooperative-") as directory:
+                source, target = Path(directory) / "problem.json", Path(directory) / "plan.json"
+                source.write_text(group.original, encoding="utf-8")
+                with tempfile.TemporaryFile() as errors:
+                    process = subprocess.Popen([str(self.base.executable), "--cooperative-plan", str(source), str(target)],
+                                               stdout=subprocess.DEVNULL, stderr=errors)
+                    with self._lock:
+                        group.plan_process = process
+                    while process.poll() is None:
+                        if self._closed.wait(0.1) or group.cancelling or group.stopping:
+                            process.terminate()
+                            try:
+                                process.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
+                            break
+                    if group.cancelling or group.stopping or self._closed.is_set():
+                        self._finish(group)
+                        return
+                    if process.returncode:
+                        errors.seek(0)
+                        raise ValueError("Cooperative model planning failed: " + errors.read(4000).decode("utf-8", "replace"))
+                plan = json.loads(target.read_text(encoding="utf-8"))
+            with self._lock:
+                group.plan_process = None
+                group.ledger = Ledger(plan, initial_partitions=max(2, len(group.workers) * 2), strategy=group.strategy)
+                group.participants = {name: {"state": "queued"} for name in group.workers}
+            threads = [threading.Thread(target=self._participant, args=(group, name),
+                                         name=f"orcas-part-{group.number}-{i}", daemon=True)
+                       for i, name in enumerate(group.workers)]
+            for thread in threads:
+                thread.start()
+            while any(thread.is_alive() for thread in threads):
+                with self._lock:
+                    self._tick(group)
+                    self._refresh(group)
+                self._closed.wait(0.1)
+            self._finish(group)
+        except Exception as error:
+            with self._lock:
+                group.message = str(error)
+                group.cancelling = True
+            self._finish(group, failed=True)
+
+    def _refresh(self, group):
+        if group.ledger is None:
+            return
+        objective = group.ledger.objective
+        if objective is not None and (group.objective is None or objective > group.objective):
+            group.objective = objective
+            group.improvement_active = group.active
+        group.bound = group.ledger.upper_bound
+
+    def _participant(self, group, name):
+        session = None
+        child = None
+        task = None
+        command_state = None
+        priority = None
+        completed = 0
+        unavailable_since = None
+        abandoned = []
+        while True:
+            with self._lock:
+                self._tick(group)
+                done = group.cancelling or group.stopping or self._closed.is_set() or group.ledger.finished
+                if done and child is None:
+                    group.participants[name]["state"] = "finished"
+                    return
+            try:
+                if session is None:
+                    hello = self._peer(name, {"op": "ping"})
+                    if hello.get("cooperative") is not True:
+                        raise _PeerError({"error": "unsupported", "message": "Worker does not support cooperative tasks; update all workers"})
+                    session = hello["instance"]
+                if abandoned:
+                    old_session, old_child = abandoned[0]
+                    if old_session != session:
+                        abandoned.pop(0)
+                    else:
+                        try:
+                            self._peer(name, {"op": "cancel", "instance": session, "job_id": old_child})
+                            old = self._peer(name, {"op": "status", "instance": session, "job_id": old_child})
+                            if old["job"]["state"] in TERMINAL:
+                                self._peer(name, {"op": "ack", "instance": session, "job_id": old_child})
+                                abandoned.pop(0)
+                            else:
+                                self._closed.wait(0.2)
+                                continue
+                        except _PeerError as error:
+                            if error.code == "unknown_job":
+                                abandoned.pop(0)
+                            else:
+                                raise
+                if child is None:
+                    with self._lock:
+                        if group.held:
+                            group.participants[name]["state"] = "paused"
+                            task = None
+                        else:
+                            settings = {k: v for k, v in group.settings.items() if k != "uniqueness"}
+                            settings["time_limit"] = 60
+                            task = group.ledger.claim(name, settings=settings)
+                        if task is not None:
+                            child = uuid.uuid4().hex
+                            group.participants[name].update(job_id=child, state="queued")
+                            command_state, priority = None, group.priority
+                    if task is None:
+                        self._closed.wait(0.2)
+                        continue
+                submission = {"op": "submit", "instance": session, "job_id": child,
+                              "filename": f"cooperative-{group.number}-{name}.json",
+                              "problem_json": group.original,
+                              "settings": dict(task["settings"]),
+                              "priority": priority, "cooperative_task": task}
+                # Retrying this exact submission is idempotent after reply loss.
+                peer = group.participants[name]
+                if not peer.get("submitted"):
+                    reply = self._peer(name, submission)
+                    with self._lock:
+                        peer["submitted"] = True
+                        peer["name"] = reply["job"]["name"]
+                with self._lock:
+                    desired = "cancel" if group.cancelling or self._closed.is_set() else (
+                        "stop" if group.stopping or group.ledger.finished else ("pause" if group.held else "resume"))
+                    wanted_priority = group.priority
+                if desired != command_state:
+                    try:
+                        self._peer(name, {"op": desired, "instance": session, "job_id": child})
+                        command_state = desired
+                    except _PeerError as error:
+                        if error.code not in {"job_finished", "job_not_started", "job_cancelling"}:
+                            raise
+                        if error.code == "job_not_started" and desired in {"stop", "cancel"}:
+                            self._peer(name, {"op": "cancel", "instance": session, "job_id": child})
+                            command_state = "cancel"
+                if wanted_priority != priority and desired not in {"stop", "cancel"}:
+                    self._peer(name, {"op": "priority", "instance": session, "job_id": child,
+                                      "priority": wanted_priority})
+                    priority = wanted_priority
+                reply = self._peer(name, {"op": "status", "instance": session, "job_id": child})
+                with self._lock:
+                    self._tick(group)
+                    peer["state"] = reply["job"]["state"]
+                    reported_active = reply["job"].get("active_seconds", 0.0)
+                    peer["total_active"] = peer.get("total_active", 0.0) + max(0.0, reported_active - peer.get("child_active", 0.0))
+                    peer["child_active"] = reported_active
+                    group.active = max(group.active, max((p.get("total_active", 0.0) for p in group.participants.values()), default=0.0))
+                    peer.pop("message", None)
+                    unavailable_since = None
+                if reply["job"]["state"] in TERMINAL:
+                    result = self._peer(name, {"op": "result", "instance": session, "job_id": child})
+                    envelope = result.get("cooperative_result")
+                    with self._lock:
+                        if envelope is not None:
+                            group.ledger.complete(task["task_id"], envelope)
+                        else:
+                            group.ledger.release(task["task_id"])
+                            if not group.cancelling and not group.stopping:
+                                raise ValueError(result["job"].get("message", "Participant returned no cooperative result"))
+                        self._refresh(group)
+                    self._peer(name, {"op": "ack", "instance": session, "job_id": child})
+                    with self._lock:
+                        total_active = peer.get("total_active", 0.0)
+                        peer.clear()
+                        peer.update(state="queued", total_active=total_active)
+                    child, task = None, None
+                    completed += 1
+                self._closed.wait(0.2)
+            except _PeerError as error:
+                with self._lock:
+                    group.participants[name]["message"] = str(error)
+                    if error.code in {"worker_restarted", "unknown_job", "closed"}:
+                        if task is not None:
+                            group.ledger.release(task["task_id"])
+                        total_active = group.participants[name].get("total_active", 0.0)
+                        group.participants[name].clear()
+                        group.participants[name].update(state="queued", total_active=total_active)
+                        child, task, session = None, None, None
+                    elif error.code not in {"capacity", "worker_failed"}:
+                        group.message = f"{name}: {error}"
+                        group.cancelling = True
+                        if task is not None:
+                            group.ledger.release(task["task_id"])
+                        return
+                if self._closed.wait(1):
+                    return
+            except (ValueError, KeyError, TypeError) as error:
+                with self._lock:
+                    group.message = f"{name}: {error}"
+                    group.cancelling = True
+                # Next iteration cancels the known child before exiting.
+                if child is None:
+                    return
+                try:
+                    self._peer(name, {"op": "cancel", "instance": session, "job_id": child})
+                except Exception:
+                    pass
+                return
+            except Exception as error:
+                # Transport ambiguity never reissues a claim or changes session.
+                # The same submission/status is retried after reconnection.
+                with self._lock:
+                    now = time.monotonic()
+                    unavailable_since = unavailable_since if unavailable_since is not None else now
+                    duration = now - unavailable_since
+                    group.participants[name]["message"] = f"Connection unavailable: {error}"
+                    stopping = group.stopping or group.cancelling or self._closed.is_set() or group.ledger.finished
+                    if stopping and duration >= 10:
+                        if task is not None:
+                            group.ledger.release(task["task_id"])
+                        group.participants[name]["state"] = "unreachable"
+                        group.participants[name]["message"] = "Stop unconfirmed; participant task lease will expire"
+                        return
+                    if duration >= 30:
+                        if child is not None and session is not None:
+                            abandoned.append((session, child))
+                        if task is not None:
+                            group.ledger.release(task["task_id"])
+                        total_active = group.participants[name].get("total_active", 0.0)
+                        group.participants[name].clear()
+                        group.participants[name].update(state="unreachable", total_active=total_active,
+                                                       message="Task lease lost; search region requeued")
+                        child, task, session = None, None, None
+                        unavailable_since = now
+                if self._closed.wait(1):
+                    return
+
+    def _saved(self, group, optimal=False):
+        if group.ledger is None or group.ledger.incumbent is None:
+            return None
+        saved = group.ledger.incumbent.get("problem_json")
+        if not isinstance(saved, str):
+            raise ValueError("Cooperative incumbent omitted its checked schedule")
+        document = parse_problem_json(saved)
+        solution = document["solution"]
+        solution["status"] = "optimal" if optimal else "feasible"
+        bound = group.ledger.upper_bound
+        if optimal:
+            solution["best_bound"] = solution["objective"]
+        elif bound is not None:
+            solution["best_bound"] = bound
+        else:
+            solution.pop("best_bound", None)
+        solution.pop("uniqueness", None)
+        solution["cooperative"] = {"strategy": group.strategy, "worker_count": len(group.workers),
+                                   "partition_count": group.ledger.snapshot().get("completed", 0),
+                                   "active_seconds_estimate": round(group.active, 3),
+                                   "complete_proof": bool(optimal)}
+        output = _exact_json(document)
+        _checked_output(group.original, output)
+        return output
+
+    def _finish(self, group, failed=False):
+        with self._lock:
+            self._tick(group)
+            self._refresh(group)
+            optimal = group.ledger is not None and group.ledger.finished and group.ledger.outcome == "optimal"
+            aborted = failed or bool(group.message and group.cancelling)
+            if not group.cancelling or aborted:
+                try:
+                    group.result = self._saved(group, optimal=optimal)
+                except Exception as error:
+                    group.result = None
+                    group.message = f"Could not publish cooperative result: {error}"
+                    aborted = True
+            if group.result is not None:
+                # Preserve a checked feasible answer if a participant failed.
+                # The message records interruption; no incomplete proof becomes optimal.
+                group.state = "succeeded"
+            elif aborted:
+                group.state = "failed"
+            elif group.cancelling:
+                group.state = "cancelled"
+            elif group.ledger is not None and group.ledger.finished and group.ledger.outcome == "infeasible":
+                group.state = "failed"
+                group.message = "The complete cooperative search proved the problem infeasible."
+            else:
+                group.state = "failed"
+                group.message = group.message or "Stopped before a feasible schedule was available; no result was saved."
+            group.outcome = "optimal" if optimal else ("feasible" if group.result else (
+                "infeasible" if group.ledger is not None and group.ledger.outcome == "infeasible" else "unknown"))
+            group.elapsed = time.monotonic() - group.submitted
+
+    def close(self):
+        self._closed.set()
+        with self._lock:
+            groups = list(self._groups.values())
+            for group in groups:
+                group.cancelling = True
+        # Independent requests prevent one offline worker blocking all cleanup.
+        cleanup = []
+        for group in groups:
+            for name, peer in list(group.participants.items()):
+                if peer.get("job_id"):
+                    def cancel(name=name, peer=dict(peer)):
+                        try:
+                            hello = self._peer(name, {"op": "ping"})
+                            self._peer(name, {"op": "cancel", "instance": hello["instance"], "job_id": peer["job_id"]})
+                        except Exception:
+                            pass
+                    thread = threading.Thread(target=cancel, daemon=True)
+                    thread.start()
+                    cleanup.append(thread)
+        deadline = time.monotonic() + 6
+        for thread in cleanup:
+            thread.join(max(0, deadline - time.monotonic()))
+        self.base.close()

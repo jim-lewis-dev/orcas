@@ -184,6 +184,12 @@ def action_candidates(action, prefix, values):
         return "files", filenames(prefix)
     if action.dest == "worker":
         return "plain", live_candidates("workers", values)
+    if action.dest == "workers":
+        previous, separator, fragment = prefix.rpartition(",")
+        used = set(previous.split(",")) if separator else set()
+        head = previous + "," if separator else ""
+        return "plain", [head + name for name in live_candidates("workers", values)
+                         if name not in used and name.startswith(fragment if separator else prefix)]
     if action.dest == "job":
         return "jobs", live_candidates("jobs", values)
     # Numeric arguments and broker URLs deliberately have no invented values.

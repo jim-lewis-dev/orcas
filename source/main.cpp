@@ -596,12 +596,35 @@ static bool parse_backend(const std::string &s, SolverBackend &out) {
 	return false;
 }
 
+#include "cooperative_task.hpp"
+
 int main(int argc, char** argv) {
     const auto job_started = Clock::now();
     SolverInterrupt interrupt;
     if (!interrupt.installed()) {
         std::cerr << "Status: error\nCannot install Ctrl-C handler\n";
         return 1;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--cooperative-plan") {
+        if (argc != 4) {
+            std::cerr << "Error: --cooperative-plan requires INPUT OUTPUT\n";
+            return 2;
+        }
+        return cooperative_task::plan(argv[2], argv[3]);
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--cooperative-task") {
+        if (argc != 5) {
+            std::cerr << "Error: --cooperative-task requires INPUT TASK OUTPUT\n";
+            return 2;
+        }
+        return cooperative_task::task(argv[2], argv[3], argv[4], interrupt);
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--cooperative-check") {
+        if (argc != 5) {
+            std::cerr << "Error: --cooperative-check requires INPUT CANDIDATE OUTPUT\n";
+            return 2;
+        }
+        return cooperative_task::check(argv[2], argv[3], argv[4]);
     }
 	std::cout<<"ORCAS -- Killer Scheduling"<<std::endl;
 	if (argc < 2) {

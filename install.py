@@ -215,6 +215,7 @@ def require_source_tree(root):
         "Makefile", "requirements.txt", "requirements-remote.txt",
         "native_fixes.py",
         "remote.py", "remote_worker.py", "remote_config.py", "completion.py", "completions/orcas.bash",
+        "cooperative_worker.py", "cooperative_search.py", "include/cooperative_task.hpp",
         "source/main.cpp", "source/echo.cpp",
         "source/wayfinder.cpp", "source/solver_factory.cpp",
         "include/problem_statement.hpp", "include/solver_api.hpp",
