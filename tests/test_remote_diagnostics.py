@@ -46,7 +46,9 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             def handle(self, request):
                 state["handled"].append(request)
                 clock[0] += handling[state["index"]]
-                return {"ok": True, "instance": self.instance}
+                # Match the base worker's ping contract: the cooperative wrapper
+                # adds its parent jobs to this retained count.
+                return {"ok": True, "instance": self.instance, "retained_jobs": 0}
 
             def close(self):
                 state["closed"] = True
@@ -114,6 +116,9 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(state["replied"]), 3)
         self.assertEqual(errors.count("Worker delay:"), 2)
         self.assertIn("1 additional warnings suppressed", errors)
+        for _, reply in state["replied"]:
+            self.assertTrue(reply["cooperative"])
+            self.assertEqual(reply["retained_jobs"], 0)
 
     def test_unknown_operation_is_never_echoed_into_diagnostics(self):
         _, _, errors = self.run_requests(

@@ -26,6 +26,18 @@ The coordinator owns the parent job and continues coordinating when its client
 detaches. Use that coordinator and the printed parent job number for later
 commands.
 
+For example, `--worker worker-a --workers worker-a,worker-b` means worker-a
+coordinates the job and both workers search. Coordination is part of the
+normal worker process; no extra coordinator service is needed. The client
+computer does not search unless its worker is in `--workers`. Supplying only
+`--worker worker-a` still requests an ordinary single-worker solve.
+
+Rebuild each participating installation with `./install.py --remote
+--install-command`; `--remote-only` does not rebuild the native solver. Stop the
+existing ORCAS worker before updating, then restart it after installation passes
+so it loads the new code. Keep the broker running. Restarting a worker clears
+its in-memory queue, so finish or stop any jobs whose results you need first.
+
 Each participating worker uses its normal configured thread budget. Add
 `--threads N` to set the count per worker. A shared job occupies capacity on
 every participating computer; it does not combine their RAM into one pool.
@@ -179,6 +191,11 @@ strategies also completed that model through a real NATS broker and two worker
 processes. Focused ledger, participant, command-line and existing remote tests
 passed. This is not a full release regression run or a physical two-computer
 performance result.
+
+The follow-up correction fixes the diagnostics test's incomplete fake ping
+reply and separates the duplicate-name probe's short reply wait from the
+configured broker connection timeout. The latter prevents a half-second probe
+budget from cutting off an otherwise valid worker startup connection.
 
 Before merging: run the full suite, the physical control/disconnection matrix,
 and repeated performance comparisons. Evaluate longer-lived tasks and live

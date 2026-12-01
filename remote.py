@@ -120,12 +120,15 @@ def check_worker_available(args, request_timeout_error):
     # subscribes. Any application reply proves the identity is already occupied.
     probe_args = argparse.Namespace(**vars(args))
     probe_args.command, probe_args.worker = "probe", args.name
-    probe_args.request_timeout = min(args.request_timeout, 0.5)
+    # A quiet worker name should not cost a full request timeout to check, but
+    # reaching the broker still needs the configured connection allowance.
+    reply_args = argparse.Namespace(**vars(probe_args))
+    reply_args.request_timeout = min(args.request_timeout, 0.5)
     conflict = (f"Worker name {args.name!r} is already in use. "
                 "Stop the existing worker or choose a distinct --name.")
     with connection(probe_args) as (probe, _transport):
         try:
-            probe.request(args.name, encode({"op": "ping"}), timeout=probe_args.request_timeout)
+            probe.request(args.name, encode({"op": "ping"}), timeout=reply_args.request_timeout)
         except request_timeout_error as error:
             # The pinned Messenger also wraps publish failures at its deadline in
             # RequestTimeout. Those are transport failures, not proof of absence.
@@ -135,7 +138,7 @@ def check_worker_available(args, request_timeout_error):
             raise RemoteError(conflict)
         # Messenger discovery responds independently of the application loop, so
         # a registered worker with a stalled solve/request handler still counts.
-        if args.name in discovery_names(probe, probe_args):
+        if args.name in discovery_names(probe, reply_args):
             raise RemoteError(conflict)
 
 
