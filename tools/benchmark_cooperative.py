@@ -38,27 +38,19 @@ def nonnegative(value):
     return number
 
 
-def workers(value):
-    names = [part.strip() for part in value.split(",")]
-    if len(names) < 2 or any(not name for name in names) or len(set(names)) != len(names):
-        raise argparse.ArgumentTypeError("supply at least two distinct comma-separated worker names")
-    return names
-
-
-def seeds(value):
-    result = [nonnegative(part.strip()) for part in value.split(",")]
-    if len(set(result)) != len(result):
-        raise argparse.ArgumentTypeError("seeds must be distinct")
-    return result
+def worker_name(value):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise argparse.ArgumentTypeError("use a worker name containing letters, numbers, underscores or hyphens")
+    return value
 
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("model", type=pathlib.Path, help="unchanged problem JSON or Echo input")
-    result.add_argument("--workers", required=True, type=workers, help="participating worker names, separated by commas")
-    result.add_argument("--worker", help="coordinator worker (default: first selected worker)")
+    result.add_argument("--workers", required=True, nargs="+", type=worker_name, metavar="NAME", help="at least two participating worker names, separated by spaces")
+    result.add_argument("--supervisor", type=worker_name, help="shared-job supervisor (default: first selected worker)")
     result.add_argument("--server", help="broker URL (otherwise normal ORCAS defaults)")
-    result.add_argument("--seeds", type=seeds, default=[1, 2, 3], help="comma-separated seeds (default: 1,2,3)")
+    result.add_argument("--seeds", nargs="+", type=nonnegative, default=[1, 2, 3], help="space-separated seeds (default: 1 2 3)")
     result.add_argument("--time-limit", type=positive, default=120, help="positive active-seconds budget per run (default: 120)")
     result.add_argument("--threads", type=nonnegative, help="threads per worker (omit or 0 for automatic)")
     return result
@@ -66,10 +58,10 @@ def parser():
 
 def command(args, mode, worker, seed, output):
     result = [sys.executable, str(ROOT / "remote.py"), "run", str(args.model),
-              "--backend", "cp_sat", "--worker", worker,
+              "--backend", "cp_sat", "--worker" if mode == "single" else "--supervisor", worker,
               "--seed", str(seed), "--time-limit", str(args.time_limit), "-o", str(output)]
     if mode != "single":
-        result.extend(["--workers", ",".join(args.workers), "--cooperative-strategy", mode])
+        result.extend(["--workers", *args.workers, "--cooperative-strategy", mode])
     if args.threads is not None:
         result.extend(["--threads", str(args.threads)])
     if args.server:
@@ -154,10 +146,14 @@ def run_case(args, mode, worker, seed, folder, number):
 def main(argv=None):
     arguments = parser()
     args = arguments.parse_args(argv)
+    if len(args.workers) < 2 or len(set(args.workers)) != len(args.workers):
+        arguments.error("--workers requires at least two distinct names")
+    if len(set(args.seeds)) != len(args.seeds):
+        arguments.error("--seeds must be distinct")
     args.model = args.model.expanduser().resolve()
     if not args.model.is_file():
         arguments.error("model must be an existing file")
-    coordinator = args.worker or args.workers[0]
+    supervisor = args.supervisor or args.workers[0]
     build = ROOT / "build"
     build.mkdir(exist_ok=True)
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -178,7 +174,7 @@ def main(argv=None):
     save()
     print(f"Results: {folder}\nKeep unrelated work off these workers for a fair comparison.", flush=True)
     for seed in args.seeds:
-        cases = [("single", worker) for worker in args.workers] + [(mode, coordinator) for mode in ("partition", "neighborhood")]
+        cases = [("single", worker) for worker in args.workers] + [(mode, supervisor) for mode in ("partition", "neighborhood")]
         for mode, worker in cases:
             try:
                 record = run_case(args, mode, worker, seed, folder, len(report["cases"]) + 1)
@@ -190,7 +186,7 @@ def main(argv=None):
             if record["interrupted"]:
                 print("\nBenchmark stopped. The remote job may still be running; Ctrl-C only detached the client.")
                 follow = ["orcas-remote", "stop", record["job_id"]] if record["job_id"] else ["orcas-remote", "list"]
-                follow.extend(["--worker", worker])
+                follow.extend(["--worker" if mode == "single" else "--supervisor", worker])
                 if args.server:
                     follow.extend(["--server", args.server])
                 print("Inspect or stop it with: " + shlex.join(follow))

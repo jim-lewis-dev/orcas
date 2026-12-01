@@ -126,7 +126,7 @@ class CooperativeIntegrationTests(unittest.TestCase):
     def solve_shared_washer(self, strategy):
         target = self.folder / ("washer-" + strategy + ".result.json")
         command = [sys.executable, str(REMOTE), "run", str(WASHER),
-                   "--worker", "coop-test-a", "--workers", "coop-test-a,coop-test-b",
+                   "--workers", "coop-test-a", "coop-test-b",
                    "--cooperative-strategy", strategy, "--threads", "1",
                    "--time-limit", "20", "--server", self.server,
                    "--request-timeout", "2", "-o", str(target)]

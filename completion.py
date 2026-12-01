@@ -76,11 +76,18 @@ def scan(parser, tokens):
     end_options = False
     for token in tokens:
         if pending is not None:
-            values[pending.dest] = token
-            remaining -= 1
-            if not remaining:
+            if remaining is None and token.startswith("-"):
+                # A following option ends a variable-length value list.
                 pending = None
-            continue
+            else:
+                if remaining is None:
+                    values.setdefault(pending.dest, []).append(token)
+                else:
+                    values[pending.dest] = token
+                    remaining -= 1
+                    if not remaining:
+                        pending = None
+                continue
         if token == "--":
             end_options = True
             continue
@@ -93,10 +100,15 @@ def scan(parser, tokens):
         if action is not None:
             if action.nargs != 0:
                 if separator:
-                    values[action.dest] = value
+                    if action.nargs in {"+", "*"}:
+                        values.setdefault(action.dest, []).append(value)
+                        pending, remaining = action, None
+                    else:
+                        values[action.dest] = value
                 else:
                     pending = action
-                    remaining = action.nargs if isinstance(action.nargs, int) else 1
+                    remaining = (None if action.nargs in {"+", "*"} else
+                                 action.nargs if isinstance(action.nargs, int) else 1)
         elif end_options or not token.startswith("-"):
             positional.append(token)
     return pending, positional, values, end_options
@@ -162,7 +174,8 @@ def query(kind, server, worker):
 def live_candidates(kind, values):
     from remote_config import resolve_remote
 
-    server, worker = resolve_remote(server=values.get("server"), worker=values.get("worker"))
+    server, worker = resolve_remote(server=values.get("server"),
+                                    worker=values.get("supervisor") or values.get("worker"))
     candidates = [worker] if kind == "workers" else []
     try:
         reply = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--query"],
@@ -182,14 +195,12 @@ def action_candidates(action, prefix, values):
         return "plain", list(map(str, action.choices))
     if action.type is Path:
         return "files", filenames(prefix)
-    if action.dest == "worker":
+    if action.dest in {"worker", "supervisor"}:
         return "plain", live_candidates("workers", values)
     if action.dest == "workers":
-        previous, separator, fragment = prefix.rpartition(",")
-        used = set(previous.split(",")) if separator else set()
-        head = previous + "," if separator else ""
-        return "plain", [head + name for name in live_candidates("workers", values)
-                         if name not in used and name.startswith(fragment if separator else prefix)]
+        used = set(values.get("workers", []))
+        return "plain", [name for name in live_candidates("workers", values)
+                         if name not in used and name.startswith(prefix)]
     if action.dest == "job":
         return "jobs", live_candidates("jobs", values)
     # Numeric arguments and broker URLs deliberately have no invented values.
@@ -224,10 +235,13 @@ def complete(line, point, command):
     # value at the cursor must not replace a valid configured destination.
     all_tokens = [value if start != active else "\0" for value, start, _ in whole]
     _, _, values, _ = scan(parser, all_tokens)
-    values = {key: value for key, value in values.items() if value != "\0"}
+    values = {key: [item for item in value if item != "\0"] if isinstance(value, list) else value
+              for key, value in values.items() if value != "\0"}
     pending, positional, _, end_options = scan(parser, before)
     options = option_map(parser)
     prefix, lead = current, ""
+    if pending is not None and pending.nargs in {"+", "*"} and current.startswith("-"):
+        pending = None
     if pending is None and not end_options:
         flag, separator, tail = current.partition("=")
         action = option_action(options, flag)

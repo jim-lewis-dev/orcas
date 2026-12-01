@@ -106,6 +106,44 @@ class CompletionTests(unittest.TestCase):
                 self.assertEqual(self.complete(f"orcas-remote {command} "), ["1", "camera-00001"])
                 self.assertEqual(self.complete(f"orcas-remote {command} 1"), ["1"])
 
+    def test_supervisor_names_and_parent_jobs_complete(self):
+        with patch.object(completion, "live_candidates", return_value=["alpha", "beta"]) as query:
+            self.assertEqual(self.complete("orcas-remote run model.json --supervisor al"), ["alpha"])
+            self.assertEqual(query.call_args.args[0], "workers")
+        for line, point in (
+            ("orcas-remote status --supervisor alpha cam", None),
+            ("orcas-remote status cam --supervisor=alpha", len("orcas-remote status cam"))
+        ):
+            with self.subTest(line=line), patch.object(completion, "live_candidates",
+                                                       return_value=["camera-00001"]) as query:
+                self.assertEqual(self.complete(line, point), ["camera-00001"])
+                self.assertEqual(query.call_args.args, ("jobs", {"supervisor": "alpha"}))
+
+    def test_live_parent_job_query_uses_supervisor(self):
+        with patch("remote_config.resolve_remote", return_value=("nats://one:4222", "alpha")) as resolve, \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '["1"]', "")):
+            self.assertEqual(completion.live_candidates("jobs", {"supervisor": "alpha"}), ["1"])
+        resolve.assert_called_once_with(server=None, worker="alpha")
+
+    def test_space_separated_workers_complete_each_name_without_duplicates(self):
+        with patch.object(completion, "live_candidates", return_value=["alpha", "beta", "charlie"]):
+            self.assertEqual(self.complete("orcas-remote run model.json --workers "),
+                             ["alpha", "beta", "charlie"])
+            self.assertEqual(self.complete("orcas-remote run model.json --workers alpha "),
+                             ["beta", "charlie"])
+            self.assertEqual(self.complete("orcas-remote run model.json --workers alpha b"), ["beta"])
+            self.assertEqual(self.complete("orcas-remote run model.json --workers alpha beta "), ["charlie"])
+            self.assertEqual(self.complete("orcas-remote run model.json --workers alpha beta --supervisor a"), ["alpha"])
+
+    def test_worker_list_completion_ends_at_next_option(self):
+        line = "orcas-remote run model.json --workers alpha beta --threads 8 -"
+        options = self.complete(line)
+        self.assertIn("--supervisor", options)
+        self.assertIn("--cooperative-strategy", options)
+        self.assertEqual(self.complete("orcas-remote run model.json --workers alpha beta --cooperative-strategy n"),
+                         ["neighborhood"])
+        self.assertIn("--threads", self.complete("orcas-remote run model.json --workers alpha beta --t"))
+
     def test_query_is_read_only_and_targets_one_worker(self):
         messenger = object()
         reply = {"instance": "a" * 32, "jobs": [{"number": 1, "name": "camera-00001"}]}

@@ -56,6 +56,10 @@ def destination_label(args):
     return f"{args.worker} via {display_server(args.server)}"
 
 
+def destination_role(args):
+    return "Supervisor" if getattr(args, "supervisor", None) else "Worker"
+
+
 def network_message(args, error):
     text = str(error) or type(error).__name__
     text = text.replace(args.server, display_server(args.server))
@@ -1190,10 +1194,10 @@ def run_client(args):
                 payload = {"op": "list", "instance": instance}
                 if not args.live:
                     reply = request(messenger, args, payload)
-                    print(f"Worker: {destination_label(args)}.", flush=True)
+                    print(f"{destination_role(args)}: {destination_label(args)}.", flush=True)
                     show_list(reply["jobs"])
                     return 0
-                print(f"Worker: {destination_label(args)}. Ctrl-C detaches.", flush=True)
+                print(f"{destination_role(args)}: {destination_label(args)}. Ctrl-C detaches.", flush=True)
                 display = QueueDisplay()
                 with AttachedRequests(messenger, args, instance) as monitor:
                     recoveries = 0
@@ -1240,6 +1244,8 @@ def run_client(args):
                     output = AutomaticOutput(invocation_directory, accepted_name)
                 progress = Progress()
                 progress.show(accepted)
+                if selected_workers:
+                    print(f"Supervisor: {args.worker}.", flush=True)
                 print(f"Accepted by {destination_label(args)}.", flush=True)
                 print(f"Output (planned): {output.path}", flush=True)
                 return wait_for_result(messenger, args, instance, job_id, output, progress, initial=accepted)
@@ -1252,7 +1258,7 @@ def run_client(args):
                 accepted_name = reply["job"]["name"]
                 if output is None:
                     output = AutomaticOutput(invocation_directory, accepted_name)
-                print(f"Worker: {destination_label(args)}.", flush=True)
+                print(f"{destination_role(args)}: {destination_label(args)}.", flush=True)
                 print(f"Output (planned): {output.path}", flush=True)
                 with AttachedRequests(messenger, args, instance) as monitor:
                     return get_snapshot(monitor, args, reply, output)
@@ -1268,7 +1274,7 @@ def run_client(args):
             if args.command == "status":
                 if args.live:
                     accepted_name = reply["job"]["name"]
-                    print(f"Worker: {destination_label(args)}. Ctrl-C detaches.", flush=True)
+                    print(f"{destination_role(args)}: {destination_label(args)}. Ctrl-C detaches.", flush=True)
                     with AttachedRequests(messenger, args, instance) as monitor:
                         return watch_status(monitor, reply)
                 show_job(reply, details=True)
@@ -1319,14 +1325,23 @@ def positive_integer(value):
     return number
 
 
-def worker_names(value):
+def worker_names(values):
     try:
-        names = [checked_worker(name.strip()) for name in value.split(",")]
+        names = [checked_worker(name) for name in values]
     except ValueError as error:
         raise argparse.ArgumentTypeError(str(error)) from None
     if len(names) < 2 or len(names) != len(set(names)):
-        raise argparse.ArgumentTypeError("provide at least two distinct worker names, separated by commas")
+        raise argparse.ArgumentTypeError("provide at least two distinct worker names, separated by spaces")
     return names
+
+
+class WorkerNames(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        try:
+            names = worker_names(values)
+        except argparse.ArgumentTypeError as error:
+            raise argparse.ArgumentError(self, str(error)) from None
+        setattr(namespace, self.dest, names)
 
 
 def parser():
@@ -1363,7 +1378,11 @@ def parser():
             part.add_argument("--max-jobs", type=positive_integer, default=16,
                               help="maximum retained jobs, including queued, paused and completed jobs")
         else:
-            part.add_argument("--worker", help="worker Messenger name (overrides environment and saved defaults)")
+            target = part.add_mutually_exclusive_group()
+            target.add_argument("--worker", help="single worker name (overrides environment and saved defaults)")
+            if command != "workers":
+                target.add_argument("--supervisor", help="worker supervising the shared job" +
+                                    (" (with --workers; default: first listed worker)" if command == "run" else ""))
         if command == "list":
             part.add_argument("--live", action="store_true", help="keep monitoring the queue until Ctrl-C")
             part.add_argument("--all", action="store_true", help="show queues from all discovered ORCAS workers")
@@ -1371,8 +1390,8 @@ def parser():
             part.add_argument("--live", action="store_true", help="keep discovering and observing workers until Ctrl-C")
         if command == "run":
             part.add_argument("input", type=Path, help="problem JSON or Echo source")
-            part.add_argument("--workers", type=worker_names, metavar="NAME,NAME",
-                              help="experimental cooperative search on these workers; --worker selects its coordinator")
+            part.add_argument("--workers", action=WorkerNames, nargs="+", metavar="NAME",
+                              help="experimental cooperative search; first worker supervises unless --supervisor is given")
             part.add_argument("--cooperative-strategy", choices=("partition", "neighborhood"), default="partition",
                               help="experimental shared-search strategy with --workers (default: partition)")
             part.add_argument("--backend", choices=("cp_sat", "cbc", "highs", "glpk", "scip"), default="cp_sat")
@@ -1418,7 +1437,20 @@ def main(argv=None):
             else:
                 args.server, args.worker = resolve_remote(worker=args.name)
         else:
-            args.server, args.worker = resolve_remote(server=args.server, worker=args.worker)
+            supervisor = getattr(args, "supervisor", None)
+            selected_workers = getattr(args, "workers", None)
+            if args.command == "run":
+                if selected_workers:
+                    if args.worker is not None:
+                        raise RemoteError("Use --workers for shared search; --worker selects a single worker. "
+                                          "Use --supervisor to override the first listed worker's supervisor role.")
+                    # A shared run has its own explicit list; the unrelated
+                    # saved single-worker destination must not select its owner.
+                    supervisor = supervisor or selected_workers[0]
+                    args.supervisor = supervisor
+                elif supervisor is not None:
+                    raise RemoteError("--supervisor requires --workers when starting a shared run.")
+            args.server, args.worker = resolve_remote(server=args.server, worker=supervisor or args.worker)
         return run_worker(args) if args.command == "worker" else run_client(args)
     except (RemoteError, OSError, ValueError, TypeError, RecursionError) as error:
         print(f"orcas-remote: {error}", file=sys.stderr)

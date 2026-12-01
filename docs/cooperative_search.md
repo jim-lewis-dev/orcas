@@ -15,22 +15,25 @@ With the existing broker configured and two workers running:
 
 ```bash
 orcas-remote run problems/capture_data/problem_statement.echo \
-  --worker worker-a --workers worker-a,worker-b \
+  --workers worker-a worker-b \
   --time-limit 600 -o satellite-shared.result.json
 ```
 
-`--worker` selects the coordinator; omitting it uses the normal saved default.
-`--workers` names the computers that perform the search. Use the names reported
-by `orcas-remote workers`, not hostnames unless they are also the worker names.
-The coordinator owns the parent job and continues coordinating when its client
-detaches. Use that coordinator and the printed parent job number for later
-commands.
+`--workers` names the computers that perform the shared search. The first
+listed worker is also the supervisor unless `--supervisor NAME` overrides it.
+Use registered names reported by `orcas-remote workers`, not hostnames unless
+they are also the worker names. The run prints the selected supervisor.
 
-For example, `--worker worker-a --workers worker-a,worker-b` means worker-a
-coordinates the job and both workers search. Coordination is part of the
-normal worker process; no extra coordinator service is needed. The client
-computer does not search unless its worker is in `--workers`. Supplying only
-`--worker worker-a` still requests an ordinary single-worker solve.
+The supervisor owns the parent job and continues supervising when its client
+detaches. Use `--supervisor NAME` and the printed parent job number for later
+commands. Supervision is a role of an existing worker process; no separate
+service is needed. Include the supervisor in `--workers` if it should also
+search. The client computer does not search unless its worker is listed.
+
+For an ordinary single-worker solve, use `--worker NAME` or the saved default.
+`--worker` cannot be combined with `--workers` or `--supervisor`. For a shared
+run, the first listed worker is the default supervisor even if the saved
+single-worker default names a different computer.
 
 Rebuild each participating installation with `./install.py --remote
 --install-command`; `--remote-only` does not rebuild the native solver. Stop the
@@ -54,7 +57,7 @@ save. Output is written on the client, as with an ordinary remote run.
 
 ORCAS divides the model's possible assignments into separate, exhaustive
 regions. Workers receive different regions and return their results. The
-coordinator maintains the remaining work and the best validated schedule.
+supervisor maintains the remaining work and the best validated schedule.
 That schedule's utility becomes a score that subsequent tasks must improve.
 Regions whose upper bounds cannot improve the answer can be discarded.
 
@@ -71,7 +74,7 @@ costs are part of the benchmark, not an assumed benefit.
 
 Because the regions differ, the overall upper bound is the **largest** upper
 bound among the remaining regions. Finishing one region does not prove the
-whole problem optimal. The coordinator must account for every region before
+whole problem optimal. The supervisor must account for every region before
 reporting a proof. A timeout or missing worker reply is not evidence that a
 region has been solved.
 
@@ -80,21 +83,21 @@ region has been solved.
 Replace `JOB` with the parent number printed by `run`:
 
 ```bash
-orcas-remote status JOB --worker worker-a --live
-orcas-remote get JOB --worker worker-a -o current-best.result.json
-orcas-remote pause JOB --worker worker-a
-orcas-remote priority JOB 10 --worker worker-a
-orcas-remote resume JOB --worker worker-a
-orcas-remote stop JOB --worker worker-a -o stopped-best.result.json
+orcas-remote status JOB --supervisor worker-a --live
+orcas-remote get JOB --supervisor worker-a -o current-best.result.json
+orcas-remote pause JOB --supervisor worker-a
+orcas-remote priority JOB 10 --supervisor worker-a
+orcas-remote resume JOB --supervisor worker-a
+orcas-remote stop JOB --supervisor worker-a -o stopped-best.result.json
 ```
 
-These operations target the shared job through its coordinator. Ctrl-C in a
-monitoring client detaches; it does not cancel the search. Keep the coordinator
+These operations target the shared job through its supervisor. Ctrl-C in a
+monitoring client detaches; it does not cancel the search. Keep the supervisor
 service running. This prototype does not add durable recovery after a worker
-or coordinator restart. `--uniqueness` is rejected before shared-job submission;
+or supervisor restart. `--uniqueness` is rejected before shared-job submission;
 ordinary single-worker uniqueness checks still work.
 
-Participants use a 30-second coordinator lease. If coordination is lost for
+Participants use a 30-second supervisor lease. If coordination is lost for
 longer than that, a participant stops its task; unfinished regions remain work
 to retry, never a proof. This limits orphaned tasks but can repeat search after
 a long network interruption.
@@ -118,7 +121,7 @@ Then, in a client terminal:
 ```bash
 export ORCAS_NATS_SERVER=nats://broker.example:4222
 orcas-remote run problems/washer_problem/problem_statement.echo \
-  --worker test-a --workers test-a,test-b --threads 2 \
+  --workers test-a test-b --threads 2 \
   --time-limit 60 -o washer-shared.result.json
 ```
 
@@ -144,7 +147,7 @@ orcas-remote run problems/capture_data/problem_statement.echo \
   --worker worker-b --seed 1 --time-limit 600 -o satellite-b.result.json
 
 orcas-remote run problems/capture_data/problem_statement.echo \
-  --worker worker-a --workers worker-a,worker-b --seed 1 \
+  --workers worker-a worker-b --seed 1 \
   --time-limit 600 -o satellite-shared.result.json
 ```
 
@@ -161,7 +164,7 @@ workers idle:
 ```bash
 .venv/bin/python tools/benchmark_cooperative.py \
   problems/capture_data/problem_statement.echo \
-  --workers worker-a,worker-b --seeds 1,2,3 --time-limit 600
+  --workers worker-a worker-b --seeds 1 2 3 --time-limit 600
 ```
 
 For each seed it runs each computer alone, then partition and neighborhood
@@ -178,7 +181,7 @@ its branch.
 
 ## Internal task interface
 
-The coordinator uses `bin/orcas --cooperative-plan INPUT OUTPUT` to prepare a
+The supervisor uses `bin/orcas --cooperative-plan INPUT OUTPUT` to prepare a
 model and `bin/orcas --cooperative-task INPUT TASK OUTPUT` to execute a region.
 These are internal prototype interfaces, not replacements for `orcas` or
 `orcas-remote`.
