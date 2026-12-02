@@ -156,6 +156,12 @@ class CooperativeIntegrationTests(unittest.TestCase):
     def test_portfolio_washer_optimum(self):
         self.solve_shared_washer("portfolio")
 
+    def test_solutions_washer_optimum(self):
+        self.solve_shared_washer("solutions")
+
+    def test_bounds_washer_optimum(self):
+        self.solve_shared_washer("bounds")
+
     def test_continuous_searches_report_live_exchange_and_control(self):
         from benchmarks.models import production
 
@@ -165,7 +171,7 @@ class CooperativeIntegrationTests(unittest.TestCase):
         model["solution"] = {"event_timeline": witness}
         source = self.folder / "production.json"
         source.write_text(json.dumps(model), encoding="utf-8")
-        for strategy in ("shared", "portfolio"):
+        for strategy in ("shared", "solutions", "bounds", "portfolio"):
             with self.subTest(strategy=strategy):
                 target = self.folder / ("production-" + strategy + ".result.json")
                 command = [sys.executable, str(REMOTE), "run", str(source),
@@ -186,12 +192,23 @@ class CooperativeIntegrationTests(unittest.TestCase):
                 counters = metrics["sharing"]
                 self.assertEqual(counters.get("rejected", 0), 0, detail)
                 self.assertEqual(counters.get("rejected_envelopes", 0), 0, detail)
-                if strategy == "shared":
+                if strategy in {"shared", "bounds"}:
                     self.assertGreater(counters.get("received_envelopes", 0), 0, detail)
-                else:
+                if strategy == "solutions":
+                    self.assertEqual(counters.get("imported_bounds", 0), 0, detail)
+                if strategy in {"bounds", "portfolio"}:
+                    self.assertEqual(counters.get("imported_solutions", 0), 0, detail)
+                    self.assertEqual(counters.get("imported_cutoffs", 0), 0, detail)
+                if strategy == "portfolio":
                     self.assertEqual(counters.get("received_envelopes", 0), 0, detail)
-                    for name in ("imported_solutions", "imported_bounds", "imported_cutoffs"):
-                        self.assertEqual(counters.get(name, 0), 0, detail)
+                    self.assertEqual(counters.get("imported_bounds", 0), 0, detail)
+                for peer in metrics["participants"].values():
+                    imports = peer.get("sharing", {})
+                    if strategy in {"bounds", "portfolio"}:
+                        self.assertEqual(imports.get("imported_solutions", 0), 0, detail)
+                        self.assertEqual(imports.get("imported_cutoffs", 0), 0, detail)
+                    if strategy in {"solutions", "portfolio"}:
+                        self.assertEqual(imports.get("imported_bounds", 0), 0, detail)
 
 
 if __name__ == "__main__":

@@ -259,6 +259,61 @@ class LiveSupervisorTests(unittest.TestCase):
         self.assertEqual(controller._worker_active(group), 1)
         self.assertEqual(controller._sharing(group)["imported_solutions"], 1)
 
+    def test_controlled_modes_send_only_selected_discoveries_without_restarting(self):
+        for strategy in ("shared", "solutions", "bounds", "portfolio"):
+            with self.subTest(strategy=strategy):
+                group = self.group(strategy)
+                original_hint = '{"simulation_duration":2,"solution":{"objective":1}}'
+                group.original = original_hint
+                first = group.ledger.claim("first")
+                group.ledger.update(first["task_id"], {
+                    "version": 1, "task_id": first["task_id"], "status": "feasible",
+                    "objective": 5, "upper_bound": 10, "values": [1, 0], "problem_json": "learned schedule"})
+                calls = []
+                task = None
+
+                def call(worker, request):
+                    nonlocal task
+                    calls.append(request)
+                    reply = {"ok": True, "instance": "worker-session"}
+                    if request["op"] == "ping":
+                        return {**reply, "cooperative": True, "cooperative_live": True}
+                    if request["op"] == "submit":
+                        task = request["cooperative_task"]
+                        return {**reply, "job": {"name": "child-00002"}}
+                    if request["op"] == "cooperate":
+                        return {**reply, "job": {"state": "succeeded", "active_seconds": 72.8}}
+                    if request["op"] == "result":
+                        return {**reply, "job": {"state": "succeeded"}, "cooperative_result": {
+                            "version": 1, "task_id": task["task_id"], "status": "unknown",
+                            "objective": None, "upper_bound": 8}}
+                    return reply
+
+                controller = self.controller(call)
+                controller._participant(group, "second")
+                submissions = [item for item in calls if item["op"] == "submit"]
+                self.assertEqual(len(submissions), 1)
+                submission = submissions[0]
+                self.assertEqual(submission["problem_json"], original_hint)
+                self.assertEqual(submission["settings"]["seed"], 5 + 104729)
+                self.assertEqual(submission["settings"]["time_limit"], 0)
+                self.assertEqual(task["strategy"], "portfolio" if strategy == "portfolio" else "shared")
+                self.assertEqual(task["bounds"], [])
+                self.assertIsNone(task["cutoff"])
+                self.assertNotIn("hint_values", task)
+                exchanges = [item for item in calls if item["op"] == "cooperate"]
+                self.assertEqual(len(exchanges), 1)
+                if strategy == "portfolio":
+                    self.assertNotIn("exchange", exchanges[0])
+                else:
+                    delta = exchanges[0]["exchange"]
+                    self.assertEqual(delta["objective"], 5 if strategy in {"shared", "solutions"} else None)
+                    self.assertEqual(delta["values"], [1, 0] if strategy in {"shared", "solutions"} else None)
+                    self.assertEqual(delta["upper_bound"], 10 if strategy in {"shared", "bounds"} else None)
+                self.assertEqual(group.participants["second"]["state"], "finished")
+                self.assertEqual(group.ledger.objective, 5)
+                self.assertEqual(group.ledger.upper_bound, 8)
+
     def test_improvement_age_comes_from_native_discovery(self):
         group = self.group()
         group.active = 100

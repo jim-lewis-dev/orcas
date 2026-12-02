@@ -560,12 +560,26 @@ class AttachedRequests:
         self.stale = False
         self.stale_since = None
         self.recoveries = 0
+        self.interruptions = 0
+        self.request_count = 0
+        self.request_seconds = 0.0
+        self.max_request_seconds = 0.0
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         return self.connections.__exit__(*exc)
+
+    def _request(self, payload):
+        started = time.monotonic()
+        try:
+            return request(self.messenger, self.args, payload)
+        finally:
+            duration = time.monotonic() - started
+            self.request_count += 1
+            self.request_seconds += duration
+            self.max_request_seconds = max(self.max_request_seconds, duration)
 
     def read(self, payload):
         if payload.get("op") not in {"status", "list", "result", "snapshot"}:
@@ -578,11 +592,11 @@ class AttachedRequests:
                 if reconnect:
                     self.connections.close()
                     self.messenger, _ = self.connections.enter_context(connection(self.args))
-                    ready = request(self.messenger, self.args, {"op": "ping"})
+                    ready = self._request({"op": "ping"})
                     if ready["instance"] != self.instance:
                         raise RemoteError("Monitoring ended: the worker restarted. Last-known state is stale; "
                                           "use orcas-remote list --all to inspect the new session.")
-                reply = request(self.messenger, self.args, payload)
+                reply = self._request(payload)
                 if self.stale:
                     delay = time.monotonic() - self.stale_since
                     monitoring_note(f"Monitoring resumed: {destination_label(self.args)} "
@@ -602,6 +616,7 @@ class AttachedRequests:
                 raise
             except ConnectionFailure as error:
                 if not self.stale:
+                    self.interruptions += 1
                     self.stale_since = time.monotonic()
                     monitoring_note(f"Monitoring interrupted: {error}. Last-known state is stale; retrying "
                                     "the same worker session. Ctrl-C detaches without cancelling.", error=True)
@@ -679,6 +694,8 @@ class Progress:
         if strategy and strategy != self.strategy:
             self.strategy = strategy
             descriptions = {"shared": "continuous CP-SAT searches with live sharing",
+                            "solutions": "continuous CP-SAT searches sharing schedules and cutoffs only",
+                            "bounds": "continuous CP-SAT searches sharing proof bounds only",
                             "portfolio": "continuous CP-SAT searches without sharing (benchmark control)",
                             "partition": "experimental partition reference",
                             "neighborhood": "experimental neighborhood reference"}
@@ -715,10 +732,12 @@ class Progress:
             if fields:
                 print("  ".join(fields), flush=True)
         counters = cooperative.get("sharing", {}) if isinstance(cooperative, dict) else {}
-        keys = ("imported_solutions", "imported_cutoffs", "imported_bounds", "rejected_updates")
-        counts = tuple(counters.get(key, 0) for key in keys) if isinstance(counters, dict) else (0,) * len(keys)
+        keys = ("imported_solutions", "imported_cutoffs", "imported_bounds")
+        counts = (tuple(counters.get(key, 0) for key in keys) +
+                  (counters.get("rejected", 0) + counters.get("rejected_envelopes", 0),)
+                  if isinstance(counters, dict) else (0, 0, 0, 0))
         now = time.monotonic()
-        if (strategy == "shared" and counts != self.sharing and any(counts)
+        if (strategy in {"shared", "solutions", "bounds"} and counts != self.sharing and any(counts)
                 and (now - self.sharing_shown >= 2.0 or job.get("state") in TERMINAL)):
             self.sharing, self.sharing_shown = counts, now
             labels = ("schedules", "cutoffs", "bounds", "rejected")
@@ -746,7 +765,7 @@ def show_cooperation(job):
     if not isinstance(shared, dict):
         return
     strategy = shared.get("strategy")
-    if strategy in {"shared", "portfolio"}:
+    if strategy in {"shared", "portfolio", "solutions", "bounds"}:
         print("Role: supervisor; participant searches run on the workers below")
         if strategy == "portfolio":
             print("Sharing: disabled for benchmark comparison")
@@ -772,6 +791,16 @@ def show_cooperation(job):
                 if type(peer.get("active_seconds")) in {int, float}:
                     fields.append(f"active {peer['active_seconds']:.1f}s")
                 print("  " + "; ".join(fields))
+                counters = peer.get("sharing")
+                if isinstance(counters, dict):
+                    labels = (("received", "received"), ("imported_solutions", "schedules"),
+                              ("imported_cutoffs", "cutoffs"), ("imported_bounds", "bounds"),
+                              ("rejected", "rejected"), ("rejected_envelopes", "rejected envelopes"))
+                    values = [f"{label} {counters[key]}" for key, label in labels if key in counters]
+                    if values:
+                        print("    Imports: " + "; ".join(values))
+                    if counters.get("last_rejection"):
+                        print("    Rejection: " + str(counters["last_rejection"]))
     else:
         counts = [f"{key}: {shared[key]}" for key in ("pending", "running", "completed") if key in shared]
         if counts:
@@ -1181,6 +1210,63 @@ def acknowledge(messenger, args, instance, job_id):
           "Use orcas-remote list to check the worker.", file=sys.stderr)
 
 
+class RunReport:
+    """Atomic local benchmark evidence, including jobs with no feasible answer."""
+
+    def __init__(self, path, *, allow_existing=False):
+        self.path = Path(path).expanduser().resolve()
+        self.previous = None
+        if self.path.exists():
+            if not allow_existing:
+                raise RemoteError("Benchmark report already exists; choose a new path or reattach with result")
+            previous = decode(self.path.read_text(encoding="utf-8"))
+            if (not isinstance(previous, dict) or previous.get("version") != 1
+                    or not isinstance(previous.get("job"), dict)
+                    or not previous.get("instance") or not previous.get("worker")):
+                raise RemoteError("Benchmark report path already contains unrelated data")
+            self.previous = previous
+        if not self.path.parent.is_dir():
+            raise RemoteError("Benchmark report directory does not exist")
+        self.started = time.monotonic()
+        self.observations = []
+        self.last_observation = None
+
+    def save(self, args, reply, monitor=None):
+        job = reply["job"]
+        if self.previous is not None and (
+                self.previous["instance"] != reply["instance"]
+                or self.previous["worker"] != args.worker
+                or self.previous["job"]["job_id"] != job["job_id"]):
+            raise RemoteError("Benchmark report belongs to a different worker session or job")
+        marker = (job["state"], best_score(job), job.get("best_bound"), job.get("outcome"), job.get("pid"))
+        if marker != self.last_observation:
+            self.observations.append({"observed_seconds": time.monotonic() - self.started,
+                                      "state": job["state"], "best": best_score(job),
+                                      "upper": job.get("best_bound"), "outcome": job.get("outcome"),
+                                      "active_seconds": job.get("active_seconds"), "pid": job.get("pid")})
+            self.last_observation = marker
+        monitoring = {key: getattr(monitor, key, 0) for key in
+                      ("interruptions", "recoveries", "request_count", "request_seconds", "max_request_seconds")}
+        report = {"version": 1, "worker": args.worker, "instance": reply["instance"],
+                  "job": job, "monitoring": monitoring, "observations": self.observations}
+        if hasattr(args, "_worker_info"):
+            report["worker_info"] = args._worker_info
+        if self.previous is not None:
+            report["history"] = [*self.previous.get("history", []), {
+                "observations": self.previous.get("observations", []),
+                "monitoring": self.previous.get("monitoring", {})}]
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                             prefix=".orcas-report-", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(encode(report) + "\n")
+            os.replace(temporary, self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+
 def wait_for_result(messenger, args, instance, job_id, output, progress, initial=None):
     with AttachedRequests(messenger, args, instance) as monitor:
         return collect_result(monitor, args, instance, job_id, output, progress, initial)
@@ -1195,10 +1281,15 @@ def collect_result(monitor, args, instance, job_id, output, progress, initial=No
             reply = monitor.read(payload)
         progress.show(reply)
         job = reply["job"]
+        report = getattr(args, "_run_report", None)
+        if report is not None:
+            report.save(args, reply, monitor)
         if job["state"] in TERMINAL or job["primary_available"] and not answer_saved:
             saved = monitor.read({**payload, "op": "result"})
             if job["state"] in TERMINAL and saved["job"]["state"] != job["state"]:
                 raise RemoteError("Worker returned a changed state for a completed job")
+            if report is not None:
+                report.save(args, saved, monitor)
             code = finish(saved, output, require_uniqueness=getattr(args, "uniqueness", False),
                           progress=progress)
             answer_saved = saved["job"]["primary_available"]
@@ -1264,6 +1355,11 @@ def run_client(args):
     output = OutputFile(args.output) if getattr(args, "output", None) is not None else None
     # Read/compile before connecting; the client input is never written by submission.
     problem = read_problem(args.input) if args.command == "run" else None
+    if getattr(args, "report_file", None) is not None:
+        args._run_report = RunReport(args.report_file, allow_existing=args.command == "result")
+        if ((args.command == "run" and args._run_report.path == args.input.expanduser().resolve())
+                or output is not None and args._run_report.path == output.path.resolve()):
+            raise RemoteError("Benchmark report must differ from the input and output paths")
     pending_submission = False
     accepted_name = None
     try:
@@ -1272,6 +1368,9 @@ def run_client(args):
                 return run_discovery(messenger, args)
             ready = request(messenger, args, {"op": "ping"})
             instance = ready["instance"]
+            args._worker_info = ready
+            if getattr(args, "expected_instance", None) not in {None, instance}:
+                raise RemoteError("Worker session changed; the original benchmark job cannot be reattached")
             if args.command == "stop" and ready.get("keep_best") is not True:
                 raise RemoteError("This worker does not support stopping with its best schedule. The job is unchanged.")
             if args.command == "get" and ready.get("snapshot") is not True:
@@ -1326,6 +1425,8 @@ def run_client(args):
                     raise
                 pending_submission = False
                 accepted_name = accepted["job"]["name"]
+                if getattr(args, "_run_report", None) is not None:
+                    args._run_report.save(args, accepted)
                 if output is None:
                     output = AutomaticOutput(invocation_directory, accepted_name)
                 progress = Progress()
@@ -1478,8 +1579,9 @@ def parser():
             part.add_argument("input", type=Path, help="problem JSON or Echo source")
             part.add_argument("--workers", action=WorkerNames, nargs="+", metavar="NAME",
                               help="experimental cooperative search; first worker supervises unless --supervisor is given")
-            part.add_argument("--cooperative-strategy", choices=("shared", "portfolio", "partition", "neighborhood"), default="shared",
+            part.add_argument("--cooperative-strategy", choices=("shared", "solutions", "bounds", "portfolio", "partition", "neighborhood"), default="shared",
                               help="shared: live CP-SAT cooperation (default); portfolio: no-sharing benchmark control; "
+                                   "solutions/bounds: isolate the sharing channel; "
                                    "partition/neighborhood: experimental references")
             part.add_argument("--backend", choices=("cp_sat", "cbc", "highs", "glpk", "scip"), default="cp_sat")
             part.add_argument("--priority", type=nonnegative, default=0,
@@ -1502,6 +1604,10 @@ def parser():
         if command in {"run", "result", "get", "stop"}:
             part.add_argument("-o", "--output", type=Path,
                               help="save here (run/result/get otherwise create a unique JOB.result.json in the current directory)")
+        if command in {"run", "result"}:
+            part.add_argument("--report-file", type=Path, help=argparse.SUPPRESS)
+        if command == "result":
+            part.add_argument("--expected-instance", help=argparse.SUPPRESS)
     return result
 
 
@@ -1531,7 +1637,7 @@ def main(argv=None):
                     if args.worker is not None:
                         raise RemoteError("Use --workers for shared search; --worker selects a single worker. "
                                           "Use --supervisor to override the first listed worker's supervisor role.")
-                    if args.cooperative_strategy in {"shared", "portfolio"} and args.backend != "cp_sat":
+                    if args.cooperative_strategy in {"shared", "solutions", "bounds", "portfolio"} and args.backend != "cp_sat":
                         raise RemoteError("Continuous cooperative search currently requires --backend cp_sat. "
                                           "Other backends remain available for ordinary single-worker runs.")
                     # A shared run has its own explicit list; the unrelated

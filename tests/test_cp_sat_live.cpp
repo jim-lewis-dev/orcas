@@ -133,6 +133,8 @@ void check_cutoff_fallback() {
             "An imported proof bound must not contradict a native feasible solution");
     SolveOptions options;
     bool sent = false;
+    std::vector<Solution> reported;
+    options.on_solution = [&](Solution candidate) { reported.push_back(std::move(candidate)); };
     options.poll_shared = [&]() -> std::optional<SharedSearchUpdate> {
         if (sent) return std::nullopt;
         sent = true;
@@ -146,6 +148,12 @@ void check_cutoff_fallback() {
     state->options = &options;
     model.GetOrCreate<orcas_cp_sat::ExchangeConfig>()->state = state;
     auto exchange = orcas_cp_sat::start_live_exchange(original, presolved, mapping, response, &model);
+    require(reported.size() == 1 && reported.front().objective_value == 100 &&
+            reported.front().var_values == std::vector<std::int64_t>({1, 0}),
+            "Cutoff-only incumbent must be published while the native exchange is still alive");
+    require(reported.front().solver_version == cp_sat_solver_version() &&
+            reported.front().status == SolveStatus::Feasible,
+            "Imported incumbent publication must preserve solver metadata without claiming proof");
     exchange.reset();
     require(state->cutoff_applied && state->stats.imported_cutoffs == 1 &&
             state->stats.imported_solutions == 0, "Expected exact cutoff fallback for an unmappable candidate");

@@ -44,7 +44,8 @@ class CompletionTests(unittest.TestCase):
         for command, child in subparsers.items():
             with self.subTest(command=command):
                 self.assertEqual(set(self.complete(f"orcas-remote {command} -")),
-                                 set(completion.option_map(child)))
+                                 {flag for flag, action in completion.option_map(child).items()
+                                  if action.help != argparse.SUPPRESS})
         self.assertNotIn("monitor", self.complete("orcas-remote "))
 
     def test_remote_backends_follow_parser_choices_in_both_forms(self):
@@ -146,6 +147,11 @@ class CompletionTests(unittest.TestCase):
                          ["shared"])
         self.assertEqual(self.complete("orcas-remote run model.json --workers alpha beta --cooperative-strategy po"),
                          ["portfolio"])
+        self.assertEqual(self.complete("orcas-remote run model.json --workers alpha beta --cooperative-strategy so"),
+                         ["solutions"])
+        self.assertEqual(self.complete("orcas-remote run model.json --workers alpha beta --cooperative-strategy bo"),
+                         ["bounds"])
+        self.assertNotIn("--report-file", options)
         self.assertIn("--threads", self.complete("orcas-remote run model.json --workers alpha beta --t"))
 
     def test_query_is_read_only_and_targets_one_worker(self):

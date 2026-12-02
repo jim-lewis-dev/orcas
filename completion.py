@@ -250,12 +250,14 @@ def complete(line, point, command):
         elif current.startswith("-o") and "-o" in options and len(current) > 2:
             pending, prefix, lead = options["-o"], current[2:], "-o"
         elif current.startswith("-"):
-            return "plain", current, sorted(flag for flag in options if flag.startswith(current))
+            return "plain", current, sorted(flag for flag, action in options.items()
+                                             if flag.startswith(current) and action.help != argparse.SUPPRESS)
     if pending is None:
         positions = [action for action in parser._actions if not action.option_strings]
         pending = positions[len(positional)] if len(positional) < len(positions) else None
     if pending is None:
-        return "plain", current, sorted(options) if not current and not end_options else []
+        return "plain", current, sorted(flag for flag, action in options.items()
+                                         if action.help != argparse.SUPPRESS) if not current and not end_options else []
     mode, candidates = action_candidates(pending, prefix, values)
     return mode, current, sorted({lead + item for item in candidates
                                  if item.startswith(prefix) and item.isprintable()})

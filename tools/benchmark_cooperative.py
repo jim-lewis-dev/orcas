@@ -2,22 +2,29 @@
 """Compare single computers, an independent portfolio and live sharing fairly."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import copy
 import datetime
 import hashlib
 import json
+import fcntl
 import pathlib
 import re
 import shlex
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+IMPORT_KEYS = ("imported_solutions", "imported_bounds", "imported_cutoffs")
+SHARING_MODES = {"solutions", "bounds", "shared"}
 
 
 def positive(value):
@@ -51,26 +58,65 @@ def parser():
     result.add_argument("model", nargs="?", type=pathlib.Path, help="problem JSON or Echo input; otherwise use --suite")
     result.add_argument("--suite", action="store_true", help="use benchmarks/suite.json")
     result.add_argument("--cases", nargs="+", metavar="NAME", help="select named suite cases")
-    result.add_argument("--workers", required=True, nargs="+", type=worker_name, metavar="NAME", help="at least two participating worker names, separated by spaces")
+    result.add_argument("--workers", nargs="+", type=worker_name, metavar="NAME", help="at least two participating worker names, separated by spaces")
     result.add_argument("--supervisor", type=worker_name, help="shared-job supervisor (default: first selected worker)")
     result.add_argument("--server", help="broker URL (otherwise normal ORCAS defaults)")
     result.add_argument("--seeds", nargs="+", type=nonnegative, default=[1, 2, 3], help="space-separated seeds (default: 1 2 3)")
     result.add_argument("--time-limit", type=positive, default=900, help="active seconds per run (default: 900)")
     result.add_argument("--threads", type=positive, default=8, help="threads per computer, identical across cases (default: 8)")
-    result.add_argument("--modes", nargs="+", choices=("portfolio", "shared", "partition", "neighborhood"),
-                        default=["portfolio", "shared"], help="cooperative comparisons; singles always run (default: portfolio shared)")
+    result.add_argument("--modes", nargs="+", choices=("portfolio", "solutions", "bounds", "shared", "partition", "neighborhood"),
+                        default=["portfolio", "solutions", "bounds", "shared"],
+                        help="cooperative comparisons; singles always run (default: portfolio solutions bounds shared)")
     result.add_argument("--targets", nargs="+", type=int, help="utility targets for a single input model")
     result.add_argument("--optimum", type=int, help="known optimum for a single input; never passed to the solver")
     result.add_argument("--use-hint", action="store_true", help="retain the input's embedded schedule identically in every run")
     result.add_argument("--keep-results", action="store_true", help="keep full solved schedules as well as logs and measurements")
     result.add_argument("--plan", action="store_true", help="prepare inputs and print the run plan without submitting jobs")
+    result.add_argument("--reanalyze", type=pathlib.Path, metavar="RESULTS", help="rebuild a previous report from its saved logs and measurements; submit no jobs")
+    result.add_argument("--resume", type=pathlib.Path, metavar="RESULTS", help="continue a saved plan, reattaching unfinished jobs without resubmitting them")
+    result.add_argument("--warmup-seconds", type=nonnegative, default=30, help="measure initial single-worker and shared warmups separately (default: 30; 0 disables)")
     return result
+
+
+def atomic_json(path, value):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def process_token(pid):
+    try:
+        return pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def result_command(args, receipt, worker, mode, output):
+    if not isinstance(receipt.get("instance"), str) or not receipt["instance"]:
+        raise ValueError("The original worker session is unknown; inspect the worker before resuming this case")
+    name = receipt.get("job", {}).get("name")
+    if not isinstance(name, str) or not name:
+        raise ValueError("The original job is unknown; inspect the worker before resuming this case")
+    argv = [sys.executable, str(ROOT / "remote.py"), "result", name,
+            "--worker" if mode == "single" else "--supervisor", worker,
+            "--expected-instance", receipt["instance"], "-o", str(output),
+            "--report-file", str(report_path(output))]
+    if args.server:
+        argv.extend(["--server", args.server])
+    return argv
+
+
+def report_path(output):
+    output = pathlib.Path(output)
+    stem = output.name.removesuffix(".result.json") if output.name.endswith(".result.json") else output.stem
+    return output.with_name(stem + ".report.json")
 
 
 def command(args, model, mode, worker, seed, output):
     result = [sys.executable, str(ROOT / "remote.py"), "run", str(model),
               "--backend", "cp_sat", "--worker" if mode == "single" else "--supervisor", worker,
-              "--seed", str(seed), "--time-limit", str(args.time_limit), "-o", str(output)]
+              "--seed", str(seed), "--time-limit", str(args.time_limit), "-o", str(output),
+              "--report-file", str(report_path(output))]
     if mode != "single":
         result.extend(["--workers", *args.workers, "--cooperative-strategy", mode])
     if args.threads is not None:
@@ -80,7 +126,52 @@ def command(args, model, mode, worker, seed, output):
     return result
 
 
-def run_case(args, spec, mode, worker, seed, folder, number):
+class RunControl:
+    """Detach all clients in a wave without cancelling their remote jobs."""
+
+    def __init__(self):
+        self.interrupted = threading.Event()
+        self.lock = threading.Lock()
+        self.output_lock = threading.Lock()
+        self.processes = set()
+
+    def emit(self, text, end="\n"):
+        with self.output_lock:
+            print(text, end=end, flush=True)
+
+    def register(self, process):
+        with self.lock:
+            self.processes.add(process)
+            if self.interrupted.is_set() and process.poll() is None:
+                process.send_signal(signal.SIGINT)
+
+    def unregister(self, process):
+        with self.lock:
+            self.processes.discard(process)
+
+    def detach(self):
+        self.interrupted.set()
+        with self.lock:
+            processes = list(self.processes)
+        for process in processes:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+        deadline = time.monotonic() + 5
+        for process in processes:
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.terminate()
+        deadline = time.monotonic() + 2
+        for process in processes:
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+def run_case(args, spec, mode, worker, seed, folder, number, control=None, prefix=False, warmup=False, previous=None):
+    control = control or RunControl()
     stem = f"case_{number:03d}"
     output, log_path = folder / f"{stem}.result.json", folder / f"{stem}.log"
     argv = command(args, spec["prepared_model"], mode, worker, seed, output)
@@ -92,6 +183,9 @@ def run_case(args, spec, mode, worker, seed, folder, number):
         "workers": [worker] if mode == "single" else args.workers,
         "worker_count": 1 if mode == "single" else len(args.workers),
         "seed": seed,
+        "worker_seeds": ({worker: seed} if mode == "single" else {
+            name: (seed + 104729 * index) % 2147483648 for index, name in enumerate(args.workers)
+        }),
         "time_limit": args.time_limit,
         "threads": args.threads,
         "command": argv,
@@ -110,36 +204,53 @@ def run_case(args, spec, mode, worker, seed, folder, number):
         "target_observed_seconds": {},
         "time_limit_reached": False,
         "connection_losses": 0,
+        "monitoring_recoveries": 0,
+        "report": f"{stem}.report.json",
         "progress": []
     }
-    print(f"\nRun {number}: {spec['name']}, {mode}, seed {seed}, worker {worker}", flush=True)
+    if previous is not None:
+        record = copy.deepcopy(previous)
+        if record.get("client_pid") and record.get("client_token") == process_token(record["client_pid"]):
+            raise ValueError(f"Case {number} still has a running client; do not attach twice")
+        receipt_path = folder / record["report"]
+        if not receipt_path.exists():
+            raise ValueError(f"Case {number}: submission may have succeeded, but no worker receipt is available. "
+                             f"Run orcas-remote list --all and reconcile this case before continuing; no job was resubmitted")
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        argv = result_command(args, receipt, worker, mode, output)
+        record["resumed"] = True
+        record.setdefault("resume_commands", []).append(argv)
+        record["interrupted"] = False
+    record.update(case_number=number, warmup=warmup, completed=False)
+    state_path = folder / f"{stem}.state.json"
+    atomic_json(state_path, record)
+    control.emit(f"\nRun {number}: {spec['name']}, {mode}, seed {seed}, worker {worker}")
     start = time.monotonic()
-    interrupted = False
-    with log_path.open("w", encoding="utf-8") as log:
+    previous_elapsed = record.get("wall_elapsed_seconds", 0.0) if previous is not None else 0.0
+    with log_path.open("a" if previous is not None else "w", encoding="utf-8") as log:
+        if previous is not None:
+            log.write("Benchmark reattached to the existing job; observed times are not a continuous measurement.\n")
         process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True, bufsize=1, start_new_session=True)
+        control.register(process)
+        record.update(client_pid=process.pid, client_token=process_token(process.pid))
+        atomic_json(state_path, record)
         try:
             for line in process.stdout:
-                print(line, end="", flush=True)
+                control.emit((f"[{number:03d} {worker}] " if prefix else "") + line, end="")
                 log.write(line)
                 log.flush()
-                observe(record, line, time.monotonic() - start)
+                observe(record, line, previous_elapsed + time.monotonic() - start)
+                atomic_json(state_path, record)
         except KeyboardInterrupt:
-            interrupted = True
-            process.send_signal(signal.SIGINT)
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+            control.detach()
         finally:
             record["returncode"] = process.wait()
             process.stdout.close()
-    record["wall_elapsed_seconds"] = time.monotonic() - start
-    record["interrupted"] = interrupted
+            control.unregister(process)
+    record["wall_elapsed_seconds"] = previous_elapsed + time.monotonic() - start
+    record["interrupted"] = control.interrupted.is_set()
+    record["completed"] = not record["interrupted"]
     if output.exists():
         try:
             saved = json.loads(output.read_text(encoding="utf-8"))
@@ -151,18 +262,72 @@ def run_case(args, spec, mode, worker, seed, folder, number):
                 raise ValueError("Missing feasible or optimal result metadata")
         except (OSError, ValueError, TypeError, AttributeError) as error:
             record["result_read_error"] = str(error)
+    read_terminal_report(record, folder)
+    if record.get("terminal_state") not in {"succeeded", "failed", "cancelled"} and record["returncode"] != 0:
+        record["completed"] = False
     finish_record(record)
     if output.exists():
         if args.keep_results or record.get("validation_error") or record.get("result_read_error"):
             record["result"] = output.name
         else:
             output.unlink()
+    atomic_json(state_path, record)
     return record
+
+
+def monitoring_event(record, line):
+    plain = ANSI.sub("", line).strip()
+    plain = re.sub(r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\]\s*", "", plain)
+    if plain.startswith(("Monitoring interrupted:", "Connection lost:")):
+        record["connection_losses"] = record.get("connection_losses", 0) + 1
+    if plain.startswith(("Monitoring resumed:", "Connection restored:")):
+        record["monitoring_recoveries"] = record.get("monitoring_recoveries", 0) + 1
+
+
+def read_terminal_report(record, folder):
+    name = record.get("report") or pathlib.Path(record["log"]).with_suffix(".report.json").name
+    path = folder / name
+    if not path.exists():
+        return
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, dict) or value.get("version") != 1 or not isinstance(value.get("job"), dict):
+            raise ValueError("Invalid terminal report")
+        job = value["job"]
+        record["terminal_state"] = job.get("state")
+        record["report"] = name
+        record["worker_instance"] = value.get("instance")
+        for source, target in (("active_seconds", "reported_active_seconds"),
+                               ("elapsed_seconds", "reported_elapsed_seconds"),
+                               ("best_score", "objective"), ("best_bound", "upper_bound")):
+            if job.get(source) is not None:
+                record[target] = job[source]
+        if job.get("outcome") is not None:
+            record["status"] = job["outcome"]
+        if job.get("stop_reason") == "time_limit":
+            record["time_limit_reached"] = True
+        metadata = record.setdefault("metadata", {})
+        if "backend" in job:
+            metadata.setdefault("backend", job["backend"])
+        if "settings" in job:
+            record["requested_settings"] = job["settings"]
+        if isinstance(job.get("cooperative"), dict):
+            cooperative = metadata.setdefault("cooperative", {})
+            cooperative.update(job["cooperative"])
+            if isinstance(job.get("participants"), dict):
+                cooperative["participants"] = job["participants"]
+        monitoring = value.get("monitoring", {})
+        for source, target in (("interruptions", "connection_losses"), ("recoveries", "monitoring_recoveries")):
+            if type(monitoring.get(source)) is int and monitoring[source] >= 0:
+                record[target] = max(record.get(target, 0), monitoring[source])
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        record["report_read_error"] = str(error)
 
 
 def observe(record, line, elapsed):
     """Client-observed times include network and polling delay."""
     plain = ANSI.sub("", line).strip()
+    monitoring_event(record, plain)
     match = re.search(r"^Job:\s+(\S+)", plain)
     if match:
         record["job_id"] = match.group(1)
@@ -173,8 +338,6 @@ def observe(record, line, elapsed):
         record["status"] = plain.partition(":")[2].strip()
     if "Time limit reached" in plain:
         record["time_limit_reached"] = True
-    if plain.startswith("Connection lost:"):
-        record["connection_losses"] += 1
     terminal = re.match(r"^(optimal|feasible):\s+utility\s+(" + NUMBER + r")", plain)
     score = re.search(r"Best score:\s*(" + NUMBER + r")", plain)
     bound = re.search(r"Upper bound:\s*(" + NUMBER + r")", plain)
@@ -212,9 +375,33 @@ def finish_record(record):
         record["validation_error"] = "Result contradicts the supplied known optimum"
     cooperative = record.get("metadata", {}).get("cooperative") or {}
     sharing = cooperative.get("sharing") or {}
-    record["native_imports"] = {key: sharing.get(key, 0) for key in
-                                ("imported_solutions", "imported_bounds", "imported_cutoffs")}
-    record["sharing_rejections"] = sum(sharing.get(key, 0) for key in ("rejected", "rejected_envelopes"))
+    def count(values, key):
+        value = values.get(key)
+        return value if type(value) is int and value >= 0 else None
+    def telemetry(values):
+        values = values if isinstance(values, dict) else {}
+        result = {key: count(values, key) for key in IMPORT_KEYS}
+        rejected = [count(values, key) for key in ("rejected", "rejected_envelopes")]
+        result["rejected"] = sum(rejected) if all(value is not None for value in rejected) else None
+        return result
+    aggregate = telemetry(sharing)
+    record["native_imports"] = {key: aggregate[key] for key in IMPORT_KEYS}
+    record["sharing_rejections"] = aggregate["rejected"]
+    record["participant_imports"] = {
+        name: telemetry(peer.get("sharing")) for name, peer in (cooperative.get("participants") or {}).items()
+        if isinstance(peer, dict)
+    }
+    expected_workers = record.get("workers", [])
+    record["sharing_telemetry_available"] = (
+        bool(expected_workers) and all(value is not None for value in aggregate.values())
+        and all(name in record["participant_imports"]
+                and all(value is not None for value in record["participant_imports"][name].values())
+                for name in expected_workers)
+    )
+    forbidden = {"portfolio": IMPORT_KEYS, "solutions": ("imported_bounds",),
+                 "bounds": ("imported_solutions", "imported_cutoffs")}.get(record["mode"], ())
+    if any((record["native_imports"].get(key) or 0) > 0 for key in forbidden):
+        record["validation_error"] = "Native imports contradict the selected sharing mode"
     record["worker_active_seconds"] = (record["reported_active_seconds"] if record["mode"] == "single"
                                        else cooperative.get("worker_active_seconds"))
     record["too_fast_for_performance"] = (not record["proof_censored"]
@@ -269,134 +456,419 @@ def case_order(workers, modes, supervisor, rotation):
     return cases[offset:] + cases[:offset]
 
 
+def run_waves(workers, modes, supervisor, rotation):
+    waves = [[("single", worker) for worker in workers]] + [[(mode, supervisor)] for mode in modes]
+    offset = rotation % len(waves)
+    return waves[offset:] + waves[:offset]
+
+
+def performance_issue(item):
+    if any(item.get(key) for key in ("validation_error", "result_read_error", "report_read_error", "log_read_error", "interrupted", "resumed")):
+        return "run or validation error"
+    if item.get("returncode", 0) != 0:
+        return "client failed"
+    if item.get("too_fast_for_performance"):
+        return "finished in under 5 active seconds"
+    if item.get("connection_losses", 0):
+        return "monitoring interrupted; observed timing includes an outage"
+    if item["mode"] != "single":
+        if not item.get("sharing_telemetry_available"):
+            return "sharing telemetry unavailable"
+        if item.get("sharing_rejections"):
+            return "sharing rejected data"
+        if item["mode"] in SHARING_MODES and not sum(item.get("native_imports", {}).values()):
+            return "no native imports; benefit cannot be attributed to sharing"
+    return None
+
+
 def comparisons(records):
     """Never turn a timeout or an objective ratio into a proof-time speedup."""
     groups = {}
     for item in records:
-        groups.setdefault((item["model"], item["seed"]), []).append(item)
+        key = (item["model"], item["seed"], item.get("model_sha256"), item.get("threads"), item.get("time_limit"))
+        groups.setdefault(key, []).append(item)
     pairs = []
-    for (model, seed), items in groups.items():
-        for shared in (item for item in items if item["mode"] == "shared"):
-            for baseline in (item for item in items if item["mode"] in {"single", "portfolio"}):
+    for (model, seed, model_hash, threads, limit), items in groups.items():
+        for shared in (item for item in items if item["mode"] in SHARING_MODES):
+            for baseline in sorted((item for item in items if item["mode"] in {"single", "portfolio"}),
+                                   key=lambda item: item["mode"] != "portfolio"):
                 times = (baseline.get("proof_observed_seconds"), shared.get("proof_observed_seconds"))
-                valid = (all(value is not None and value > 0 for value in times)
+                issue = performance_issue(baseline) or performance_issue(shared)
+                valid = (issue is None and all(value is not None and value > 0 for value in times)
                          and baseline.get("status") == shared.get("status") == "optimal"
-                         and baseline.get("objective") == shared.get("objective")
-                         and not any(item.get("validation_error") or item.get("result_read_error")
-                                     or item.get("sharing_rejections", 0) for item in (baseline, shared)))
-                pairs.append({"model": model, "seed": seed, "baseline": baseline["mode"],
+                         and baseline.get("objective") == shared.get("objective"))
+                targets = {}
+                for target in set(baseline.get("target_observed_seconds", {})) & set(shared.get("target_observed_seconds", {})):
+                    before, after = baseline["target_observed_seconds"][target], shared["target_observed_seconds"][target]
+                    targets[target] = before / after if issue is None and before >= 5 and after >= 5 else None
+                pairs.append({"model": model, "seed": seed, "mode": shared["mode"],
+                              "model_sha256": model_hash, "threads": threads, "time_limit": limit,
+                              "baseline": baseline["mode"],
+                              "interpretation": ("effect of sharing at equal worker resources" if baseline["mode"] == "portfolio"
+                                                 else "additional-computer comparison; not an isolated sharing effect"),
                               "worker": baseline["worker"], "paired_proofs_complete": valid,
-                              "observed_proof_speedup": times[0] / times[1] if valid else None})
+                              "exclusion": issue or (None if valid else "both matching proofs were not completed"),
+                              "observed_proof_speedup": times[0] / times[1] if valid else None,
+                              "observed_target_speedups": targets})
     return pairs
+
+
+def repeated_comparisons(pairs):
+    groups = {}
+    for pair in pairs:
+        key = tuple(pair.get(field) for field in ("model", "model_sha256", "threads", "time_limit", "mode", "baseline", "worker"))
+        groups.setdefault(key, []).append(pair)
+    result = []
+    for key, samples in groups.items():
+        ratios = [sample["observed_proof_speedup"] for sample in samples if sample["observed_proof_speedup"] is not None]
+        targets = sorted({target for sample in samples for target in sample["observed_target_speedups"]}, key=float)
+        result.append({**dict(zip(("model", "model_sha256", "threads", "time_limit", "mode", "baseline", "worker"), key)),
+                       "seeds": [sample["seed"] for sample in samples], "pairs": len(samples),
+                       "completed_proof_pairs": len(ratios),
+                       "median_completed_proof_ratio": statistics.median(ratios) if len(ratios) >= 2 else None,
+                       "target_pairs": {target: {
+                           "completed": sum(sample["observed_target_speedups"].get(target) is not None for sample in samples),
+                           "median_completed_ratio": statistics.median(values) if len(values := [
+                               sample["observed_target_speedups"][target] for sample in samples
+                               if sample["observed_target_speedups"].get(target) is not None]) >= 2 else None
+                       } for target in targets}})
+    return result
 
 
 def write_summary(report, folder):
     report["comparisons"] = comparisons(report["cases"])
-    (folder / "results.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    report["repeated_comparisons"] = repeated_comparisons(report["comparisons"])
+    atomic_json(folder / "results.json", report)
     lines = ["ORCAS cooperative benchmark", "",
              "Observed times include polling and communication. Timeouts are censored, not completed proofs.",
-             "Portfolio and shared use the same workers and settings; shared imports remote discoveries.", ""]
-    rows = [["MODEL", "MODE", "WORKER", "SEED", "BEST", "UPPER", "FIRST", "PROOF", "ACTIVE", "IMPORTS", "REJECTED"]]
+             "Modes: portfolio = none; solutions = schedules/cutoffs; bounds = proof bounds; shared = both.",
+             "Primary evidence is sharing versus portfolio with identical computers and per-worker seeds.",
+             "Single-worker comparisons include extra computing resources. Three instances do not establish general speedup.",
+             "Ratios exclude outages, invalid runs, missing sharing telemetry and proofs under 5 active seconds.", ""]
+    rows = [["MODEL", "MODE", "WORKER", "SEED", "STATUS", "BEST", "UPPER", "FIRST", "PROOF", "ACTIVE", "INTERRUPTS"]]
     for item in report["cases"]:
         best = "-" if item["objective"] is None else f"{item['objective']:g}"
         bound = "-" if item["upper_bound"] is None else f"{item['upper_bound']:g}"
-        proof = "censored" if item.get("proof_censored", True) else str(item["status"])
+        proof = "censored" if item.get("proof_censored", True) else (
+            f"{item['proof_observed_seconds']:.2f}s" if item.get("proof_observed_seconds") is not None else "unavailable")
         active = "-" if item["reported_active_seconds"] is None else f"{item['reported_active_seconds']:.2f}s"
         first = "-" if item["first_feasible_observed_seconds"] is None else f"{item['first_feasible_observed_seconds']:.2f}s"
-        imports = sum(item.get("native_imports", {}).values())
-        rows.append([item["model"], item["mode"], item["worker"], str(item["seed"]), best, bound, first,
-                     proof, active, str(imports), str(item.get("sharing_rejections", 0))])
+        rows.append([item["model"], item["mode"], item["worker"], str(item["seed"]), str(item["status"] or "unknown"), best, bound, first,
+                     proof, active, str(item.get("connection_losses", 0))])
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines.extend("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip() for row in rows)
-    lines += ["", "IMPORTS counts native accepted schedules, global bounds and cutoffs; receipt alone does not count."]
+    lines += ["", "Per-worker native imports: solutions / cutoffs / bounds / rejected. '-' means unavailable."]
+    for item in report["cases"]:
+        if item["mode"] == "single":
+            continue
+        workers = item.get("participant_imports", {})
+        for name in item.get("workers", [item["worker"]]):
+            counters = workers.get(name, {})
+            values = [str(counters[key]) if counters.get(key) is not None else "-"
+                      for key in ("imported_solutions", "imported_cutoffs", "imported_bounds", "rejected")]
+            lines.append(f"{item['model']} {item['mode']} seed {item['seed']} {name}: " + " / ".join(values))
+    lines += ["", "Target times are client-observed wall seconds; a dash is not a completed target."]
+    for item in report["cases"]:
+        targets = [f"{target}: " + (f"{item['target_observed_seconds'][str(target)]:.2f}s"
+                   if str(target) in item["target_observed_seconds"] else item["target_outcomes"][str(target)])
+                   for target in item.get("targets", [])]
+        if targets:
+            lines.append(f"{item['model']} {item['mode']} {item['worker']} seed {item['seed']}: " + "; ".join(targets))
     measured = [item for item in report["comparisons"] if item["paired_proofs_complete"]]
     lines += ["", f"Completed proof pairs: {len(measured)}/{len(report['comparisons'])}",
               "No proof-time speedup is assigned to a pair with a timeout."]
     for item in measured:
-        lines.append(f"{item['model']} seed {item['seed']}: shared vs {item['baseline']} {item['worker']}: "
+        lines.append(f"{item['model']} seed {item['seed']}: {item['mode']} vs {item['baseline']} {item['worker']}: "
                      f"{item['observed_proof_speedup']:.2f}x observed proof-time ratio")
+    lines += ["", "Repeated pairs: medians describe completed pairs only; censored/excluded pairs remain in the denominator."]
+    for item in report["repeated_comparisons"]:
+        ratio = item["median_completed_proof_ratio"]
+        lines.append(f"{item['model']} {item['mode']} vs {item['baseline']} {item['worker']}: "
+                     f"{item['completed_proof_pairs']}/{item['pairs']} proof pairs" +
+                     (f"; median {ratio:.2f}x" if ratio is not None else "; insufficient completed repeats"))
     if any(item.get("too_fast_for_performance") for item in report["cases"]):
         lines += ["", "Cases finishing in under 5 active seconds are correctness checks, not performance evidence."]
     if any(item.get("sharing_rejections", 0) for item in report["cases"]):
         lines += ["", "Sharing rejected data in at least one run. Investigate its log and metadata before drawing performance conclusions."]
-    if any(item["mode"] == "shared" and not sum(item.get("native_imports", {}).values()) for item in report["cases"]):
+    if any(item["mode"] in SHARING_MODES and item.get("sharing_telemetry_available")
+           and not sum(item.get("native_imports", {}).values()) for item in report["cases"]):
         lines += ["", "Some shared runs accepted no remote discoveries. Their timings alone do not demonstrate a benefit from sharing."]
-    (folder / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if any(item["mode"] != "single" and not item.get("sharing_telemetry_available") for item in report["cases"]):
+        lines += ["", "Some runs lack complete sharing telemetry. Missing counters are not zero imports."]
+    if report.get("warmups"):
+        lines += ["", "Initial warmups (measured separately; shorter budget, no cache flushing):"]
+        for item in report["warmups"]:
+            lines.append(f"Case {item['case_number']:03d} {item['model']} {item['mode']} {item['worker']}: "
+                         f"status {item['status']}; best {item['objective']}; upper {item['upper_bound']}; "
+                         f"active {item.get('reported_active_seconds')}s; wall {item.get('wall_elapsed_seconds')}s; "
+                         f"imports {item.get('native_imports')}; interruptions {item.get('connection_losses', 0)}")
+        lines.append("Warmup progress, targets and per-worker counters are retained in results.json; warmups are excluded from paired ratios.")
+    temporary = folder / "summary.txt.tmp"
+    temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    temporary.replace(folder / "summary.txt")
+
+
+def result_folder(value):
+    path = value.expanduser().resolve()
+    return path.parent if path.is_file() else path
+
+
+def reanalyze(folder):
+    report = json.loads((folder / "results.json").read_text(encoding="utf-8"))
+    for record in report.get("cases", []) + report.get("warmups", []):
+        path = folder / record["log"]
+        if path.is_file():
+            record["connection_losses"] = 0
+            record["monitoring_recoveries"] = 0
+            for line in path.read_text(encoding="utf-8").splitlines():
+                monitoring_event(record, line)
+        else:
+            record["log_read_error"] = "Original log is unavailable; interruption count cannot be verified"
+        read_terminal_report(record, folder)
+        finish_record(record)
+    report["reanalyzed"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    write_summary(report, folder)
+    print(f"Reanalyzed {len(report['cases'])} runs without submitting work. Results: {folder / 'summary.txt'}")
+    return 0
+
+
+def make_plan(args, specifications):
+    plan = []
+    number = 0
+    def add_wave(spec, jobs, seed, limit, warmup=False):
+        nonlocal number
+        wave = []
+        for mode, worker in jobs:
+            number += 1
+            wave.append({"number": number, "model": spec["name"], "mode": mode, "worker": worker,
+                         "seed": seed, "time_limit": limit, "warmup": warmup})
+        plan.append(wave)
+    supervisor = args.supervisor or args.workers[0]
+    if args.warmup_seconds:
+        first = specifications[0]
+        add_wave(first, [("single", worker) for worker in args.workers], args.seeds[0], args.warmup_seconds, True)
+        add_wave(first, [("shared", supervisor)], args.seeds[0], args.warmup_seconds, True)
+    for model_index, spec in enumerate(specifications):
+        for seed_index, seed in enumerate(args.seeds):
+            for jobs in run_waves(args.workers, args.modes, supervisor, model_index + seed_index):
+                add_wave(spec, jobs, seed, args.time_limit)
+    return plan
+
+
+def put_record(report, record):
+    key = "warmups" if record.get("warmup") else "cases"
+    records = report.setdefault(key, [])
+    records[:] = [item for item in records if item.get("case_number") != record["case_number"]]
+    records.append(record)
+    records.sort(key=lambda item: item["case_number"])
+
+
+def restore_records(report, folder):
+    for wave in report["plan"]:
+        for case in wave:
+            path = folder / f"case_{case['number']:03d}.state.json"
+            if not path.exists():
+                continue
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if not record.get("completed"):
+                if record.get("client_pid") and record.get("client_token") == process_token(record["client_pid"]):
+                    raise ValueError(f"Case {case['number']} still has a running client; stop that benchmark client before resuming")
+                report_path = folder / record["report"]
+                if not report_path.is_file():
+                    raise ValueError(f"Case {case['number']} has no worker receipt. Its submission may have succeeded. "
+                                     "Inspect orcas-remote list --all and reconcile that case; no work was resubmitted")
+                receipt = json.loads(report_path.read_text(encoding="utf-8"))
+                result_command(argparse.Namespace(server=report["configuration"].get("server")), receipt,
+                               case["worker"], case["mode"], folder / f"case_{case['number']:03d}.result.json")
+                output = folder / f"case_{case['number']:03d}.result.json"
+                job = receipt.get("job", {})
+                terminal = job.get("state") in {"succeeded", "failed", "cancelled"}
+                if terminal and (output.exists() or job.get("outcome") not in {"feasible", "optimal"}):
+                    read_terminal_report(record, folder)
+                    record.update(completed=True, interrupted=False, resumed=True,
+                                  returncode=0 if job.get("state") == "succeeded" else 1)
+                    if output.exists():
+                        solution = json.loads(output.read_text(encoding="utf-8"))["solution"]
+                        record.update(status=solution["status"], objective=solution["objective"],
+                                      upper_bound=solution.get("best_bound"), result=output.name)
+                    finish_record(record)
+                    atomic_json(path, record)
+            finish_record(record)
+            put_record(report, record)
+
+
+def verify_resume_revision(report):
+    checked = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    current = checked.stdout.strip() if checked.returncode == 0 else None
+    original = report.get("revision")
+    if not original or not current or current != original:
+        raise ValueError("Cannot resume across different or unverifiable Git revisions. "
+                         "Use --reanalyze for existing measurements, or prepare a new benchmark plan")
+
+
+def execute_wave(args, wave, specifications, folder, report):
+    control = RunControl()
+    records = {item["case_number"]: item for item in report["cases"] + report.get("warmups", [])}
+    pending = [case for case in wave if not records.get(case["number"], {}).get("completed")]
+    if not pending:
+        return [], False
+    completed = []
+    errors = []
+    with ThreadPoolExecutor(max_workers=len(pending)) as pool:
+        futures = {}
+        for case in pending:
+            options = copy.copy(args)
+            options.time_limit = case["time_limit"]
+            future = pool.submit(run_case, options, specifications[case["model"]], case["mode"], case["worker"],
+                                 case["seed"], folder, case["number"], control, len(pending) > 1,
+                                 case["warmup"], records.get(case["number"]))
+            futures[future] = case
+        observed = set()
+        def consume(future):
+            observed.add(future)
+            try:
+                record = future.result()
+            except (OSError, ValueError, TypeError) as error:
+                errors.append(f"Case {futures[future]['number']}: {error}")
+                return
+            completed.append(record)
+            put_record(report, record)
+            write_summary(report, folder)
+        try:
+            for future in as_completed(futures):
+                consume(future)
+        except KeyboardInterrupt:
+            control.detach()
+            for future in futures:
+                if future not in observed:
+                    consume(future)
+    if errors:
+        raise ValueError("; ".join(errors))
+    return completed, control.interrupted.is_set()
+
+
+def case_error(record):
+    if any(record.get(key) for key in ("validation_error", "result_read_error", "report_read_error", "sharing_rejections")):
+        return "validation or telemetry error"
+    normal_timeout = record.get("time_limit_reached") and record.get("status") == "unknown"
+    if record.get("returncode", 0) != 0 and not normal_timeout:
+        return "client or solve failed"
+    if record["mode"] != "single" and not record.get("sharing_telemetry_available"):
+        return "sharing telemetry unavailable"
+    return None
+
+
+def run_plan(args, report, folder):
+    specifications = {spec["name"]: spec for spec in report["models"]}
+    for spec in specifications.values():
+        prepared = folder / pathlib.Path(spec["prepared_model"]).name
+        if hashlib.sha256(prepared.read_bytes()).hexdigest() != spec["sha256"]:
+            raise ValueError(f"Frozen input changed: {prepared.name}")
+        spec["prepared_model"] = str(prepared)
+    plan = report["plan"]
+    total = sum(len(wave) for wave in plan)
+    budget = sum(max(case["time_limit"] for case in wave) for wave in plan)
+    warmups = sum(case["warmup"] for wave in plan for case in wave)
+    print(f"Results: {folder}\n{total - warmups} comparison runs and {warmups} measured warmup runs in {len(plan)} waves.")
+    print(f"Maximum active wall budget: {budget / 3600:.2f} hours plus queuing, startup and communication.")
+    print("Single-worker baselines run together on separate computers. Each cooperative run has its own wave.")
+    print("Primary comparison: each sharing mode versus the matched two-computer portfolio. Singles provide context.")
+    print("Keep these workers free of unrelated solves. Warmups measure initial use; caches are not flushed.")
+    for wave_number, wave in enumerate(plan, 1):
+        cases = "; ".join(f"{case['number']:03d} {case['model']} {case['mode']} {case['worker']} seed {case['seed']}" for case in wave)
+        print(f"Wave {wave_number:02d} ({wave[0]['time_limit']}s{' warmup' if wave[0]['warmup'] else ''}): {cases}")
+    if args.plan:
+        return 0
+    for record in report["cases"] + report.get("warmups", []):
+        if record.get("completed") and case_error(record):
+            raise ValueError(f"Case {record['case_number']} remains blocked: {case_error(record)}. "
+                             "Resuming must not bypass a failed validation")
+    for wave in plan:
+        records, interrupted = execute_wave(args, wave, specifications, folder, report)
+        if interrupted:
+            print("Benchmark detached from all clients in this wave; remote jobs were not cancelled.")
+            for record in records:
+                if not record.get("interrupted"):
+                    continue
+                follow = ["orcas-remote", "stop", record["job_id"]] if record.get("job_id") else ["orcas-remote", "list"]
+                follow.extend(["--worker" if record["mode"] == "single" else "--supervisor", record["worker"]])
+                if args.server:
+                    follow.extend(["--server", args.server])
+                print("Inspect or stop: " + shlex.join(follow))
+            print(f"Resume the saved plan with: {sys.executable} tools/benchmark_cooperative.py --resume {shlex.quote(str(folder))}")
+            return 130
+        for record in records:
+            if case_error(record):
+                print(f"Case {record['case_number']} needs inspection before further comparisons; results and logs are retained.")
+                print(f"Results: {folder / 'results.json'}")
+                return 1
+    print(f"Completed {len(report['cases'])} comparison runs. Summary: {folder / 'summary.txt'}")
+    return 0
 
 
 def main(argv=None):
     arguments = parser()
     args = arguments.parse_args(argv)
-    if bool(args.model) == args.suite:
-        arguments.error("choose a model or --suite")
-    if args.cases and not args.suite or args.suite and (args.targets or args.optimum is not None):
-        arguments.error("--cases requires --suite; --targets and --optimum apply to a single model")
-    if len(args.workers) < 2 or len(set(args.workers)) != len(args.workers):
-        arguments.error("--workers requires at least two distinct names")
-    if len(set(args.seeds)) != len(args.seeds) or len(set(args.modes)) != len(args.modes):
-        arguments.error("seeds and modes must be distinct")
-    supervisor = args.supervisor or args.workers[0]
-    build = ROOT / "build"
-    build.mkdir(exist_ok=True)
-    timestamp = datetime.datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
-    folder = pathlib.Path(tempfile.mkdtemp(prefix=f"cooperative_benchmark_{timestamp}_", dir=build))
+    if args.reanalyze and args.resume:
+        arguments.error("choose --reanalyze or --resume")
+    if args.reanalyze or args.resume:
+        allowed = {"--reanalyze" if args.reanalyze else "--resume", "--plan"}
+        raw = list(argv) if argv is not None else sys.argv[1:]
+        if any(value.startswith("--") and value.split("=", 1)[0] not in allowed for value in raw):
+            arguments.error("saved reports retain their original settings; use only --resume/--reanalyze and optionally --plan")
+        folder = result_folder(args.reanalyze or args.resume)
+        if not folder.is_dir():
+            arguments.error("the saved results directory does not exist")
+    else:
+        if bool(args.model) == args.suite:
+            arguments.error("choose a model or --suite")
+        if args.cases and not args.suite or args.suite and (args.targets or args.optimum is not None):
+            arguments.error("--cases requires --suite; --targets and --optimum apply to a single model")
+        if not args.workers or len(args.workers) < 2 or len(set(args.workers)) != len(args.workers):
+            arguments.error("--workers requires at least two distinct names")
+        if len(set(args.seeds)) != len(args.seeds) or len(set(args.modes)) != len(args.modes):
+            arguments.error("seeds and modes must be distinct")
+        build = ROOT / "build"
+        build.mkdir(exist_ok=True)
+        timestamp = datetime.datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
+        folder = pathlib.Path(tempfile.mkdtemp(prefix=f"cooperative_benchmark_{timestamp}_", dir=build))
     try:
-        specifications = [prepare_model(spec, folder, args.use_hint) for spec in selected_specs(args)]
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        print(f"Cannot prepare benchmark: {error}", file=sys.stderr)
+        with (folder / ".benchmark.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise ValueError("This benchmark is still running; do not resume or rewrite its report concurrently") from error
+            if args.reanalyze:
+                return reanalyze(folder)
+            if args.resume:
+                report = json.loads((folder / "results.json").read_text(encoding="utf-8"))
+                if report.get("format_version") != 2 or not report.get("plan"):
+                    raise ValueError("This older report has no resumable plan. Use --reanalyze to preserve and review its measurements")
+                verify_resume_revision(report)
+                for name, value in report["configuration"].items():
+                    setattr(args, name, value)
+                restore_records(report, folder)
+            else:
+                specifications = [prepare_model(spec, folder, args.use_hint) for spec in selected_specs(args)]
+                revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+                report = {
+                    "format_version": 2,
+                    "models": specifications,
+                    "revision": revision.stdout.strip() if revision.returncode == 0 else None,
+                    "started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "backend": "cp_sat", "seeds": args.seeds, "time_limit": args.time_limit,
+                    "threads": args.threads, "modes": args.modes,
+                    "configuration": {name: getattr(args, name) for name in
+                                      ("workers", "supervisor", "server", "seeds", "time_limit", "threads", "modes", "use_hint", "keep_results", "warmup_seconds")},
+                    "note": "Client-observed wall times include queuing and communication; active time is separate. Single-worker baselines run concurrently; cooperative waves rotate across seeds and models.",
+                    "hint_policy": "retain identical embedded schedule" if args.use_hint else "remove embedded solutions from all inputs",
+                    "plan": make_plan(args, specifications), "cases": [], "warmups": []
+                }
+            write_summary(report, folder)
+            return run_plan(args, report, folder)
+    except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
+        print(f"Benchmark stopped: {error}\nSaved evidence: {folder}", file=sys.stderr)
         return 1
-    revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
-    report = {
-        "models": specifications,
-        "revision": revision.stdout.strip() if revision.returncode == 0 else None,
-        "started": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "backend": "cp_sat",
-        "seeds": args.seeds,
-        "time_limit": args.time_limit,
-        "threads": args.threads,
-        "modes": args.modes,
-        "note": "Client-observed wall times include queuing and communication; active time is separate. Runs are sequential and order rotates across seeds and models.",
-        "hint_policy": "retain identical embedded schedule" if args.use_hint else "remove embedded solutions from all inputs",
-        "cases": []
-    }
-    def save():
-        write_summary(report, folder)
-    save()
-    schedule = [(spec, mode, worker, seed)
-                for model_index, spec in enumerate(specifications)
-                for seed_index, seed in enumerate(args.seeds)
-                for mode, worker in case_order(args.workers, args.modes, supervisor, model_index + seed_index)]
-    print(f"Results: {folder}\n{len(schedule)} sequential runs, up to {len(schedule) * args.time_limit / 3600:.2f} hours of active wall time plus overhead.")
-    print("Keep these workers free of unrelated jobs. Equal threads per computer; shared runs use more total CPU than a single run.")
-    print("Portfolio is the no-sharing control. Run order rotates across seeds and models.", flush=True)
-    if args.plan:
-        for number, (spec, mode, worker, seed) in enumerate(schedule, 1):
-            print(f"{number:02d}  {spec['name']}  {mode}  {worker}  seed {seed}")
-        return 0
-    for spec, mode, worker, seed in schedule:
-        try:
-            record = run_case(args, spec, mode, worker, seed, folder, len(report["cases"]) + 1)
-        except OSError as error:
-            print(f"Cannot run benchmark client: {error}", file=sys.stderr)
-            return 1
-        report["cases"].append(record)
-        save()
-        if record["interrupted"]:
-            print("\nBenchmark stopped. The remote job may still be running; Ctrl-C only detached the client.")
-            follow = ["orcas-remote", "stop", record["job_id"]] if record["job_id"] else ["orcas-remote", "list"]
-            follow.extend(["--worker" if mode == "single" else "--supervisor", worker])
-            if args.server:
-                follow.extend(["--server", args.server])
-            print("Inspect or stop it with: " + shlex.join(follow))
-            print(f"Partial results: {folder / 'results.json'}")
-            return 130
-        normal_timeout = record["time_limit_reached"] and record["status"] == "unknown"
-        if record.get("validation_error") or record.get("result_read_error") or record["returncode"] != 0 and not normal_timeout:
-            print("A run returned a nonzero status. Results and its log are retained; stopping the comparison.")
-            print(f"Results: {folder / 'results.json'}")
-            return 1
-    print(f"\nCompleted {len(report['cases'])} runs. Read {folder / 'summary.txt'}; detailed evidence: {folder / 'results.json'}")
-    return 0
 
 
 if __name__ == "__main__":

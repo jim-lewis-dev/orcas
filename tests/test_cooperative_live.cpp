@@ -146,6 +146,124 @@ void check_portfolio(const std::filesystem::path &folder) {
     require(final["sharing"]["received_envelopes"] == Json(0), "portfolio inbox was read");
 }
 
+void check_imported_incumbent(const std::filesystem::path &folder) {
+    std::filesystem::create_directory(folder);
+    std::string error;
+    const auto root = Json::parse(fixture, error);
+    ProblemStatement problem;
+    const auto model = cooperative_task::build(root, problem);
+    SolveOptions options;
+    cooperative_task::LiveBridge bridge(root, problem, model, options, request(folder), Clock::now());
+    bridge.bound(2);
+    Solution imported;
+    imported.status = SolveStatus::Feasible;
+    imported.solver_version = cp_sat_solver_version();
+    imported.objective_value = 1;
+    imported.var_values.assign(model.var_bounds.size(), 0);
+    imported.var_values[model.maps.x_vars.at(0).at(0).idx] = 1;
+    auto send = [&](int revision, const Solution &candidate) {
+        cooperative_task::write(folder / "exchange.json", Json::object{
+            {"version", 1}, {"revision", revision}, {"objective", candidate.objective_value},
+            {"values", values(candidate.var_values)}, {"upper_bound", 2}});
+    };
+
+    auto invalid = imported;
+    invalid.objective_value = 2;
+    invalid.var_values[model.maps.x_vars.at(0).at(0).idx] = 2;
+    send(1, invalid);
+    const auto rejected = await_file(folder / "live.json", [](const Json &value) {
+        return value["sharing"]["rejected_envelopes"] == Json(1);
+    });
+    require(rejected["objective"].is_null() && !bridge.poll(),
+            "Invalid shared candidate must not become a visible incumbent or native input");
+
+    send(2, imported);
+    await_file(folder / "live.json", [](const Json &value) {
+        return value["sharing"]["received_envelopes"] == Json(1);
+    });
+    const auto first_update = bridge.poll();
+    require(first_update && first_update->objective == 1, "Validated import did not reach native mailbox");
+    // The native cutoff fallback reports its retained original assignment through
+    // this same callback, even though it cannot insert a presolved assignment.
+    const double before = monotonic_now();
+    bridge.candidate(imported);
+    const double after = monotonic_now();
+    SharedSearchStats stats;
+    stats.received_updates = 1;
+    stats.imported_cutoffs = 1;
+    bridge.stats(stats);
+    const auto received = await_file(folder / "live.json", [](const Json &value) {
+        return value["objective"] == Json(1);
+    });
+    const auto imported_at = received["improvement_monotonic"];
+    require(imported_at.number_value() >= before && imported_at.number_value() <= after,
+            "Imported incumbent age must begin at native acceptance");
+    require(received["candidate_revision"] == Json(0) &&
+            received["sharing"]["exported_candidates"] == Json(0) &&
+            received["sharing"]["imported_solutions"] == Json(0) &&
+            received["sharing"]["imported_cutoffs"] == Json(1),
+            "Cutoff-only import must not be counted or echoed as a new local export");
+    const auto progress = await_file(folder / "progress.json", [](const Json &value) {
+        return value["objective"] == Json(1);
+    });
+    require(progress["last_improvement_monotonic"] == imported_at,
+            "Live imported BEST must expose the same improvement timestamp");
+    const auto snapshot = await_file(folder / "incumbent.json", [](const Json &value) {
+        return value["objective"] == Json(1);
+    });
+    EventTimeline events;
+    ResourceTimeline resources;
+    long long score = 0;
+    require(EventTimeline::from_json(snapshot["event_timeline"], events, error) &&
+            ScheduleValidator::validate(problem, events, resources, score, error) && score == 1,
+            "Imported incumbent must be retrievable as a validated schedule before shutdown");
+
+    send(3, imported);
+    await_file(folder / "live.json", [](const Json &value) {
+        return value["sharing"]["received_envelopes"] == Json(2);
+    });
+    require(bridge.poll().has_value(), "Repeated exchange did not reach native mailbox");
+    bridge.candidate(imported);
+    stats.received_updates = 2;
+    bridge.stats(stats);
+    const auto duplicate = await_file(folder / "live.json", [](const Json &value) {
+        return value["sharing"]["received"] == Json(2);
+    });
+    require(duplicate["improvement_monotonic"] == imported_at &&
+            duplicate["sharing"]["exported_candidates"] == Json(0),
+            "Equal imported incumbents must not reset age or create duplicate exports");
+
+    auto local = imported;
+    local.var_values[model.maps.x_vars.at(0).at(1).idx] = 1;
+    local.objective_value = 2;
+    bridge.candidate(local);
+    const auto improved = await_file(folder / "live.json", [](const Json &value) {
+        return value["objective"] == Json(2);
+    });
+    require(improved["candidate_revision"].number_value() > 0 &&
+            improved["sharing"]["exported_candidates"] == Json(1),
+            "A genuinely better local schedule must still be exported");
+    send(4, imported);
+    await_file(folder / "live.json", [](const Json &value) {
+        return value["sharing"]["received_envelopes"] == Json(3);
+    });
+    require(bridge.poll().has_value(), "Older incumbent exchange missing");
+    bridge.candidate(imported);
+    stats.received_updates = 3;
+    bridge.stats(stats);
+    const auto older = await_file(folder / "live.json", [](const Json &value) {
+        return value["sharing"]["received"] == Json(3);
+    });
+    require(older["objective"] == Json(2) && older["candidate_revision"] == improved["candidate_revision"] &&
+            older["improvement_monotonic"] == improved["improvement_monotonic"],
+            "An older import must not overwrite a better local incumbent or its age");
+    const auto final = bridge.finish(Json::object{{"version", 1}, {"task_id", "live_test"},
+        {"status", "unknown"}, {"objective", Json()}, {"values", Json()},
+        {"problem_json", Json()}, {"upper_bound", 2}, {"message", "Stopped"}});
+    require(final["objective"] == Json(2) && final["status"] == Json("feasible"),
+            "Retaining imported incumbents must not invent an optimality proof");
+}
+
 void check_restrictions(const std::filesystem::path &folder) {
     std::filesystem::create_directory(folder);
     std::string error;
@@ -176,6 +294,7 @@ int main() {
     const std::filesystem::path folder(created);
     try {
         check_bridge(folder / "bridge");
+        check_imported_incumbent(folder / "imported");
         check_portfolio(folder / "portfolio");
         check_restrictions(folder / "restricted");
         std::filesystem::remove_all(folder);

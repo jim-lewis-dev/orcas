@@ -228,8 +228,9 @@ public:
         std::lock_guard lock(mutex_);
         if (accepted_score_ && candidate.objective_value <= *accepted_score_) return;
         accepted_score_ = candidate.objective_value;
+        const bool exported = !received_score_ || candidate.objective_value > *received_score_;
         pending_ = Captured{std::move(candidate), instant, seconds_since(started_),
-            std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()};
+            std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(), exported};
     }
 
     void bound(double value) {
@@ -274,7 +275,7 @@ public:
     }
 
 private:
-    struct Captured { Solution solution; double instant; double elapsed; double wall_time; };
+    struct Captured { Solution solution; double instant; double elapsed; double wall_time; bool exported; };
 
     static std::filesystem::path path(const Json &request, const char *name) {
         const auto &value = request[name];
@@ -325,9 +326,12 @@ private:
             {
                 std::lock_guard lock(mutex_);
                 saved_ = saved;
-                candidate_revision_ = revision_ + 1;
+                // Retained imports belong in BEST and incumbent snapshots,
+                // but the supervisor already owns them. Do not echo them as
+                // new discoveries or count them as local candidate exports.
+                candidate_revision_ = candidate->exported ? revision_ + 1 : 0;
                 improved_at_ = candidate->instant > 0 ? Json(candidate->instant) : Json();
-                ++exported_candidates_;
+                if (candidate->exported) ++exported_candidates_;
                 dirty_ = true;
             }
             if (!incumbent_path_.empty()) {
@@ -404,6 +408,8 @@ private:
                 if (incoming_->upper_bound && (!update.upper_bound || *incoming_->upper_bound < *update.upper_bound))
                     update.upper_bound = incoming_->upper_bound;
             }
+            if (update.objective && (!received_score_ || *update.objective > *received_score_))
+                received_score_ = static_cast<double>(*update.objective);
             incoming_ = std::move(update);
             ++received_envelopes_;
             dirty_ = true;
@@ -472,7 +478,7 @@ private:
     std::optional<Captured> pending_;
     std::optional<SharedSearchUpdate> incoming_;
     SharedSearchStats stats_;
-    std::optional<double> accepted_score_, bound_;
+    std::optional<double> accepted_score_, received_score_, bound_;
     std::optional<std::filesystem::file_time_type> last_modified_;
     Json saved_, terminal_, improved_at_, last_published_;
     std::uint64_t revision_ = 0, received_revision_ = 0, candidate_revision_ = 0;

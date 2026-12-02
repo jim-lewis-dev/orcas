@@ -56,6 +56,31 @@ class CooperativeExchangeTests(unittest.TestCase):
             self.exchange(1, upper_bound=100)
         self.assertFalse((Path(self.folder.name) / "cooperative_exchange.json").exists())
 
+    def test_filtered_strategies_remain_filtered_in_the_native_mailbox(self):
+        from cooperative_search import FullModelLedger
+        for strategy in ("solutions", "bounds"):
+            with self.subTest(strategy=strategy):
+                self.job.cooperative_exchange = None
+                ledger = FullModelLedger({"version": 1, "maximize": True,
+                    "variables": [[0, 0, 1]], "split_variables": [0], "upper_bound": 20},
+                    ["first", "second"], strategy=strategy)
+                task = ledger.claim("first")
+                ledger.update(task["task_id"], {"version": 1, "task_id": task["task_id"],
+                    "status": "feasible", "objective": 5, "values": [1], "upper_bound": 15})
+                self.worker._cooperate(self.job, {"exchange": ledger.exchange()})
+                ledger.update(task["task_id"], {"version": 1, "task_id": task["task_id"],
+                    "status": "feasible", "objective": 6, "values": [1], "upper_bound": 12})
+                self.worker._cooperate(self.job, {"exchange": ledger.exchange(5, 15)})
+                inbox = self.inbox()
+                if strategy == "solutions":
+                    self.assertEqual(inbox["objective"], 6)
+                    self.assertEqual(inbox["values"], [1])
+                    self.assertIsNone(inbox["upper_bound"])
+                else:
+                    self.assertIsNone(inbox["objective"])
+                    self.assertIsNone(inbox["values"])
+                    self.assertEqual(inbox["upper_bound"], 12)
+
     def test_rejects_malformed_or_oversized_updates(self):
         for fields in ({"objective": True, "values": [1]}, {"objective": 3},
                        {"upper_bound": float("nan")}, {"objective": 1, "values": [False]},

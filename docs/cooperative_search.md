@@ -11,7 +11,7 @@ With the broker configured and two workers running:
 
 ```bash
 orcas-remote run problems/capture_data/problem_statement.echo \
-  --workers worker-a worker-b --threads 16 --time-limit 900
+  --workers worker-a worker-b --threads 8 --time-limit 900
 ```
 
 `--workers` selects participating workers, separated by spaces. The first also
@@ -63,8 +63,25 @@ The bridge validates original-model variable assignments and handles their
 mapping into CP-SAT's presolved model. An assignment enters the native solution
 repository only when that mapping is complete and validates with the same
 objective. Otherwise, a valid original schedule can still tighten the active
-objective cutoff and is retained for the final result. The import counters
+objective cutoff. The worker retains that schedule and reports it as its best
+answer while searching for an improvement, even if it cannot insert the full
+assignment into the presolved solution repository. The import counters
 distinguish those effects. Presolve remains enabled.
+
+`--cooperative-strategy` selects what reaches the running searches:
+
+| Strategy | Validated schedules and objective cutoffs | Proof bounds |
+|---|---|---|
+| `shared` (default) | Yes | Yes |
+| `solutions` | Yes | No |
+| `bounds` | No | Yes |
+| `portfolio` | No | No |
+
+All four use identical full models and the same seed allocation. An original
+user-supplied hint is treated identically; `bounds` and `portfolio` never receive
+a hint or objective cutoff learned by another worker. The supervisor collects
+scores and proofs in every mode so it can report the best answer and recognize
+completion. The table controls imports into each native search.
 
 Proof bounds come from the selected workers solving the same model; the bridge
 checks their numeric range and consistency with known schedules, not independent
@@ -74,9 +91,19 @@ A network connection transports information; native import is what makes it
 useful to a running search.
 
 Live status reports imported schedules, tightened cutoffs, and imported proof
-bounds. These counters show that information reached the native search. They
-are not themselves evidence that the exchange improved solve time. The
-benchmark includes a no-sharing control to measure that difference.
+bounds. Detailed status shows totals and per-worker counters. A received update
+and a native import are different: `received_envelopes` counts checked messages,
+`imported_solutions` counts assignments inserted into CP-SAT, `imported_cutoffs`
+counts tightened incumbent thresholds, and `imported_bounds` counts tightened
+proof bounds. Rejection counters identify updates that were not accepted.
+These counters demonstrate delivery and use, not a speedup.
+
+CP-SAT's [solution repository and bound APIs](https://or-tools.github.io/docs/cpp/synchronization_8h_source.html)
+serve different purposes: complete assignments can guide neighborhood searches;
+a scalar cutoff supplies no such assignment. Research such as
+[Streamlining Distributed SAT Solver Design](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.SAT.2025.27)
+also shows that communication and preprocessing choices matter. Its SAT results
+are background for the design, not performance evidence for ORCAS.
 
 ## Inspect and control the shared job
 
@@ -84,6 +111,7 @@ Use the parent number printed by `run` and its supervisor:
 
 ```bash
 orcas-remote list --all --live
+orcas-remote status JOB --supervisor worker-a
 orcas-remote status JOB --supervisor worker-a --live
 orcas-remote get JOB --supervisor worker-a -o current-best.result.json
 orcas-remote pause JOB --supervisor worker-a
@@ -115,57 +143,32 @@ in the current shell with `source completions/orcas.bash`.
 
 ## Measure performance
 
-Use the same input, thread allocation, and budget for every configuration, with
-unrelated work off the selected computers. The default benchmark compares each
-computer alone, both computers without exchange (`portfolio`), and both with
-exchange (`shared`). Portfolio and shared use the same seed diversification.
-The no-sharing control separates the value of communication from the value of
-simply adding another computer.
+The primary comparison is `solutions`, `bounds`, and `shared` against
+`portfolio` on the same computers, inputs, threads, seeds, and budgets. This
+isolates the effect of each exchange channel from the benefit of merely running
+another search. Comparing against each computer alone answers the separate
+question of whether using both machines is worthwhile; it changes total CPU
+resources and cannot by itself establish that sharing helped.
 
-```bash
-.venv/bin/python tools/benchmark_cooperative.py \
-  problems/capture_data/problem_statement.echo \
-  --workers worker-a worker-b --threads 16 \
-  --seeds 1 2 3 --time-limit 900
-```
-
-For the representative [three-case suite](../benchmarks/README.md), preview the
-plan and then run a first comparison:
+Preview the [benchmark suite](../benchmarks/README.md):
 
 ```bash
 .venv/bin/python tools/benchmark_cooperative.py --suite \
-  --workers worker-a worker-b --seeds 1 --threads 16 --time-limit 900 --plan
-
-.venv/bin/python tools/benchmark_cooperative.py --suite \
-  --workers worker-a worker-b --seeds 1 --threads 16 --time-limit 900
+  --workers worker-a worker-b --seeds 1 --threads 8 --time-limit 900 --plan
 ```
 
-This runs the satellite, a production scheduling fixture, and the furnished
-room in four configurations each: 12 runs, up to three active wall-clock hours
-plus startup and communication. Proved runs finish earlier. Use
-`--cases satellite production` to select cases; use `--seeds 1 2 3` for stronger
-evidence, with up to nine hours for all cases. These are maximum budgets, not
-predicted completion times.
+The suite guide covers execution, warmup, resuming interrupted measurements,
+and result files. Keep unrelated work off the selected workers. Embedded hints
+are removed by default; `--use-hint` retains the same original hint for every
+configuration. Known optima and score targets are measurement references,
+never extra solver constraints.
 
-Runs are sequential and their order rotates across seeds. The tool records time
-to the first schedule, time to objective targets, time to proof, final score and
-bound, elapsed time, and available sharing/worker-time counters. Progress times
-observed by the client include reporting delay. A timed-out run is censored,
-not a completed solve with a measured time to optimum. Compare time to the same
-answer; a 50% higher objective does not mean a 1.5x speedup.
-
-Prepared inputs, logs, `summary.txt`, and `results.json` stay in the printed
-benchmark directory. Large saved schedules are removed after their measurements
-are extracted unless `--keep-results` is specified. Embedded hints are removed
-by default; `--use-hint` retains the same hint for every configuration. Known
-optima and score targets are for measurement and are not given to the solver.
-
-Use a varied suite: resource flows and windows, prerequisites with shared crews
-or equipment, and coverage as a secondary stress case. Small washer/camera
-examples check correctness, not speed. Pilot each case to find a useful budget;
-then keep the workload and settings fixed. Longer runs and repeated seeds are
-necessary when a problem normally needs several minutes. Do not tune only to
-one satellite instance or claim general improvement from one successful seed.
+Compare time to the same score and time to a complete optimality proof, along
+with final score and bound at the budget. A timed-out run has no measured time
+to optimum. Client-observed progress includes reporting delay; repeated seeds
+and several model families are needed before claiming a reliable improvement.
+Use small washer/camera cases for correctness, not speed. Scheduling workloads
+are the primary evidence; coverage remains a secondary stress case.
 
 The earlier `partition` and `neighborhood` strategies remain explicit
 experimental references. They exchange discoveries at task boundaries and can

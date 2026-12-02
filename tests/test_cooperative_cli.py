@@ -18,7 +18,7 @@ class CooperativeCliTests(unittest.TestCase):
         self.assertEqual(args.cooperative_strategy, "shared")
 
     def test_continuous_search_rejects_other_backends_before_connecting(self):
-        for strategy in ("shared", "portfolio"):
+        for strategy in ("shared", "solutions", "bounds", "portfolio"):
             with self.subTest(strategy=strategy), patch.object(remote, "run_client") as client, \
                     contextlib.redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(remote.main(["run", "model.json", "--workers", "a", "b",
@@ -148,6 +148,28 @@ class CooperativeCliTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             remote.show_cooperation({"cooperative": {"strategy": "portfolio"}})
         self.assertIn("Sharing: disabled for benchmark comparison", output.getvalue())
+
+    def test_sharing_channels_and_per_worker_imports_are_visible(self):
+        for strategy in ("solutions", "bounds"):
+            args = self.resolved_args(["run", "model.json", "--workers", "a", "b",
+                                       "--cooperative-strategy", strategy])
+            self.assertEqual(args.cooperative_strategy, strategy)
+        job = {"cooperative": {"strategy": "shared", "sharing": {"rejected": 2}},
+               "participants": {"worker-b": {"state": "running", "sharing": {
+                   "received": 3, "imported_solutions": 0, "imported_cutoffs": 1,
+                   "imported_bounds": 2, "rejected": 0, "rejected_envelopes": 0}}}}
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            remote.show_cooperation(job)
+        self.assertIn("worker-b: running", output.getvalue())
+        self.assertIn("schedules 0; cutoffs 1; bounds 2; rejected 0", output.getvalue())
+
+    def test_live_import_rejections_include_both_validation_layers(self):
+        job = {"name": "test", "state": "running", "held": False,
+               "cooperative": {"strategy": "shared", "sharing": {
+                   "rejected": 2, "rejected_envelopes": 3}}}
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            remote.Progress().show({"job": job})
+        self.assertIn("Shared imports: rejected 5", output.getvalue())
 
     def test_empty_task_completion_does_not_relax_ordinary_success_contract(self):
         job = {"job_id": "task-job", "filename": "task.json", "name": "task-00001", "number": 1,

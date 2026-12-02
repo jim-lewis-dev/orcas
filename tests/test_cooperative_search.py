@@ -327,6 +327,59 @@ class FullModelSearchTests(unittest.TestCase):
         self.assertIsNone(ledger.exchange())
         self.assertEqual(task["strategy"], "portfolio")
 
+    def test_controlled_strategies_filter_the_actual_exchange_payload(self):
+        for strategy in ("shared", "solutions", "bounds", "portfolio"):
+            with self.subTest(strategy=strategy):
+                ledger = self.ledger(strategy=strategy)
+                task = ledger.claim("first")
+                ledger.update(task["task_id"], response(task, "feasible", 5, 15, [1, 0]))
+                delta = ledger.exchange()
+                if strategy == "portfolio":
+                    self.assertIsNone(delta)
+                else:
+                    shares_solution = strategy in {"shared", "solutions"}
+                    self.assertEqual(delta["objective"], 5 if shares_solution else None)
+                    self.assertEqual(delta["values"], [1, 0] if shares_solution else None)
+                    self.assertEqual(delta["upper_bound"], 15 if strategy in {"shared", "bounds"} else None)
+                # A new proof bound must not sneak into solutions-only traffic.
+                ledger.update(task["task_id"], response(task, "unknown", upper_bound=12))
+                delta = ledger.exchange(5, 15)
+                if strategy in {"shared", "bounds"}:
+                    self.assertEqual(delta["upper_bound"], 12)
+                    self.assertIsNone(delta["objective"])
+                    self.assertIsNone(delta["values"])
+                else:
+                    self.assertIsNone(delta)
+
+    def test_late_and_replacement_tasks_do_not_inherit_learned_hints_or_cutoffs(self):
+        for strategy in ("shared", "solutions", "bounds", "portfolio"):
+            with self.subTest(strategy=strategy):
+                ledger = self.ledger(strategy=strategy)
+                first = ledger.claim("first")
+                ledger.update(first["task_id"], response(first, "feasible", 5, 15, [1, 0]))
+                task = ledger.claim("second", {"time_limit": 900, "seed": 17, "threads": 8})
+                self.assertTrue(ledger.release(task["task_id"]))
+                replacement = ledger.claim("second", {"time_limit": 900, "seed": 17, "threads": 8})
+                for current in (task, replacement):
+                    self.assertEqual(current["bounds"], [])
+                    self.assertIsNone(current["cutoff"])
+                    self.assertNotIn("hint_values", current)
+                    self.assertEqual(current["settings"], {"time_limit": 0, "seed": 17, "threads": 8})
+                    self.assertEqual(current["strategy"], "portfolio" if strategy == "portfolio" else "shared")
+
+    def test_every_exchange_mode_combines_full_model_proofs_correctly(self):
+        for strategy in ("shared", "solutions", "bounds", "portfolio"):
+            with self.subTest(strategy=strategy):
+                ledger = self.ledger(strategy=strategy)
+                first, second = ledger.claim("first"), ledger.claim("second")
+                ledger.update(first["task_id"], response(first, "feasible", 5, 15, [1, 0]))
+                ledger.update(second["task_id"], response(second, "unknown", upper_bound=5))
+                self.assertTrue(ledger.finished)
+                self.assertEqual(ledger.outcome, "optimal")
+                self.assertEqual(ledger.objective, 5)
+                self.assertEqual(ledger.upper_bound, 5)
+                self.assertEqual(ledger.snapshot()["strategy"], strategy)
+
     def test_unknown_completion_does_not_prove_or_restart_a_search(self):
         ledger = self.ledger()
         task = ledger.claim("first")

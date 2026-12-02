@@ -1434,6 +1434,104 @@ class RemoteClientTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"previous answer\n")
         self.assertNotIn("Saved:", self.stdout.getvalue())
 
+    def test_benchmark_report_preserves_imports_without_a_feasible_answer(self):
+        report = self.folder / "measurement.json"
+
+        def respond(request):
+            state = "running" if request["op"] == "submit" else "failed"
+            reply = self.reply(request, state)
+            reply["job"].update(outcome="unknown", best_bound=400,
+                                cooperative={"strategy": "bounds", "sharing": {"imported_bounds": 5}})
+            return reply
+
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(["run", str(self.source), "--report-file", str(report),
+                                                "-o", str(self.output)], respond)
+        self.assertEqual(code, 1)
+        evidence = json.loads(report.read_text())
+        self.assertEqual(evidence["instance"], INSTANCE)
+        self.assertEqual(evidence["job"]["state"], "failed")
+        self.assertEqual(evidence["job"]["outcome"], "unknown")
+        self.assertEqual(evidence["job"]["cooperative"]["sharing"]["imported_bounds"], 5)
+        self.assertEqual(evidence["monitoring"]["interruptions"], 0)
+        self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+        self.assertEqual(messenger.requests[-1]["op"], "ack")
+
+    def test_benchmark_receipt_survives_detaching_before_first_status(self):
+        report = self.folder / "receipt.json"
+
+        def respond(request):
+            if request["op"] == "status":
+                raise KeyboardInterrupt
+            return self.reply(request, "running")
+
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(["run", str(self.source), "--report-file", str(report),
+                                                "-o", str(self.output)], respond)
+        self.assertEqual(code, 130)
+        evidence = json.loads(report.read_text())
+        self.assertEqual(evidence["instance"], INSTANCE)
+        self.assertEqual(evidence["job"]["job_id"], messenger.requests[1]["job_id"])
+        self.assertEqual(evidence["job"]["state"], "running")
+        self.assertFalse(any(item["op"] in {"cancel", "stop", "ack"} for item in messenger.requests))
+
+    def test_benchmark_reattachment_rejects_reused_number_on_new_worker_session(self):
+        code, messenger = self.run_client(["result", "1", "--expected-instance", "b" * 32,
+                                           "-o", str(self.output)], lambda request: self.reply(request))
+        self.assertEqual(code, 1)
+        self.assertIn("Worker session changed", self.stderr.getvalue())
+        self.assertEqual([item["op"] for item in messenger.requests], ["ping"])
+        self.assertEqual(self.output.read_bytes(), b"previous answer\n")
+
+    def test_benchmark_report_counts_monitoring_recovery_without_resubmission(self):
+        report = self.folder / "recovered.json"
+        polls = 0
+
+        def respond(request):
+            nonlocal polls
+            if request["op"] == "submit":
+                return self.reply(request, "running")
+            if request["op"] == "status":
+                polls += 1
+                if polls == 1:
+                    raise TimeoutError("late reply")
+            return self.reply(request, text=self.solved() if request["op"] == "result" else None)
+
+        with patch.object(remote.time, "sleep"):
+            code, messenger = self.run_client(["run", str(self.source), "--report-file", str(report),
+                                                "-o", str(self.output)], respond)
+        self.assertEqual(code, 0, self.stderr.getvalue())
+        evidence = json.loads(report.read_text())
+        self.assertEqual(evidence["monitoring"]["interruptions"], 1)
+        self.assertEqual(evidence["monitoring"]["recoveries"], 1)
+        self.assertGreater(evidence["monitoring"]["request_count"], 1)
+        self.assertEqual(sum(item["op"] == "submit" for item in messenger.requests), 1)
+
+    def test_benchmark_report_cannot_replace_the_problem(self):
+        original = self.source.read_bytes()
+        with patch.object(remote, "connection") as connection, contextlib.redirect_stderr(self.stderr):
+            code = remote.main(["run", str(self.source), "--report-file", str(self.source)])
+        self.assertEqual(code, 1)
+        self.assertEqual(self.source.read_bytes(), original)
+        connection.assert_not_called()
+
+    def test_benchmark_existing_report_blocks_submission_and_retains_resume_history(self):
+        path = self.folder / "report.json"
+        args = remote.argparse.Namespace(worker="worker-a")
+        reply = self.reply({"op": "status"}, "running")
+        remote.RunReport(path).save(args, reply)
+        with patch.object(remote, "connection") as connection, contextlib.redirect_stderr(self.stderr):
+            self.assertEqual(remote.main(["run", str(self.source), "--report-file", str(path)]), 1)
+        connection.assert_not_called()
+        for pid in (100, 101):
+            attached = remote.RunReport(path, allow_existing=True)
+            reply["job"]["pid"] = pid
+            attached.save(args, reply)
+        saved = json.loads(path.read_text())
+        self.assertEqual(len(saved["history"]), 2)
+        self.assertEqual(saved["job"]["pid"], 101)
+        self.assertEqual(saved["history"][1]["observations"][0]["pid"], 100)
+
     def test_live_status_reconnects_exact_job_and_worker_without_ack_or_resubmission(self):
         polls = 0
 

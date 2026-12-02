@@ -126,6 +126,7 @@ private:
         }
         if (has_candidate) {
             bool better = false;
+            std::optional<Solution> imported;
             {
                 std::lock_guard lock(state_->mutex);
                 better = !state_->external_best ||
@@ -136,10 +137,28 @@ private:
                     best.status = SolveStatus::Feasible;
                     best.objective_value = static_cast<double>(*update.objective);
                     best.var_values = update.values;
+                    best.solver_version = cp_sat_solver_version();
+                    if (state_->options->threads > 0) best.applied_threads = state_->options->threads;
+                    best.applied_seed = state_->options->random_seed.value_or(1);
+                    imported = best;
                     state_->external_best = std::move(best);
                 }
             }
             if (better) {
+                // An original-model incumbent remains a usable answer even
+                // when presolve cannot accept its projected assignment. Make
+                // that retained answer visible before applying its cutoff.
+                // No native response-manager or adapter mutex is held while
+                // observers copy it into their bounded publication mailbox.
+                const auto local = response_->BestSolutionInnerObjectiveValue();
+                const double local_value = operations_research::sat::ScaleObjectiveValue(
+                    presolved_.objective(), local.value());
+                if (local.value() == std::numeric_limits<std::int64_t>::max() ||
+                    (state_->maximize ? imported->objective_value > local_value :
+                                        imported->objective_value < local_value)) {
+                    if (state_->options->on_solution) state_->options->on_solution(*imported);
+                    if (state_->options->on_incumbent) state_->options->on_incumbent(imported->objective_value);
+                }
                 // Presolve can introduce variables or canonicalize symmetric
                 // assignments. Import a projected assignment only if every
                 // value is known and the complete presolved model accepts it.

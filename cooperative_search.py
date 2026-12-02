@@ -11,6 +11,9 @@ import threading
 from dataclasses import dataclass, field
 
 
+CONTINUOUS_STRATEGIES = frozenset({"shared", "solutions", "bounds", "portfolio"})
+
+
 def _integer(value, name):
     if type(value) is not int or not -(2**63) <= value < 2**63:
         raise ValueError(f"{name} must be a signed 64-bit integer")
@@ -325,13 +328,13 @@ class FullModelLedger:
 
     Every participant covers the full feasible set. Consequently the tightest
     upper bound is the minimum, unlike the maximum needed for partition unions.
-    Portfolio mode uses exactly the same accounting but sends no discoveries to
-    other solvers; it provides a controlled comparison for live cooperation.
+    All strategies use the same accounting. Exchange can carry schedules only,
+    proof bounds only, both, or neither without changing the search problems.
     """
 
     def __init__(self, plan, workers, strategy="shared"):
-        if strategy not in {"shared", "portfolio"}:
-            raise ValueError("full-model search requires shared or portfolio strategy")
+        if strategy not in CONTINUOUS_STRATEGIES:
+            raise ValueError("full-model search requires shared, solutions, bounds, or portfolio strategy")
         if not workers or len(set(workers)) != len(workers):
             raise ValueError("full-model search requires distinct workers")
         self.strategy = strategy
@@ -363,7 +366,7 @@ class FullModelLedger:
             task_settings["time_limit"] = 0
             task = {"version": 1, "task_id": task_id, "bounds": [],
                     "cutoff": None, "settings": task_settings,
-                    "strategy": self.strategy}
+                    "strategy": "portfolio" if self.strategy == "portfolio" else "shared"}
             self._leases[task_id] = (worker, copy.deepcopy(task))
             self._worker_tasks[worker] = task_id
             return task
@@ -427,14 +430,21 @@ class FullModelLedger:
             return True
 
     def exchange(self, objective=None, upper_bound=None):
-        """Return only improvements beyond the recipient's known information."""
+        """Return only the discoveries enabled by this controlled strategy.
+
+        Keep this filtering at the supervisor boundary: a bound-only run must
+        never receive another search's assignment or incumbent cutoff, even
+        when a worker joins late or replaces a lost process. Native tasks keep
+        the same full model and seeds in every mode.
+        """
         with self._lock:
-            if self.strategy != "shared":
+            if self.strategy == "portfolio":
                 return None
             incumbent = self._incumbent
-            new_candidate = (incumbent is not None and incumbent.get("values") is not None
+            new_candidate = (self.strategy in {"shared", "solutions"}
+                             and incumbent is not None and incumbent.get("values") is not None
                              and (objective is None or incumbent["objective"] > objective))
-            new_bound = (self._upper_bound is not None
+            new_bound = (self.strategy in {"shared", "bounds"} and self._upper_bound is not None
                          and (upper_bound is None or self._upper_bound < upper_bound))
             if not new_candidate and not new_bound:
                 return None

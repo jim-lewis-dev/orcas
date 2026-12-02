@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 
+from cooperative_search import CONTINUOUS_STRATEGIES
 from remote_worker import (TERMINAL, COPY_RETENTION_SECONDS, _RequestError,
                            _filename, _priority, _settings, _checked_output,
                            parse_problem_json)
@@ -317,10 +318,10 @@ class CooperativeWorker:
                 or len(set(workers)) != len(workers)):
             raise _RequestError("invalid_request", "Cooperative work requires 2-32 distinct worker names")
         strategy = request.get("cooperative_strategy", "shared")
-        if not isinstance(strategy, str) or strategy not in {"shared", "portfolio", "partition", "neighborhood"}:
+        if not isinstance(strategy, str) or strategy not in CONTINUOUS_STRATEGIES | {"partition", "neighborhood"}:
             raise _RequestError("invalid_request", "Unknown cooperative strategy")
         settings = _settings(request.get("settings", {}))
-        if strategy in {"shared", "portfolio"} and settings["backend"] != "cp_sat":
+        if strategy in CONTINUOUS_STRATEGIES and settings["backend"] != "cp_sat":
             raise _RequestError("invalid_request", "Live cooperative search currently requires cp_sat")
         if settings.get("uniqueness"):
             raise _RequestError("invalid_request", "Cooperative uniqueness is not implemented; run uniqueness on the final result separately")
@@ -396,7 +397,7 @@ class CooperativeWorker:
             with self._lock:
                 group.plan_process = None
                 group.ledger = (FullModelLedger(plan, group.workers, strategy=group.strategy)
-                                if group.strategy in {"shared", "portfolio"} else
+                                if group.strategy in CONTINUOUS_STRATEGIES else
                                 Ledger(plan, initial_partitions=max(2, len(group.workers) * 2), strategy=group.strategy))
                 group.participants = {name: {"state": "queued"} for name in group.workers}
             threads = [threading.Thread(target=self._participant, args=(group, name),
@@ -457,7 +458,7 @@ class CooperativeWorker:
                     hello = self._peer(name, {"op": "ping"})
                     if hello.get("cooperative") is not True:
                         raise _PeerError({"error": "unsupported", "message": "Worker does not support cooperative tasks; update all workers"})
-                    if group.strategy in {"shared", "portfolio"} and hello.get("cooperative_live") is not True:
+                    if group.strategy in CONTINUOUS_STRATEGIES and hello.get("cooperative_live") is not True:
                         raise _PeerError({"error": "unsupported", "message": "Worker does not support live cooperative search; update all selected workers"})
                     session = hello["instance"]
                 if abandoned:
@@ -486,7 +487,7 @@ class CooperativeWorker:
                             task = None
                         else:
                             settings = {k: v for k, v in group.settings.items() if k != "uniqueness"}
-                            if group.strategy in {"shared", "portfolio"}:
+                            if group.strategy in CONTINUOUS_STRATEGIES:
                                 settings["time_limit"] = 0
                                 settings["seed"] = (settings.get("seed", 0) + 104729 * group.workers.index(name)) % 2147483648
                             else:
@@ -535,7 +536,7 @@ class CooperativeWorker:
                         if error.code not in {"job_finished", "job_cancelling"}:
                             raise
                     priority = wanted_priority
-                if group.strategy in {"shared", "portfolio"} and desired not in {"cancel", "stop"}:
+                if group.strategy in CONTINUOUS_STRATEGIES and desired not in {"cancel", "stop"}:
                     with self._lock:
                         exchange = group.ledger.exchange(peer.get("known_objective"), peer.get("known_bound"))
                         operation = {"op": "cooperate", "instance": session, "job_id": child,
@@ -564,7 +565,7 @@ class CooperativeWorker:
                             peer[key] = reply["job"][key]
                     group.active = max(group.active, max((p.get("total_active", 0.0) for p in group.participants.values()), default=0.0))
                     live = reply.get("cooperative_live")
-                    if live is not None and group.strategy in {"shared", "portfolio"}:
+                    if live is not None and group.strategy in CONTINUOUS_STRATEGIES:
                         group.ledger.update(task["task_id"], live)
                         peer["live_revision"] = live["revision"]
                         if live.get("objective") is not None:
@@ -595,7 +596,7 @@ class CooperativeWorker:
                         self._refresh(group, reply["job"].get("seconds_since_improvement"), reply["job"].get("seconds_since_improvement_wall"))
                     self._peer(name, {"op": "ack", "instance": session, "job_id": child})
                     with self._lock:
-                        if group.strategy in {"shared", "portfolio"}:
+                        if group.strategy in CONTINUOUS_STRATEGIES:
                             peer["state"] = "finished"
                             peer.pop("job_id", None)
                             return
@@ -685,7 +686,7 @@ class CooperativeWorker:
                                                            "sharing": self._peer_sharing(peer)}
                                                     for name, peer in group.participants.items()},
                                    "complete_proof": bool(optimal)}
-        count_key = "completed_searches" if group.strategy in {"shared", "portfolio"} else "partition_count"
+        count_key = "completed_searches" if group.strategy in CONTINUOUS_STRATEGIES else "partition_count"
         solution["cooperative"][count_key] = group.ledger.snapshot().get("completed", 0)
         output = _exact_json(document)
         _checked_output(group.original, output)
