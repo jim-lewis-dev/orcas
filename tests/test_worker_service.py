@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import install
-from remote_config import RemoteConfigError, save_remote
+from remote_config import RemoteConfigError, config_path, read_config, resolve_remote, save_remote
 
 
 class WorkerServiceTests(unittest.TestCase):
@@ -63,29 +63,66 @@ class WorkerServiceTests(unittest.TestCase):
     def running(self):
         self.properties.update(LoadState="loaded", ActiveState="active", FragmentPath=str(self.path))
 
-    def test_explicit_start_pins_worker_server_interpreter_and_working_directory(self):
+    def test_start_pins_worker_and_paths_but_reads_the_saved_broker(self):
         save_remote("nats://saved:4222", "different-client-target")
         self.assertEqual(self.install(), self.path)
         text = self.path.read_text()
         self.assertIn(f'WorkingDirectory={self.root}', text)
         self.assertIn(f'ExecStart="{self.root}/.venv/bin/python" "{self.root}/remote.py"', text)
-        self.assertIn('"--name" "this-machine" "--server" "nats://saved:4222"', text)
+        self.assertIn('"--name" "this-machine"', text)
+        self.assertNotIn('"--server"', text)
+        self.assertNotIn("nats://saved:4222", text)
         self.assertIn(f'"--executable" "{self.root}/bin/orcas"', text)
         self.assertNotIn("different-client-target", text)
         for setting in ("Restart=on-failure", "StartLimitIntervalSec=0", "WantedBy=default.target",
-                        "Environment=NATS_TOKEN= NATS_CREDS=", "KillMode=control-group"):
+                        "Environment=NATS_TOKEN= NATS_CREDS=", "KillMode=control-group",
+                        "UnsetEnvironment=ORCAS_NATS_SERVER ORCAS_WORKER"):
             self.assertIn(setting, text)
+        self.assertIn(f'Environment="XDG_CONFIG_HOME={self.home}/.config"', text)
         self.assertIn(["systemctl", "--user", "daemon-reload"], self.commands)
         self.assertIn(["systemctl", "--user", "enable", str(self.path)], self.commands)
         self.assertIn(["systemctl", "--user", "start", self.unit], self.commands)
         self.assertFalse(any("sudo" in command for command in self.commands))
         self.assertIn("Start requested", self.console.getvalue())
+        self.assertIn("Saved changes do not move a running worker or its queue", self.console.getvalue())
 
-    def test_explicit_server_wins_over_environment_and_client_defaults(self):
+    def test_explicit_server_is_saved_without_freezing_it_in_the_unit(self):
         save_remote("nats://saved:4222", "client")
         with patch.dict(os.environ, {"ORCAS_NATS_SERVER": "nats://environment:4222", "ORCAS_WORKER": "bad.name"}):
             self.install(server="nats://explicit:4222")
-        self.assertIn('"--server" "nats://explicit:4222"', self.path.read_text())
+        self.assertNotIn('"--server"', self.path.read_text())
+        self.assertEqual(read_config()["server"], "nats://explicit:4222")
+        self.assertEqual(read_config()["worker"], "client")
+
+    def test_service_uses_saved_broker_instead_of_transient_environment(self):
+        save_remote("nats://saved:4222", "client")
+        with patch.dict(os.environ, {"ORCAS_NATS_SERVER": "nats://environment:4222", "ORCAS_WORKER": "bad.name"}):
+            self.install()
+        self.assertEqual(read_config()["server"], "nats://saved:4222")
+        self.assertNotIn("nats://environment", self.path.read_text())
+        self.assertIn("UnsetEnvironment=ORCAS_NATS_SERVER ORCAS_WORKER", self.path.read_text())
+
+    def test_custom_configuration_directory_is_pinned_for_boot(self):
+        custom = self.root / "custom config%$"
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(custom)}):
+            self.path = custom / "systemd/user" / self.unit
+            self.install(server="nats://saved:4222")
+            self.assertEqual(config_path(), custom / "orcas/remote.json")
+            self.assertEqual(read_config()["server"], "nats://saved:4222")
+        self.assertIn('Environment=' + install.systemd_quote("XDG_CONFIG_HOME=" + str(custom)),
+                      self.path.read_text())
+
+    def test_saved_broker_change_is_used_at_next_start_without_rewriting_unit(self):
+        self.install(server="nats://original:4222")
+        before = self.path.read_bytes()
+        self.running()
+        self.commands.clear()
+        save_remote(server="nats://replacement:4222")
+        self.install()
+        self.assertEqual(resolve_remote(worker="this-machine")[0], "nats://replacement:4222")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(any(set(command) & {"start", "restart", "stop", "daemon-reload"}
+                             for command in self.commands))
 
     def test_unchanged_running_worker_is_never_restarted_or_rewritten(self):
         self.install()
@@ -101,6 +138,7 @@ class WorkerServiceTests(unittest.TestCase):
     def test_changed_running_configuration_is_refused_before_any_mutation(self):
         self.install(server="nats://original:4222")
         before = self.path.read_bytes()
+        saved_before = config_path().read_bytes()
         self.running()
         for state in ("active", "activating", "deactivating", "reloading"):
             with self.subTest(state=state):
@@ -109,6 +147,7 @@ class WorkerServiceTests(unittest.TestCase):
                 with self.assertRaisesRegex(install.InstallError, "in-memory queue"):
                     self.install(server="nats://new:4222")
                 self.assertEqual(self.path.read_bytes(), before)
+                self.assertEqual(config_path().read_bytes(), saved_before)
                 self.assertEqual(self.commands, [])
 
     def test_stopped_owned_unit_can_be_reconfigured(self):
@@ -116,7 +155,28 @@ class WorkerServiceTests(unittest.TestCase):
         self.properties.update(LoadState="loaded", ActiveState="inactive", FragmentPath=str(self.path))
         self.commands.clear()
         self.install(server="nats://new:4222")
-        self.assertIn('"nats://new:4222"', self.path.read_text())
+        self.assertEqual(read_config()["server"], "nats://new:4222")
+        self.assertNotIn("nats://", self.path.read_text())
+        self.assertIn(["systemctl", "--user", "start", self.unit], self.commands)
+
+    def test_legacy_embedded_server_requires_stop_before_migration(self):
+        self.install(server="nats://old.local:4222")
+        old_unit = self.path.read_text().replace('"--executable"',
+                                                '"--server" "nats://old.local:4222" "--executable"')
+        self.path.write_text(old_unit)
+        save_remote(server="nats://192.0.2.10:4222")
+        self.running()
+        self.commands.clear()
+        with self.assertRaisesRegex(install.InstallError, "in-memory queue"):
+            self.install()
+        self.assertEqual(self.path.read_text(), old_unit)
+        self.assertEqual(self.commands, [])
+        self.properties["ActiveState"] = "inactive"
+        self.install()
+        self.assertNotIn('"--server"', self.path.read_text())
+        self.assertNotIn("old.local", self.path.read_text())
+        self.assertEqual(read_config()["server"], "nats://192.0.2.10:4222")
+        self.assertIn(["systemctl", "--user", "daemon-reload"], self.commands)
         self.assertIn(["systemctl", "--user", "start", self.unit], self.commands)
 
     def test_unrelated_unit_symlink_and_other_installation_are_preserved(self):

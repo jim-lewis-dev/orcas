@@ -19,7 +19,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         replying = replying or [0] * count
         deadlines = deadlines or [100] * count
         clock = [0.0]
-        state = {"index": -1, "handled": [], "replied": [], "closed": False}
+        state = {"index": -1, "handled": [], "replied": [], "closed": False, "starting": True}
         original = [
             {"type": "in_request", "request_id": str(index),
              "payload": payload, "deadline": deadlines[index]}
@@ -28,6 +28,8 @@ class WorkerDiagnosticsTests(unittest.TestCase):
 
         class Stop:
             def is_set(self):
+                if state["starting"]:
+                    return False
                 state["index"] += 1
                 if state["index"] >= count:
                     return True
@@ -41,7 +43,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
             instance = "a" * 32
 
             def __init__(self, *args, **kwargs):
-                pass
+                state["starting"] = False
 
             def handle(self, request):
                 state["handled"].append(request)
@@ -66,9 +68,9 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         def connection(args, incoming):
             for event in original:
                 incoming(event)
-            yield Messenger(), argparse.Namespace(max_payload=1024)
+            yield Messenger(), argparse.Namespace(max_payload=1024, is_connected=True, is_closed=False)
 
-        args = argparse.Namespace(executable="unused", max_jobs=16)
+        args = argparse.Namespace(executable="unused", max_jobs=16, server="nats://127.0.0.1:4222")
         output, errors = io.StringIO(), io.StringIO()
         with patch.object(remote, "connection", connection), \
                 patch.object(remote, "SolveWorker", Worker), \
@@ -87,7 +89,8 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         self.assertEqual(errors, "")
         self.assertEqual(len(state["handled"]), 1)
         self.assertEqual(len(state["replied"]), 1)
-        self.assertEqual(output, "orcas-test ready; priority queue, one running solve.\n")
+        self.assertEqual(output, "orcas-test ready; broker nats://127.0.0.1:4222; "
+                         "priority queue, one solve at a time.\n")
 
     def test_slow_status_distinguishes_queue_handling_and_reply(self):
         state, _, errors = self.run_requests(

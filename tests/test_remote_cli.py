@@ -1670,7 +1670,7 @@ class RemoteClientTests(unittest.TestCase):
         message = self.stderr.getvalue()
         self.assertIn("chosen-worker", message)
         self.assertIn("broker.example:4222", message)
-        self.assertIn("timeout 2 s", message)
+        self.assertIn("reply limit 2 s", message)
         self.assertNotIn("secret", message)
         self.assertNotIn("password", message)
 

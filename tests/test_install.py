@@ -430,6 +430,33 @@ class InstallTests(unittest.TestCase):
         service.assert_called_once_with(self.root, "this-machine", "nats://example:4222",
                                         environment_file=None, no_system_packages=False)
 
+    def test_refused_worker_migration_does_not_change_saved_broker_or_client(self):
+        from argparse import Namespace
+        import remote_config
+
+        self.installed_commands()
+        args = Namespace(remote_server="nats://replacement:4222", remote_worker="replacement-client",
+                         remote_only=True, install_command=False, worker_service="this-machine")
+        with patch.dict(os.environ, {"HOME": str(self.root / "home")}, clear=True):
+            path = remote_config.save_remote("nats://original:4222", "original-client")
+            before = path.read_bytes()
+            with patch.object(install, "install_worker_service", side_effect=install.InstallError("worker is running")), \
+                    self.assertRaisesRegex(install.InstallError, "worker is running"):
+                install.setup_remote(self.root, args)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_invalid_client_worker_is_rejected_before_installing_service(self):
+        from argparse import Namespace
+
+        args = Namespace(remote_server="nats://example:4222", remote_worker="bad.name",
+                         remote_only=True, install_command=False, worker_service="this-machine")
+        with patch.object(install, "install_remote_launcher") as launcher, \
+                patch.object(install, "install_worker_service") as service, \
+                self.assertRaisesRegex(install.InstallError, "Worker names"):
+            install.setup_remote(self.root, args)
+        launcher.assert_not_called()
+        service.assert_not_called()
+
     def test_service_options_require_explicit_remote_mode_and_service_name(self):
         for args in (["--worker-service", "machine"], ["--worker-service-env-file", "/private/env"],
                      ["--remote", "--worker-service-env-file", "/private/env"]):
