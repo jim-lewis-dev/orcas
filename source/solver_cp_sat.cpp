@@ -3,6 +3,7 @@
 #include <vector>
 #include <memory>
 #include "solver_cp_sat.hpp"
+#include "cp_sat_live.hpp"
 #include "ortools/sat/cp_model.h"
 #include "ortools/base/version.h"
 #include "ortools/sat/swig_helper.h"
@@ -178,7 +179,59 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	p.set_log_to_stdout(opts.log_to_stdout);	// if false, logs go to stderr
 
     CpSolverResponse response;
-    if (opts.stop_token.stop_possible() || opts.on_incumbent || opts.on_best_bound || opts.on_solution) {
+    std::shared_ptr<orcas_cp_sat::ExchangeState> exchange;
+    if (opts.poll_shared) {
+        exchange = std::make_shared<orcas_cp_sat::ExchangeState>();
+        exchange->options = &opts;
+        exchange->maximize = model.maximize;
+        Model native;
+        native.Add(NewSatParameters(p));
+        native.GetOrCreate<orcas_cp_sat::ExchangeConfig>()->state = exchange;
+        if (opts.on_solution || opts.on_incumbent) {
+            native.Add(operations_research::sat::NewFeasibleSolutionObserver(
+                [&](const CpSolverResponse& current) {
+                    if (opts.on_solution) {
+                        Solution candidate;
+                        candidate.status = SolveStatus::Feasible;
+                        candidate.objective_value = current.objective_value();
+                        candidate.best_bound = current.best_objective_bound();
+                        candidate.solver_version = sol.solver_version;
+                        candidate.applied_threads = sol.applied_threads;
+                        candidate.applied_seed = sol.applied_seed;
+                        candidate.var_values.assign(current.solution().begin(), current.solution().end());
+                        // A cutoff-only import may leave the native repository
+                        // holding an older candidate. Do not publish a bound
+                        // below the externally validated best schedule.
+                        {
+                            std::lock_guard lock(exchange->mutex);
+                            if (exchange->external_best && model.maximize)
+                                candidate.best_bound = std::max(*candidate.best_bound,
+                                    exchange->external_best->objective_value);
+                        }
+                        opts.on_solution(std::move(candidate));
+                    }
+                    if (opts.on_incumbent) opts.on_incumbent(current.objective_value());
+                }));
+        }
+        if (opts.on_best_bound) {
+            native.Add(operations_research::sat::NewBestBoundCallback([&](double bound) {
+                {
+                    std::lock_guard lock(exchange->mutex);
+                    if (exchange->external_best && model.maximize)
+                        bound = std::max(bound, exchange->external_best->objective_value);
+                }
+                opts.on_best_bound(bound);
+            }));
+        }
+        auto* time_limit = native.GetOrCreate<operations_research::sat::ModelSharedTimeLimit>();
+        std::stop_callback interrupt(opts.stop_token, [time_limit] { time_limit->Stop(); });
+        try {
+            response = operations_research::sat::OrcasSolveCpModel(builder.Build(), &native);
+        } catch (const std::exception& error) {
+            return fail(SolveStatus::Error, std::string("Live CP-SAT exchange failed: ") + error.what());
+        }
+        if (!exchange->error.empty()) return fail(SolveStatus::Error, exchange->error);
+    } else if (opts.stop_token.stop_possible() || opts.on_incumbent || opts.on_best_bound || opts.on_solution) {
         // SolveWrapper owns the thread-safe time limit from construction. Its
         // StopSearch() can run independently of solution/bound callbacks.
         class IncumbentObserver final : public operations_research::sat::SolutionCallback {
@@ -233,6 +286,30 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 		default:
 			return fail(SolveStatus::Error, "CP-SAT returned an unsupported solve status");
 	}
+
+    if (exchange && exchange->external_best) {
+        const bool external_better = !sol.has_solution() ||
+            (model.maximize ? exchange->external_best->objective_value > response.objective_value() :
+                              exchange->external_best->objective_value < response.objective_value());
+        if (external_better) {
+            const bool proved = response.status() == CpSolverStatus::OPTIMAL ||
+                (response.status() == CpSolverStatus::INFEASIBLE && exchange->cutoff_applied);
+            const auto version = sol.solver_version;
+            const auto threads = sol.applied_threads;
+            const auto applied_seed = sol.applied_seed;
+            sol = *exchange->external_best;
+            sol.solver_version = version;
+            sol.applied_threads = threads;
+            sol.applied_seed = applied_seed;
+            sol.status = proved ? SolveStatus::Optimal : SolveStatus::Feasible;
+            if (proved) sol.best_bound = sol.objective_value;
+            else if (std::isfinite(response.best_objective_bound()))
+                sol.best_bound = model.maximize ? std::max(sol.objective_value, response.best_objective_bound()) :
+                                                 std::min(sol.objective_value, response.best_objective_bound());
+            err.clear();
+            return true;
+        }
+    }
 	if (!sol.has_solution()) return true;
 	sol.var_values.reserve(vars.size());
 	for (const auto &var : vars) {

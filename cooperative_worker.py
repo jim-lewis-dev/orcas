@@ -1,4 +1,4 @@
-"""Worker-owned coordination of bounded, disjoint cooperative search tasks.
+"""Worker-owned coordination of live full-model and reference partition searches.
 
 The controller stays on the accepting worker when a client disconnects. Search
 state is session-local, just like ordinary remote jobs. Participants use their
@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -50,7 +51,7 @@ class _Group:
     priority: int
     workers: tuple
     fingerprint: str
-    strategy: str = "partition"
+    strategy: str = "shared"
     submitted: float = field(default_factory=time.monotonic)
     state: str = "queued"
     held: bool = False
@@ -65,6 +66,7 @@ class _Group:
     elapsed: float | None = None
     active: float = 0.0
     last_tick: float = field(default_factory=time.monotonic)
+    active_periods: list = field(default_factory=list)
     improvement_active: float | None = None
     ledger: object | None = None
     participants: dict = field(default_factory=dict)
@@ -103,6 +105,11 @@ class CooperativeWorker:
                       for p in group.participants.values())
         if group.state not in TERMINAL and running:
             group.active += max(0.0, now - group.last_tick)
+            if now > group.last_tick:
+                if group.active_periods and group.active_periods[-1][1] == group.last_tick:
+                    group.active_periods[-1] = (group.active_periods[-1][0], now)
+                else:
+                    group.active_periods.append((group.last_tick, now))
         group.last_tick = now
         limit = group.settings.get("time_limit", 0)
         if limit and group.active >= limit and group.state not in TERMINAL:
@@ -123,9 +130,42 @@ class CooperativeWorker:
             else:
                 group.state = "queued"
 
+    def _peer_sharing(self, peer):
+        totals = dict(peer.get("previous_sharing", {}))
+        for key, value in peer.get("sharing", {}).items():
+            if type(value) is int and value >= 0:
+                totals[key] = totals.get(key, 0) + value
+            elif isinstance(value, str) and value:
+                totals[key] = value
+        return totals
+
+    def _reset_peer(self, peer, state="queued", message=None):
+        total_active = peer.get("total_active", 0.0)
+        previous_sharing = self._peer_sharing(peer)
+        exchanges = peer.get("exchange_updates", 0)
+        peer.clear()
+        peer.update(state=state, total_active=total_active, active_seconds=total_active,
+                    previous_sharing=previous_sharing, exchange_updates=exchanges)
+        if message:
+            peer["message"] = message
+
+    def _sharing(self, group):
+        totals = dict(group.ledger.snapshot().get("sharing", {})) if group.ledger else {}
+        totals["exchange_updates"] = sum(peer.get("exchange_updates", 0) for peer in group.participants.values())
+        for peer in group.participants.values():
+            for key, value in self._peer_sharing(peer).items():
+                if type(value) is int and value >= 0:
+                    totals[key] = totals.get(key, 0) + value
+        return totals
+
+    def _worker_active(self, group):
+        return round(sum(peer.get("total_active", 0.0) for peer in group.participants.values()), 3)
+
     def _snapshot(self, group):
         self._tick(group)
         terminal = group.state in TERMINAL
+        cooperative = group.ledger.snapshot() if group.ledger else {"pending": 0, "running": 0, "completed": 0, "outcome": "planning", "strategy": group.strategy}
+        cooperative.update(sharing=self._sharing(group), worker_active_seconds=self._worker_active(group))
         result = {"job_id": group.job_id, "number": group.number, "name": group.name,
                   "filename": group.filename, "priority": group.priority, "held": group.held,
                   "pid": None, "backend": group.settings["backend"],
@@ -134,10 +174,12 @@ class CooperativeWorker:
                   "active_seconds": round(group.active, 3),
                   "elapsed_seconds": round(group.elapsed if terminal else time.monotonic() - group.submitted, 3),
                   "primary_available": group.result is not None,
-                  "cooperative": group.ledger.snapshot() if group.ledger else {"pending": 0, "running": 0, "completed": 0, "outcome": "planning"}, "workers": list(group.workers),
+                  "cooperative": cooperative, "workers": list(group.workers),
+                  "worker_active_seconds": self._worker_active(group),
                   "timing_estimated": True,
-                  "participants": {name: {k: v for k, v in peer.items()
-                                             if k in {"state", "job_id", "name", "message"}}
+                  "participants": {name: {**{k: v for k, v in peer.items()
+                                              if k in {"state", "job_id", "name", "message", "best_score", "best_bound", "active_seconds"}},
+                                          "sharing": self._peer_sharing(peer)}
                                    for name, peer in group.participants.items()}}
         if group.objective is not None:
             result["best_score"] = group.objective
@@ -274,10 +316,12 @@ class CooperativeWorker:
                 or any(not isinstance(w, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", w) for w in workers)
                 or len(set(workers)) != len(workers)):
             raise _RequestError("invalid_request", "Cooperative work requires 2-32 distinct worker names")
-        strategy = request.get("cooperative_strategy", "partition")
-        if strategy not in {"partition", "neighborhood"}:
+        strategy = request.get("cooperative_strategy", "shared")
+        if not isinstance(strategy, str) or strategy not in {"shared", "portfolio", "partition", "neighborhood"}:
             raise _RequestError("invalid_request", "Unknown cooperative strategy")
         settings = _settings(request.get("settings", {}))
+        if strategy in {"shared", "portfolio"} and settings["backend"] != "cp_sat":
+            raise _RequestError("invalid_request", "Live cooperative search currently requires cp_sat")
         if settings.get("uniqueness"):
             raise _RequestError("invalid_request", "Cooperative uniqueness is not implemented; run uniqueness on the final result separately")
         original = request.get("problem_json")
@@ -324,7 +368,7 @@ class CooperativeWorker:
 
     def _coordinate(self, group):
         try:
-            from cooperative_search import Ledger
+            from cooperative_search import FullModelLedger, Ledger
             with tempfile.TemporaryDirectory(prefix="orcas-cooperative-") as directory:
                 source, target = Path(directory) / "problem.json", Path(directory) / "plan.json"
                 source.write_text(group.original, encoding="utf-8")
@@ -351,7 +395,9 @@ class CooperativeWorker:
                 plan = json.loads(target.read_text(encoding="utf-8"))
             with self._lock:
                 group.plan_process = None
-                group.ledger = Ledger(plan, initial_partitions=max(2, len(group.workers) * 2), strategy=group.strategy)
+                group.ledger = (FullModelLedger(plan, group.workers, strategy=group.strategy)
+                                if group.strategy in {"shared", "portfolio"} else
+                                Ledger(plan, initial_partitions=max(2, len(group.workers) * 2), strategy=group.strategy))
                 group.participants = {name: {"state": "queued"} for name in group.workers}
             threads = [threading.Thread(target=self._participant, args=(group, name),
                                          name=f"orcas-part-{group.number}-{i}", daemon=True)
@@ -370,13 +416,24 @@ class CooperativeWorker:
                 group.cancelling = True
             self._finish(group, failed=True)
 
-    def _refresh(self, group):
+    def _refresh(self, group, improvement_age=None, improvement_wall_age=None):
         if group.ledger is None:
             return
         objective = group.ledger.objective
         if objective is not None and (group.objective is None or objective > group.objective):
             group.objective = objective
-            group.improvement_active = group.active
+            age = improvement_age if type(improvement_age) in (int, float) and math.isfinite(improvement_age) and improvement_age >= 0 else 0.0
+            if (type(improvement_wall_age) in (int, float) and math.isfinite(improvement_wall_age)
+                    and improvement_wall_age >= 0):
+                discovered = time.monotonic() - improvement_wall_age
+                # Native monotonic clocks are local to each machine. Its age
+                # maps the discovery into this supervisor's sampled active
+                # periods, including work by other participants while the
+                # discovering worker was paused. Transport latency is estimated.
+                sampled_age = sum(max(0.0, end - max(start, discovered))
+                                  for start, end in group.active_periods)
+                age = max(age, sampled_age)
+            group.improvement_active = max(0.0, group.active - age)
         group.bound = group.ledger.upper_bound
 
     def _participant(self, group, name):
@@ -400,6 +457,8 @@ class CooperativeWorker:
                     hello = self._peer(name, {"op": "ping"})
                     if hello.get("cooperative") is not True:
                         raise _PeerError({"error": "unsupported", "message": "Worker does not support cooperative tasks; update all workers"})
+                    if group.strategy in {"shared", "portfolio"} and hello.get("cooperative_live") is not True:
+                        raise _PeerError({"error": "unsupported", "message": "Worker does not support live cooperative search; update all selected workers"})
                     session = hello["instance"]
                 if abandoned:
                     old_session, old_child = abandoned[0]
@@ -427,7 +486,11 @@ class CooperativeWorker:
                             task = None
                         else:
                             settings = {k: v for k, v in group.settings.items() if k != "uniqueness"}
-                            settings["time_limit"] = 60
+                            if group.strategy in {"shared", "portfolio"}:
+                                settings["time_limit"] = 0
+                                settings["seed"] = (settings.get("seed", 0) + 104729 * group.workers.index(name)) % 2147483648
+                            else:
+                                settings["time_limit"] = 60
                             task = group.ledger.claim(name, settings=settings)
                         if task is not None:
                             child = uuid.uuid4().hex
@@ -440,7 +503,9 @@ class CooperativeWorker:
                               "filename": f"cooperative-{group.number}-{name}.json",
                               "problem_json": group.original,
                               "settings": dict(task["settings"]),
-                              "priority": priority, "cooperative_task": task}
+                              "priority": priority, "cooperative_task": task,
+                              "cooperative_parent": {"name": group.name, "number": group.number,
+                                                     "supervisor": self.name}}
                 # Retrying this exact submission is idempotent after reply loss.
                 peer = group.participants[name]
                 if not peer.get("submitted"):
@@ -463,35 +528,78 @@ class CooperativeWorker:
                             self._peer(name, {"op": "cancel", "instance": session, "job_id": child})
                             command_state = "cancel"
                 if wanted_priority != priority and desired not in {"stop", "cancel"}:
-                    self._peer(name, {"op": "priority", "instance": session, "job_id": child,
-                                      "priority": wanted_priority})
+                    try:
+                        self._peer(name, {"op": "priority", "instance": session, "job_id": child,
+                                          "priority": wanted_priority})
+                    except _PeerError as error:
+                        if error.code not in {"job_finished", "job_cancelling"}:
+                            raise
                     priority = wanted_priority
-                reply = self._peer(name, {"op": "status", "instance": session, "job_id": child})
+                if group.strategy in {"shared", "portfolio"} and desired not in {"cancel", "stop"}:
+                    with self._lock:
+                        exchange = group.ledger.exchange(peer.get("known_objective"), peer.get("known_bound"))
+                        operation = {"op": "cooperate", "instance": session, "job_id": child,
+                                     "after": peer.get("live_revision", 0)}
+                        if exchange is not None:
+                            operation["exchange"] = exchange
+                    reply = self._peer(name, operation)
+                    with self._lock:
+                        if exchange is not None:
+                            if exchange["objective"] is not None:
+                                peer["known_objective"] = exchange["objective"]
+                            if exchange["upper_bound"] is not None:
+                                peer["known_bound"] = exchange["upper_bound"]
+                            peer["exchange_updates"] = peer.get("exchange_updates", 0) + 1
+                else:
+                    reply = self._peer(name, {"op": "status", "instance": session, "job_id": child})
                 with self._lock:
                     self._tick(group)
                     peer["state"] = reply["job"]["state"]
                     reported_active = reply["job"].get("active_seconds", 0.0)
                     peer["total_active"] = peer.get("total_active", 0.0) + max(0.0, reported_active - peer.get("child_active", 0.0))
                     peer["child_active"] = reported_active
+                    peer["active_seconds"] = peer["total_active"]
+                    for key in ("best_score", "best_bound"):
+                        if reply["job"].get(key) is not None:
+                            peer[key] = reply["job"][key]
                     group.active = max(group.active, max((p.get("total_active", 0.0) for p in group.participants.values()), default=0.0))
+                    live = reply.get("cooperative_live")
+                    if live is not None and group.strategy in {"shared", "portfolio"}:
+                        group.ledger.update(task["task_id"], live)
+                        peer["live_revision"] = live["revision"]
+                        if live.get("objective") is not None:
+                            previous = peer.get("known_objective")
+                            peer["known_objective"] = live["objective"] if previous is None else max(previous, live["objective"])
+                        if live.get("upper_bound") is not None:
+                            previous = peer.get("known_bound")
+                            peer["known_bound"] = live["upper_bound"] if previous is None else min(previous, live["upper_bound"])
+                        if isinstance(live.get("sharing"), dict):
+                            peer["sharing"] = live["sharing"]
+                        self._refresh(group, live.get("seconds_since_improvement"), live.get("seconds_since_improvement_wall"))
                     peer.pop("message", None)
                     unavailable_since = None
                 if reply["job"]["state"] in TERMINAL:
                     result = self._peer(name, {"op": "result", "instance": session, "job_id": child})
                     envelope = result.get("cooperative_result")
                     with self._lock:
-                        if envelope is not None:
+                        if group.cancelling:
+                            group.ledger.release(task["task_id"])
+                        elif envelope is not None:
                             group.ledger.complete(task["task_id"], envelope)
                         else:
                             group.ledger.release(task["task_id"])
-                            if not group.cancelling and not group.stopping:
+                            if not group.cancelling and not group.stopping and not group.ledger.finished:
                                 raise ValueError(result["job"].get("message", "Participant returned no cooperative result"))
-                        self._refresh(group)
+                        if isinstance(envelope, dict) and isinstance(envelope.get("sharing"), dict):
+                            peer["sharing"] = envelope["sharing"]
+                        self._refresh(group, reply["job"].get("seconds_since_improvement"), reply["job"].get("seconds_since_improvement_wall"))
                     self._peer(name, {"op": "ack", "instance": session, "job_id": child})
                     with self._lock:
-                        total_active = peer.get("total_active", 0.0)
-                        peer.clear()
-                        peer.update(state="queued", total_active=total_active)
+                        if group.strategy in {"shared", "portfolio"}:
+                            peer["state"] = "finished"
+                            peer.pop("job_id", None)
+                            return
+                        self._reset_peer(peer)
                     child, task = None, None
                     completed += 1
                 self._closed.wait(0.2)
@@ -501,30 +609,30 @@ class CooperativeWorker:
                     if error.code in {"worker_restarted", "unknown_job", "closed"}:
                         if task is not None:
                             group.ledger.release(task["task_id"])
-                        total_active = group.participants[name].get("total_active", 0.0)
-                        group.participants[name].clear()
-                        group.participants[name].update(state="queued", total_active=total_active)
+                        self._reset_peer(group.participants[name])
                         child, task, session = None, None, None
                     elif error.code not in {"capacity", "worker_failed"}:
                         group.message = f"{name}: {error}"
                         group.cancelling = True
-                        if task is not None:
-                            group.ledger.release(task["task_id"])
-                        return
+                        if child is None:
+                            if task is not None:
+                                group.ledger.release(task["task_id"])
+                            return
+                        # Keep ownership until cancellation is acknowledged.
+                        # The next loop uses ordinary status, so a failed live
+                        # exchange cannot block cleanup of its native process.
+                        command_state = None
                 if self._closed.wait(1):
                     return
             except (ValueError, KeyError, TypeError) as error:
                 with self._lock:
-                    group.message = f"{name}: {error}"
+                    group.message = group.message or f"{name}: {error}"
                     group.cancelling = True
                 # Next iteration cancels the known child before exiting.
                 if child is None:
                     return
-                try:
-                    self._peer(name, {"op": "cancel", "instance": session, "job_id": child})
-                except Exception:
-                    pass
-                return
+                command_state = None
+                self._closed.wait(0.2)
             except Exception as error:
                 # Transport ambiguity never reissues a claim or changes session.
                 # The same submission/status is retried after reconnection.
@@ -545,10 +653,8 @@ class CooperativeWorker:
                             abandoned.append((session, child))
                         if task is not None:
                             group.ledger.release(task["task_id"])
-                        total_active = group.participants[name].get("total_active", 0.0)
-                        group.participants[name].clear()
-                        group.participants[name].update(state="unreachable", total_active=total_active,
-                                                       message="Task lease lost; search region requeued")
+                        self._reset_peer(group.participants[name], state="unreachable",
+                                         message="Task lease lost; unfinished search will restart")
                         child, task, session = None, None, None
                         unavailable_since = now
                 if self._closed.wait(1):
@@ -572,9 +678,15 @@ class CooperativeWorker:
             solution.pop("best_bound", None)
         solution.pop("uniqueness", None)
         solution["cooperative"] = {"strategy": group.strategy, "worker_count": len(group.workers),
-                                   "partition_count": group.ledger.snapshot().get("completed", 0),
                                    "active_seconds_estimate": round(group.active, 3),
+                                   "worker_active_seconds": self._worker_active(group),
+                                   "sharing": self._sharing(group),
+                                   "participants": {name: {"active_seconds": round(peer.get("total_active", 0.0), 3),
+                                                           "sharing": self._peer_sharing(peer)}
+                                                    for name, peer in group.participants.items()},
                                    "complete_proof": bool(optimal)}
+        count_key = "completed_searches" if group.strategy in {"shared", "portfolio"} else "partition_count"
+        solution["cooperative"][count_key] = group.ledger.snapshot().get("completed", 0)
         output = _exact_json(document)
         _checked_output(group.original, output)
         return output

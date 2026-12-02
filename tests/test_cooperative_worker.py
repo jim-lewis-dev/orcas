@@ -1,4 +1,4 @@
-"""Private partition tasks keep ordinary queue and checked-result semantics."""
+"""Cooperative tasks preserve queue control, live exchange and proof semantics."""
 
 import json
 from pathlib import Path
@@ -70,7 +70,7 @@ class CooperativeParticipantTests(unittest.TestCase):
 
     def test_no_answer_task_keeps_a_deliverable_envelope(self):
         self.submit("empty")
-        reply = self.wait("empty", lambda job: job["state"] == "failed")
+        reply = self.wait("empty", lambda job: job["state"] == "succeeded")
         self.assertEqual(reply["cooperative_result"]["status"], "unknown")
         self.assertFalse(reply["job"]["primary_available"])
         self.assertTrue(reply["job"]["cooperative_task"])
@@ -92,7 +92,7 @@ class CooperativeParticipantTests(unittest.TestCase):
         self.assertEqual(still["state"], "paused")
         self.assertEqual(still["active_seconds"], paused["job"]["active_seconds"])
         self.assertTrue(self.request("resume", "timed")["ok"])
-        final = self.wait("timed", lambda job: job["state"] == "failed")
+        final = self.wait("timed", lambda job: job["state"] == "succeeded")
         self.assertEqual(final["job"]["stop_reason"], "time_limit")
         self.assertEqual(final["cooperative_result"]["status"], "unknown")
         self.assertGreaterEqual(final["job"]["active_seconds"], 1)
@@ -124,7 +124,7 @@ class CooperativeParticipantTests(unittest.TestCase):
         self.submit("timed")
         self.wait("timed", lambda job: job["state"] == "running")
         final = self.expire("timed")
-        self.assertEqual(final["state"], "failed")
+        self.assertEqual(final["state"], "succeeded")
         self.assertTrue(final["keep_best_requested"])
         self.assertIsNone(final["pid"])
         self.assertIn("cooperative_result", self.request("result", "timed"))
@@ -183,6 +183,213 @@ class NativeCooperativeParticipantTests(unittest.TestCase):
                                                    "job_id": backend})["ok"])
         finally:
             worker.close()
+
+
+
+class LiveSupervisorTests(unittest.TestCase):
+    def group(self, strategy="shared"):
+        from cooperative_search import FullModelLedger
+        from cooperative_worker import _Group
+        group = _Group("parent", 1, "model.json", "{}",
+                       {"backend": "cp_sat", "time_limit": 120, "seed": 5},
+                       0, ("first", "second"), "fingerprint", strategy)
+        group.ledger = FullModelLedger({"version": 1, "maximize": True,
+                                       "variables": [[0, 0, 1], [1, 0, 1]],
+                                       "split_variables": [0, 1], "upper_bound": 20},
+                                      group.workers, strategy=strategy)
+        group.participants = {name: {"state": "queued"} for name in group.workers}
+        return group
+
+    def controller(self, call):
+        from types import SimpleNamespace
+        from cooperative_worker import CooperativeWorker
+        return CooperativeWorker(SimpleNamespace(instance="supervisor-session"), "supervisor", call)
+
+    def test_running_native_search_receives_peer_discovery_without_relaunch(self):
+        group = self.group()
+        first = group.ledger.claim("first")
+        group.ledger.update(first["task_id"], {"version": 1, "task_id": first["task_id"],
+                                            "status": "feasible", "objective": 5,
+                                            "upper_bound": 10, "values": [1, 0],
+                                            "problem_json": "checked"})
+        calls = []
+        task = None
+        polls = 0
+
+        def call(worker, request):
+            nonlocal task, polls
+            calls.append(dict(request))
+            op = request["op"]
+            reply = {"ok": True, "instance": "worker-session"}
+            if op == "ping":
+                return {**reply, "cooperative": True, "cooperative_live": True}
+            if op == "submit":
+                task = request["cooperative_task"]
+                return {**reply, "job": {"name": "child-00002"}}
+            if op == "cooperate":
+                polls += 1
+                state = "running" if polls == 1 else "succeeded"
+                return {**reply, "job": {"state": state, "active_seconds": polls * 0.5},
+                        "cooperative_live": {"version": 1, "revision": polls,
+                                             "task_id": task["task_id"], "status": "unknown",
+                                             "objective": None, "upper_bound": 8,
+                                             "sharing": {"imported_solutions": 1}}}
+            if op == "result":
+                return {**reply, "job": {"state": "succeeded"},
+                        "cooperative_result": {"version": 1, "task_id": task["task_id"],
+                                               "status": "unknown", "objective": None,
+                                               "upper_bound": 8}}
+            return reply
+
+        controller = self.controller(call)
+        controller._participant(group, "second")
+        submissions = [item for item in calls if item["op"] == "submit"]
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(submissions[0]["settings"]["time_limit"], 0)
+        self.assertEqual(submissions[0]["settings"]["seed"], 5 + 104729)
+        self.assertEqual(submissions[0]["cooperative_task"]["bounds"], [])
+        self.assertIsNone(submissions[0]["cooperative_task"]["cutoff"])
+        self.assertEqual(submissions[0]["cooperative_parent"]["supervisor"], "supervisor")
+        polls = [item for item in calls if item["op"] == "cooperate"]
+        self.assertEqual(polls[0]["exchange"]["values"], [1, 0])
+        self.assertNotIn("exchange", polls[1])
+        self.assertEqual(polls[1]["after"], 1)
+        self.assertEqual(group.participants["second"]["state"], "finished")
+        self.assertEqual(group.ledger.upper_bound, 8)
+        self.assertEqual(controller._worker_active(group), 1)
+        self.assertEqual(controller._sharing(group)["imported_solutions"], 1)
+
+    def test_improvement_age_comes_from_native_discovery(self):
+        group = self.group()
+        group.active = 100
+        task = group.ledger.claim("first")
+        group.ledger.update(task["task_id"], {"version": 1, "task_id": task["task_id"],
+                                           "status": "feasible", "objective": 5,
+                                           "upper_bound": 10, "values": [1, 0]})
+        controller = self.controller(None)
+        controller._refresh(group, improvement_age=12.5)
+        self.assertEqual(group.improvement_active, 87.5)
+        group.active = 105
+        controller._refresh(group, improvement_age=0)
+        self.assertEqual(group.improvement_active, 87.5)
+        self.assertEqual(controller._snapshot(group)["seconds_since_improvement"], 17.5)
+
+    def test_worker_active_seconds_are_sum_and_parent_clock_is_not(self):
+        group = self.group()
+        group.active = 40
+        group.participants["first"].update(total_active=40, state="paused")
+        group.participants["second"].update(total_active=30, state="paused")
+        controller = self.controller(None)
+        result = controller._snapshot(group)
+        self.assertEqual(result["active_seconds"], 40)
+        self.assertEqual(result["cooperative"]["worker_active_seconds"], 70)
+
+
+    def test_completed_proof_cancels_unstarted_peer_without_false_error(self):
+        group = self.group()
+        second = group.ledger.claim("second")
+        calls = []
+
+        def call(worker, request):
+            calls.append(request["op"])
+            reply = {"ok": True, "instance": "worker-session"}
+            if request["op"] == "ping":
+                return {**reply, "cooperative": True, "cooperative_live": True}
+            if request["op"] == "submit":
+                group.ledger.update(second["task_id"], {"version": 1, "task_id": second["task_id"],
+                                                       "status": "optimal", "objective": 7,
+                                                       "upper_bound": 7, "values": [1, 1]})
+                return {**reply, "job": {"name": "child-00001"}}
+            if request["op"] == "stop":
+                return {"ok": False, "error": "job_not_started", "message": "queued"}
+            if request["op"] in {"status", "result"}:
+                return {**reply, "job": {"state": "cancelled", "active_seconds": 0}}
+            return reply
+
+        controller = self.controller(call)
+        controller._participant(group, "first")
+        self.assertIn("cancel", calls)
+        self.assertIn("ack", calls)
+        self.assertFalse(group.cancelling)
+        self.assertIsNone(group.message)
+        self.assertEqual(group.ledger.outcome, "optimal")
+
+    def test_failed_exchange_cancels_and_collects_child_before_returning(self):
+        group = self.group()
+        calls = []
+
+        def call(worker, request):
+            calls.append(request["op"])
+            reply = {"ok": True, "instance": "worker-session"}
+            if request["op"] == "ping":
+                return {**reply, "cooperative": True, "cooperative_live": True}
+            if request["op"] == "submit":
+                return {**reply, "job": {"name": "child-00001"}}
+            if request["op"] == "cooperate":
+                return {"ok": False, "error": "cooperation_failed", "message": "invalid native envelope"}
+            if request["op"] in {"status", "result"}:
+                return {**reply, "job": {"state": "cancelled", "active_seconds": 0.5}}
+            return reply
+
+        controller = self.controller(call)
+        controller._participant(group, "first")
+        self.assertTrue(group.cancelling)
+        self.assertIn("invalid native envelope", group.message)
+        self.assertIn("cancel", calls)
+        self.assertIn("result", calls)
+        self.assertIn("ack", calls)
+        self.assertEqual(group.participants["first"]["state"], "finished")
+
+
+    def test_improvement_age_counts_other_worker_while_discoverer_is_paused(self):
+        from unittest.mock import patch
+        group = self.group()
+        group.active = 40
+        group.active_periods = [(10, 20), (30, 60)]
+        task = group.ledger.claim("first")
+        group.ledger.update(task["task_id"], {"version": 1, "task_id": task["task_id"],
+                                           "status": "feasible", "objective": 5,
+                                           "upper_bound": 10, "values": [1, 0]})
+        controller = self.controller(None)
+        # Discovery at35, reportat60. The discoverer itself only worked5s,
+        # but its peer continued through the full25s since discovery.
+        with patch("cooperative_worker.time.monotonic", return_value=60):
+            controller._refresh(group, improvement_age=5, improvement_wall_age=25)
+        self.assertEqual(group.improvement_active, 15)
+        # Currentparentage is25, not5 and notwall35 across all-pausedgap.
+        self.assertEqual(group.active - group.improvement_active, 25)
+
+    def test_invalid_terminal_envelope_is_cleaned_up_without_retry_loop(self):
+        group = self.group()
+        calls = []
+        task = None
+
+        def call(worker, request):
+            nonlocal task
+            calls.append(request["op"])
+            self.assertLess(len(calls), 20, "Malformed proof cleanup entered a retry loop")
+            reply = {"ok": True, "instance": "worker-session"}
+            if request["op"] == "ping":
+                return {**reply, "cooperative": True, "cooperative_live": True}
+            if request["op"] == "submit":
+                task = request["cooperative_task"]
+                return {**reply, "job": {"name": "child-00001"}}
+            if request["op"] in {"status", "cooperate"}:
+                return {**reply, "job": {"state": "succeeded", "active_seconds": 0.5}}
+            if request["op"] == "result":
+                return {**reply, "job": {"state": "succeeded"},
+                        "cooperative_result": {"version": 1, "task_id": task["task_id"],
+                                               "status": "optimal", "objective": 5,
+                                               "upper_bound": 5, "values": [1]}}
+            return reply
+
+        controller = self.controller(call)
+        controller._participant(group, "first")
+        self.assertTrue(group.cancelling)
+        self.assertIn("wrong size", group.message)
+        self.assertIn("cancel", calls)
+        self.assertIn("ack", calls)
+        self.assertIsNone(group.ledger.objective)
 
 
 if __name__ == "__main__":

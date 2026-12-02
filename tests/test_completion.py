@@ -142,6 +142,10 @@ class CompletionTests(unittest.TestCase):
         self.assertIn("--cooperative-strategy", options)
         self.assertEqual(self.complete("orcas-remote run model.json --workers alpha beta --cooperative-strategy n"),
                          ["neighborhood"])
+        self.assertEqual(self.complete("orcas-remote run model.json --workers alpha beta --cooperative-strategy sh"),
+                         ["shared"])
+        self.assertEqual(self.complete("orcas-remote run model.json --workers alpha beta --cooperative-strategy po"),
+                         ["portfolio"])
         self.assertIn("--threads", self.complete("orcas-remote run model.json --workers alpha beta --t"))
 
     def test_query_is_read_only_and_targets_one_worker(self):

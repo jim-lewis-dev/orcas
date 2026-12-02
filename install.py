@@ -213,7 +213,7 @@ def check_platform(root=ROOT):
 def require_source_tree(root):
     required = (
         "Makefile", "requirements.txt", "requirements-remote.txt",
-        "native_fixes.py",
+        "native_fixes.py", "prepare_cp_sat_live.py", "include/cp_sat_live.hpp", "source/cp_sat_live.cpp",
         "remote.py", "remote_worker.py", "remote_config.py", "completion.py", "completions/orcas.bash",
         "cooperative_worker.py", "cooperative_search.py", "include/cooperative_task.hpp",
         "source/main.cpp", "source/echo.cpp",
@@ -420,8 +420,17 @@ def _ensure_native(jobs, env, root, *, log_path=None, verbose=False):
     native_fixes.record_fixed_build(source)
 
 
+def ensure_live_source(root=ROOT):
+    from prepare_cp_sat_live import ensure_source
+    try:
+        ensure_source(root)
+    except (OSError, ValueError) as error:
+        raise InstallError(f"Cannot prepare the pinned CP-SAT integration source: {error}") from error
+
+
 def build_and_check(jobs, python, env, root=ROOT, *, log_path=None):
     with stage("4/5 Build ORCAS and run the tests"):
+        ensure_live_source(root)
         run(["make", f"-j{jobs}", "test", f"PYTHON={python}"], cwd=root, env=env,
             log_path=log_path, verbose=True, label="ORCAS build and tests")
     with stage("5/5 Compile and solve the Echo demonstration"):

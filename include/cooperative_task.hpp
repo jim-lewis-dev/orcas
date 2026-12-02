@@ -175,6 +175,315 @@ static int check(const std::filesystem::path &input, const std::filesystem::path
     }
 }
 
+// One bounded mailbox in each direction. Native callbacks only transfer owned
+// values/scalars; schedule replay, JSON and disk I/O run on this monitor thread.
+class LiveBridge {
+public:
+    LiveBridge(const Json &root, const ProblemStatement &problem, const NeutralModel &model,
+               const SolveOptions &options, const Json &request, Clock::time_point started)
+        : root_(root), problem_(problem), model_(model), options_(options), started_(started),
+          task_id_(request["task_id"].string_value()),
+          progress_path_(path(request, "progress_file")), live_path_(path(request, "live_file")),
+          exchange_path_(path(request, "exchange_file")), incumbent_path_(path(request, "incumbent_file")),
+          importing_(request["strategy"] == Json("shared")) {
+        if (live_path_.empty() || progress_path_.empty())
+            throw std::runtime_error("Live tasks require live and progress paths");
+        if (importing_ && exchange_path_.empty())
+            throw std::runtime_error("Shared tasks require an exchange path");
+        std::set<std::filesystem::path> paths;
+        for (const auto &item : {progress_path_, live_path_, exchange_path_, incumbent_path_}) {
+            if (item.empty()) continue;
+            if (!paths.insert(std::filesystem::weakly_canonical(item)).second)
+                throw std::runtime_error("Live task paths must be distinct");
+        }
+        for (const auto &item : {progress_path_, live_path_, incumbent_path_})
+            if (!item.empty() && std::filesystem::symlink_status(item).type() != std::filesystem::file_type::not_found)
+                throw std::runtime_error("Live output must not already exist: " + item.string());
+        publish();
+        monitor_ = std::jthread([this](std::stop_token done) {
+            while (!done.stop_requested()) {
+                {
+                    std::unique_lock lock(mutex_);
+                    wake_.wait_for(lock, done, std::chrono::milliseconds(250), [] { return false; });
+                }
+                try { process(!done.stop_requested()); }
+                catch (const std::exception &failure) {
+                    std::lock_guard lock(mutex_);
+                    error_ = failure.what();
+                    return;
+                }
+            }
+        });
+    }
+
+    ~LiveBridge() { stop(); }
+
+    void candidate(Solution candidate) {
+        if (!std::isfinite(candidate.objective_value) ||
+            std::trunc(candidate.objective_value) != candidate.objective_value ||
+            std::abs(candidate.objective_value) > max_integer) return;
+        timespec now{};
+        const double instant = ::clock_gettime(CLOCK_MONOTONIC, &now) == 0 ?
+            static_cast<double>(now.tv_sec) + static_cast<double>(now.tv_nsec) / 1e9 : 0;
+        std::lock_guard lock(mutex_);
+        if (accepted_score_ && candidate.objective_value <= *accepted_score_) return;
+        accepted_score_ = candidate.objective_value;
+        pending_ = Captured{std::move(candidate), instant, seconds_since(started_),
+            std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count()};
+    }
+
+    void bound(double value) {
+        if (!std::isfinite(value) || std::abs(value) > max_integer) return;
+        std::lock_guard lock(mutex_);
+        if (bound_ && value >= *bound_) return;
+        bound_ = value;
+        dirty_ = true;
+        ++exported_bounds_;
+    }
+
+    std::optional<SharedSearchUpdate> poll() {
+        std::lock_guard lock(mutex_);
+        if (!error_.empty()) throw std::runtime_error(error_);
+        auto update = std::move(incoming_);
+        incoming_.reset();
+        return update;
+    }
+
+    void stats(const SharedSearchStats &stats) {
+        std::lock_guard lock(mutex_);
+        if (stats_.received_updates == stats.received_updates &&
+            stats_.imported_solutions == stats.imported_solutions && stats_.imported_bounds == stats.imported_bounds &&
+            stats_.imported_cutoffs == stats.imported_cutoffs && stats_.rejected_updates == stats.rejected_updates &&
+            stats_.stale_updates == stats.stale_updates) return;
+        stats_ = stats;
+        dirty_ = true;
+    }
+
+    Json finish(const Json &final) {
+        stop();
+        process(false);
+        {
+            std::lock_guard lock(mutex_);
+            if (!error_.empty()) throw std::runtime_error(error_);
+            terminal_ = final;
+            dirty_ = true;
+        }
+        publish();
+        std::lock_guard lock(mutex_);
+        return last_published_;
+    }
+
+private:
+    struct Captured { Solution solution; double instant; double elapsed; double wall_time; };
+
+    static std::filesystem::path path(const Json &request, const char *name) {
+        const auto &value = request[name];
+        if (value.is_null()) return {};
+        if (!value.is_string() || value.string_value().empty())
+            throw std::runtime_error(std::string(name) + " must be a nonempty path");
+        return value.string_value();
+    }
+
+    void stop() {
+        if (monitor_.joinable()) {
+            monitor_.request_stop();
+            wake_.notify_all();
+            monitor_.join();
+        }
+    }
+
+    void process(bool read_exchange) {
+        std::optional<Captured> candidate;
+        {
+            std::lock_guard lock(mutex_);
+            candidate = std::move(pending_);
+            pending_.reset();
+        }
+        if (candidate) {
+            EventTimeline events;
+            ResourceTimeline resources;
+            long long objective = 0;
+            std::string error;
+            if (!validate_solution(problem_, model_, candidate->solution, events, resources, objective, error))
+                throw std::runtime_error("Live cooperative candidate: " + error);
+            Json::array values;
+            for (const auto value : candidate->solution.var_values) {
+                if (value < -max_integer || value > max_integer)
+                    throw std::runtime_error("Live assignment exceeds exact JSON integer range");
+                values.push_back(static_cast<double>(value));
+            }
+            auto result = root_.object_items();
+            result["solution"] = Json::object{{"status", "feasible"},
+                {"objective", static_cast<double>(objective)}, {"best_bound", Json()},
+                {"backend", "cp_sat"}, {"solver_version", candidate->solution.solver_version},
+                {"settings", snapshot_settings(options_, candidate->solution)},
+                {"timing_seconds", Json::object{{"build", 0}, {"solve", rounded_seconds(candidate->elapsed)}, {"check", 0}}},
+                {"event_timeline", events.to_json()}, {"resource_timeline", resources.to_json()}};
+            Json::object saved{{"version", 1}, {"task_id", task_id_}, {"status", "feasible"},
+                {"objective", static_cast<double>(objective)}, {"values", values},
+                {"problem_json", Json(result).dump()}, {"message", ""}};
+            {
+                std::lock_guard lock(mutex_);
+                saved_ = saved;
+                candidate_revision_ = revision_ + 1;
+                improved_at_ = candidate->instant > 0 ? Json(candidate->instant) : Json();
+                ++exported_candidates_;
+                dirty_ = true;
+            }
+            if (!incumbent_path_.empty()) {
+                write(incumbent_path_, Json::object{{"format_version", 1},
+                    {"requirements", snapshot_requirements(root_)},
+                    {"effective_requirements", snapshot_requirements(root_)},
+                    {"event_timeline", events.to_json()}, {"objective", static_cast<double>(objective)},
+                    {"best_bound", Json()}, {"backend", "cp_sat"},
+                    {"solver_version", candidate->solution.solver_version},
+                    {"settings", snapshot_settings(options_, candidate->solution)},
+                    {"timing_seconds", Json::object{{"build", 0}, {"solve", rounded_seconds(candidate->elapsed)}}},
+                    {"captured_at", candidate->wall_time}});
+            }
+        }
+        if (read_exchange && importing_) receive();
+        publish();
+    }
+
+    void receive() {
+        std::error_code file_error;
+        const auto modified = std::filesystem::last_write_time(exchange_path_, file_error);
+        if (file_error || (last_modified_ && modified == *last_modified_)) return;
+        last_modified_ = modified;
+        try {
+            const auto message = load_json(exchange_path_);
+            const std::set<std::string> allowed{"version", "revision", "objective", "upper_bound", "values"};
+            for (const auto &[name, ignored] : message.object_items()) {
+                (void)ignored;
+                if (!allowed.count(name)) throw std::runtime_error("Unknown exchange field");
+            }
+            if (message["version"] != Json(1)) throw std::runtime_error("Invalid exchange version");
+            const auto revision = integer(message["revision"], "Exchange revision");
+            if (revision < 1) throw std::runtime_error("Exchange revision must be positive");
+            if (static_cast<std::uint64_t>(revision) <= received_revision_) return;
+            received_revision_ = static_cast<std::uint64_t>(revision);
+            SharedSearchUpdate update;
+            update.revision = received_revision_;
+            if (!message["upper_bound"].is_null()) {
+                const auto &value = message["upper_bound"];
+                if (!value.is_number() || !std::isfinite(value.number_value()) || std::abs(value.number_value()) > max_integer)
+                    throw std::runtime_error("Invalid exchange upper bound");
+                update.upper_bound = value.number_value();
+            }
+            if (!message["objective"].is_null() || !message["values"].is_null()) {
+                update.objective = integer(message["objective"], "Exchange objective");
+                if (!message["values"].is_array() || message["values"].array_items().size() != model_.var_bounds.size())
+                    throw std::runtime_error("Exchange assignment has wrong size");
+                for (const auto &value : message["values"].array_items())
+                    update.values.push_back(integer(value, "Exchange value"));
+                Solution candidate;
+                candidate.status = SolveStatus::Feasible;
+                candidate.objective_value = static_cast<double>(*update.objective);
+                candidate.var_values = update.values;
+                EventTimeline events;
+                ResourceTimeline resources;
+                long long objective;
+                std::string error;
+                if (!validate_solution(problem_, model_, candidate, events, resources, objective, error))
+                    throw std::runtime_error("Invalid shared candidate: " + error);
+                if (update.upper_bound && *update.upper_bound < objective)
+                    throw std::runtime_error("Shared bound contradicts candidate");
+            }
+            if (!update.objective && !update.upper_bound)
+                throw std::runtime_error("Exchange contains no useful discovery");
+            std::lock_guard lock(mutex_);
+            if (update.upper_bound && saved_.is_object() && *update.upper_bound < saved_["objective"].number_value())
+                throw std::runtime_error("Shared bound contradicts local candidate");
+            if (incoming_) {
+                // A newer bound-only update must not evict an unconsumed schedule.
+                if (incoming_->objective && (!update.objective || *incoming_->objective > *update.objective)) {
+                    update.objective = incoming_->objective;
+                    update.values = std::move(incoming_->values);
+                }
+                if (incoming_->upper_bound && (!update.upper_bound || *incoming_->upper_bound < *update.upper_bound))
+                    update.upper_bound = incoming_->upper_bound;
+            }
+            incoming_ = std::move(update);
+            ++received_envelopes_;
+            dirty_ = true;
+        } catch (const std::exception &error) {
+            std::lock_guard lock(mutex_);
+            ++rejected_envelopes_;
+            last_rejection_ = error.what();
+            dirty_ = true;
+        }
+    }
+
+    void publish() {
+        Json live, progress;
+        {
+            std::lock_guard lock(mutex_);
+            if (!dirty_) return;
+            auto value = saved_.is_object() ? saved_.object_items() : Json::object{
+                {"version", 1}, {"task_id", task_id_}, {"status", "unknown"},
+                {"objective", Json()}, {"values", Json()}, {"problem_json", Json()}, {"message", ""}};
+            if (terminal_.is_object()) {
+                value = terminal_.object_items();
+                if (value["objective"].is_null() && saved_.is_object() && value["status"] != Json("infeasible")) {
+                    for (const auto *name : {"objective", "values", "problem_json"}) value[name] = saved_[name];
+                    value["status"] = "feasible";
+                }
+            }
+            if (bound_ && (!value["upper_bound"].is_number() || *bound_ < value["upper_bound"].number_value()))
+                value["upper_bound"] = *bound_;
+            if (!value.count("upper_bound")) value["upper_bound"] = Json();
+            value["revision"] = static_cast<double>(++revision_);
+            value["candidate_revision"] = static_cast<double>(candidate_revision_);
+            value["improvement_monotonic"] = improved_at_;
+            value["sharing"] = Json::object{
+                {"received", static_cast<double>(stats_.received_updates)},
+                {"imported_solutions", static_cast<double>(stats_.imported_solutions)},
+                {"imported_bounds", static_cast<double>(stats_.imported_bounds)},
+                {"imported_cutoffs", static_cast<double>(stats_.imported_cutoffs)},
+                {"rejected", static_cast<double>(stats_.rejected_updates)},
+                {"stale", static_cast<double>(stats_.stale_updates)},
+                {"received_envelopes", static_cast<double>(received_envelopes_)},
+                {"rejected_envelopes", static_cast<double>(rejected_envelopes_)},
+                {"exported_candidates", static_cast<double>(exported_candidates_)},
+                {"exported_bounds", static_cast<double>(exported_bounds_)},
+                {"last_rejection", last_rejection_}};
+            progress = Json::object{{"objective", value["objective"]},
+                {"best_bound", value["upper_bound"]}, {"last_improvement_monotonic", improved_at_}};
+            live = value;
+            last_published_ = live;
+            dirty_ = false;
+        }
+        // Publish the complete answer first: exposed scores always have a copy.
+        write(live_path_, live);
+        write(progress_path_, progress);
+    }
+
+    const Json &root_;
+    const ProblemStatement &problem_;
+    const NeutralModel &model_;
+    const SolveOptions &options_;
+    Clock::time_point started_;
+    std::string task_id_;
+    std::filesystem::path progress_path_, live_path_, exchange_path_, incumbent_path_;
+    bool importing_;
+    std::mutex mutex_;
+    std::condition_variable_any wake_;
+    std::optional<Captured> pending_;
+    std::optional<SharedSearchUpdate> incoming_;
+    SharedSearchStats stats_;
+    std::optional<double> accepted_score_, bound_;
+    std::optional<std::filesystem::file_time_type> last_modified_;
+    Json saved_, terminal_, improved_at_, last_published_;
+    std::uint64_t revision_ = 0, received_revision_ = 0, candidate_revision_ = 0;
+    std::uint64_t received_envelopes_ = 0, rejected_envelopes_ = 0;
+    std::uint64_t exported_candidates_ = 0, exported_bounds_ = 0;
+    bool dirty_ = true;
+    std::string error_, last_rejection_;
+    // Join before any state referenced by callbacks or the monitor is destroyed.
+    std::jthread monitor_;
+};
+
 static int task(const std::filesystem::path &input, const std::filesystem::path &task_path,
                 const std::filesystem::path &output, SolverInterrupt &interrupt) {
     const auto started = Clock::now();
@@ -188,7 +497,8 @@ static int task(const std::filesystem::path &input, const std::filesystem::path 
             throw std::runtime_error("Input, task and output paths must differ");
         const Json request = load_json(task_path);
         if (request["task_id"].is_string()) envelope["task_id"] = request["task_id"];
-        const std::set<std::string> fields{"version", "task_id", "bounds", "cutoff", "settings", "hint_values", "stop_file"};
+        const std::set<std::string> fields{"version", "task_id", "bounds", "cutoff", "settings", "hint_values", "stop_file",
+            "strategy", "progress_file", "incumbent_file", "exchange_file", "live_file"};
         for (const auto &[key, ignored] : request.object_items()) {
             (void)ignored;
             if (!fields.count(key)) throw std::runtime_error("Unknown task field: " + key);
@@ -278,6 +588,52 @@ static int task(const std::filesystem::path &input, const std::filesystem::path 
             std::lock_guard lock(bound_mutex);
             if (!upper || value < *upper) upper = value;
         };
+        const auto strategy = request["strategy"].string_value();
+        const bool live_task = strategy == "shared" || strategy == "portfolio";
+        if (!request["strategy"].is_null() && !live_task && strategy != "partition" && strategy != "neighborhood")
+            throw std::runtime_error("Invalid task strategy");
+        if (live_task && (options.backend != SolverBackend::CP_SAT || !changed.empty() || !request["cutoff"].is_null()))
+            throw std::runtime_error("Live sharing requires an unrestricted CP-SAT model");
+        if (live_task && model.solution_hint.empty() && root["solution"].is_object()) {
+            EventTimeline seed;
+            ResourceTimeline levels;
+            long long objective;
+            std::string hint_error;
+            if (EventTimeline::from_json(root["solution"]["event_timeline"], seed, hint_error) &&
+                ScheduleValidator::validate(problem, seed, levels, objective, hint_error)) {
+                schedule_guidance::Guidance guidance;
+                std::vector<std::pair<int, std::int64_t>> mapped;
+                size_t ignored = 0;
+                if (schedule_guidance::parse(seed.to_json(), guidance, hint_error) &&
+                    schedule_guidance::make_hints(guidance, model, mapped, ignored, hint_error))
+                    for (const auto &[index, value] : mapped) model.solution_hint.emplace_back(VarId{index}, value);
+            }
+        }
+        std::optional<LiveBridge> live;
+        if (live_task) {
+            for (const auto *name : {"progress_file", "incumbent_file", "exchange_file", "live_file"}) {
+                if (request[name].is_null()) continue;
+                const auto path = std::filesystem::weakly_canonical(request[name].string_value());
+                if (path == output_path || path == std::filesystem::weakly_canonical(input) ||
+                    path == std::filesystem::weakly_canonical(task_path) ||
+                    (!stop_file.empty() && path == std::filesystem::weakly_canonical(stop_file)))
+                    throw std::runtime_error("Live files must differ from task input and output");
+            }
+            live.emplace(root, problem, model, options, request, started);
+            options.on_solution = [&](Solution candidate) { live->candidate(std::move(candidate)); };
+            options.on_best_bound = [&](double value) {
+                if (!std::isfinite(value)) return;
+                {
+                    std::lock_guard lock(bound_mutex);
+                    if (!upper || value < *upper) upper = value;
+                }
+                live->bound(value);
+            };
+            // Portfolio is the controlled comparison: the same native entry
+            // point and polling overhead, with its inbox intentionally unread.
+            options.poll_shared = [&] { return live->poll(); };
+            options.on_shared_stats = [&](const SharedSearchStats &stats) { live->stats(stats); };
+        }
         Solution solution;
         std::string error;
         const double build_seconds = seconds_since(started);
@@ -327,6 +683,10 @@ static int task(const std::filesystem::path &input, const std::filesystem::path 
         }
         envelope["upper_bound"] = upper ? Json(*upper) : Json();
         envelope["message"] = error;
+        if (live) {
+            if (solution.has_solution()) live->candidate(solution);
+            envelope = live->finish(envelope).object_items();
+        }
         write(output, envelope);
         return 0;
     } catch (const std::exception &error) {

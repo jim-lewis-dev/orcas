@@ -271,5 +271,105 @@ class CooperativeSearchTests(unittest.TestCase):
         self.assertEqual(helper["cutoff"], 0)
 
 
+
+class FullModelSearchTests(unittest.TestCase):
+    def ledger(self, bound=20, strategy="shared"):
+        from cooperative_search import FullModelLedger
+        return FullModelLedger(plan(bound), ["first", "second"], strategy=strategy)
+
+    def test_every_worker_starts_without_waiting_for_an_incumbent(self):
+        ledger = self.ledger()
+        first = ledger.claim("first", {"time_limit": 120, "threads": 8})
+        second = ledger.claim("second", {"time_limit": 120, "threads": 8})
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        for task in (first, second):
+            self.assertEqual(task["settings"]["time_limit"], 0)
+            self.assertEqual(task["bounds"], [])
+            self.assertIsNone(task["cutoff"])
+            self.assertEqual(task["strategy"], "shared")
+        self.assertEqual(ledger.snapshot()["running"], 2)
+        self.assertIsNone(ledger.claim("first"))
+
+    def test_live_updates_share_before_completion_and_keep_lease(self):
+        ledger = self.ledger()
+        first, second = ledger.claim("first"), ledger.claim("second")
+        ledger.update(first["task_id"], response(first, "feasible", 5, 15, [1, 0]))
+        self.assertEqual(ledger.snapshot()["running"], 2)
+        exchange = ledger.exchange()
+        self.assertEqual(exchange["objective"], 5)
+        self.assertEqual(exchange["values"], [1, 0])
+        self.assertEqual(exchange["upper_bound"], 15)
+        self.assertFalse(ledger.finished)
+        # Full-model proof from another solver combines with the first
+        # solver's feasible schedule without waiting for either to finish.
+        ledger.update(second["task_id"], response(second, "unknown", upper_bound=5))
+        self.assertTrue(ledger.finished)
+        self.assertEqual(ledger.outcome, "optimal")
+        self.assertEqual(ledger.upper_bound, 5)
+
+    def test_exchange_deltas_do_not_retransmit_known_candidate(self):
+        ledger = self.ledger()
+        task = ledger.claim("first")
+        ledger.update(task["task_id"], response(task, "feasible", 5, 15, [1, 0]))
+        self.assertIsNone(ledger.exchange(5, 15))
+        ledger.update(task["task_id"], response(task, "unknown", upper_bound=12))
+        delta = ledger.exchange(5, 15)
+        self.assertIsNone(delta["objective"])
+        self.assertIsNone(delta["values"])
+        self.assertEqual(delta["upper_bound"], 12)
+
+    def test_portfolio_collects_results_without_sharing_them(self):
+        ledger = self.ledger(strategy="portfolio")
+        task = ledger.claim("first")
+        ledger.update(task["task_id"], response(task, "feasible", 5, 15, [1, 0]))
+        self.assertEqual(ledger.objective, 5)
+        self.assertIsNone(ledger.exchange())
+        self.assertEqual(task["strategy"], "portfolio")
+
+    def test_unknown_completion_does_not_prove_or_restart_a_search(self):
+        ledger = self.ledger()
+        task = ledger.claim("first")
+        ledger.complete(task["task_id"], response(task, "unknown", upper_bound=15))
+        self.assertFalse(ledger.finished)
+        self.assertIsNone(ledger.claim("first"))
+        self.assertIsNotNone(ledger.claim("second"))
+        self.assertEqual(ledger.upper_bound, 15)
+
+    def test_lost_process_can_restart_but_stale_discoveries_are_ignored(self):
+        ledger = self.ledger()
+        old = ledger.claim("first")
+        ledger.update(old["task_id"], response(old, "unknown", upper_bound=10))
+        self.assertTrue(ledger.release(old["task_id"]))
+        replacement = ledger.claim("first")
+        self.assertNotEqual(replacement["task_id"], old["task_id"])
+        self.assertFalse(ledger.update(old["task_id"], response(old, "infeasible")))
+        self.assertFalse(ledger.finished)
+        self.assertEqual(ledger.upper_bound, 10)
+
+    def test_conflicting_full_model_proof_is_rejected_atomically(self):
+        ledger = self.ledger()
+        first, second = ledger.claim("first"), ledger.claim("second")
+        ledger.update(first["task_id"], response(first, "feasible", 5, 15, [1, 0]))
+        for result in (response(second, "unknown", upper_bound=4),
+                       response(second, "infeasible"),
+                       response(second, "optimal", 4, 4, [0, 1])):
+            with self.subTest(result=result), self.assertRaises(ValueError):
+                ledger.update(second["task_id"], result)
+            self.assertEqual(ledger.objective, 5)
+            self.assertEqual(ledger.upper_bound, 15)
+            self.assertEqual(ledger.snapshot()["running"], 2)
+
+    def test_full_model_infeasibility_proves_the_original_problem(self):
+        ledger = self.ledger()
+        task = ledger.claim("first")
+        ledger.update(task["task_id"], response(task, "infeasible"))
+        self.assertTrue(ledger.finished)
+        self.assertEqual(ledger.outcome, "infeasible")
+        with self.assertRaises(ValueError):
+            ledger.update(task["task_id"], response(task, "feasible", 5, 10, [1, 0]))
+        self.assertIsNone(ledger.objective)
+
+
 if __name__ == "__main__":
     unittest.main()

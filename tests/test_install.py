@@ -193,7 +193,8 @@ class InstallTests(unittest.TestCase):
         demo = self.root / "build/demo/washer.json"
         demo.parent.mkdir(parents=True)
         demo.write_text("existing demo")
-        with patch.object(install, "run", side_effect=subprocess.CalledProcessError(2, ["make"])):
+        with patch.object(install, "ensure_live_source"), \
+                patch.object(install, "run", side_effect=subprocess.CalledProcessError(2, ["make"])):
             with self.assertRaises(subprocess.CalledProcessError):
                 install.build_and_check(2, Path("python"), self.env, self.root)
         self.assertEqual(demo.read_text(), "existing demo")
@@ -213,7 +214,7 @@ class InstallTests(unittest.TestCase):
                 self.assertNotIn("solution", json.loads(demo.read_text()))
                 demo.write_text(json.dumps({"solution": {"status": "feasible", "objective": 200}}))
 
-        with patch.object(install, "run", side_effect=execute):
+        with patch.object(install, "ensure_live_source"), patch.object(install, "run", side_effect=execute):
             with self.assertRaisesRegex(install.InstallError, "expected optimum"):
                 install.build_and_check(2, Path("python"), self.env, self.root)
         self.assertEqual(original.read_text(), contents)
@@ -226,7 +227,8 @@ class InstallTests(unittest.TestCase):
             if command[0] == self.root / "bin/echo":
                 raise subprocess.CalledProcessError(1, command)
 
-        with patch.object(install, "run", side_effect=execute), \
+        with patch.object(install, "ensure_live_source"), \
+                patch.object(install, "run", side_effect=execute), \
                 contextlib.redirect_stdout(io.StringIO()) as output:
             with self.assertRaises(subprocess.CalledProcessError):
                 install.build_and_check(2, Path("python"), self.env, self.root)

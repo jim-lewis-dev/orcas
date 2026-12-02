@@ -1,0 +1,25 @@
+{
+  "cases": [
+    {
+      "name": "satellite",
+      "family": "resource flows and availability windows",
+      "path": "problems/capture_data/problem_statement.echo",
+      "targets": [200, 300, 400],
+      "optimum": 400
+    },
+    {
+      "name": "production",
+      "family": "precedence and shared renewable resources",
+      "generator": "production",
+      "targets": [1000, 1200, 1300]
+    },
+    {
+      "name": "furnished_room",
+      "family": "coverage and movement, secondary stress case",
+      "path": "problems/roomba/coverage_furniture.json",
+      "format": "wayfinder",
+      "targets": [-38, -36, -34],
+      "optimum": -34
+    }
+  ]
+}

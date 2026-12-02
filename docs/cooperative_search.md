@@ -1,205 +1,191 @@
-# Cooperative search prototype
+# Cooperative CP-SAT search
 
-This feature branch explores sharing one search across several ORCAS workers.
-It is experimental: correctness checks and physical two-computer benchmarks
-must pass before it is ready for `main`. No speedup has been measured yet.
+The `feature/cooperative_search` branch runs one problem on several computers.
+It is experimental. Correctness tests and measured performance are separate
+requirements; successful coordination alone does not establish a speedup.
+Keep all clients and workers on the same build.
 
-CP-SAT is the primary performance target. The task interface also supports
-CBC, HiGHS, GLPK and SCIP through `--backend`; their cooperative performance is
-unmeasured too. All clients and workers must run the same feature build.
-Ordinary single-worker jobs remain available.
+## Run a shared job
 
-## Run one shared job
-
-With the existing broker configured and two workers running:
+With the broker configured and two workers running:
 
 ```bash
 orcas-remote run problems/capture_data/problem_statement.echo \
-  --workers worker-a worker-b \
-  --time-limit 600 -o satellite-shared.result.json
+  --workers worker-a worker-b --threads 16 --time-limit 900
 ```
 
-`--workers` names the computers that perform the shared search. The first
-listed worker is also the supervisor unless `--supervisor NAME` overrides it.
-Use registered names reported by `orcas-remote workers`, not hostnames unless
-they are also the worker names. The run prints the selected supervisor.
+`--workers` selects participating workers, separated by spaces. The first also
+supervises the job unless `--supervisor NAME` overrides it. Use registered names
+from `orcas-remote workers`. The run prints the selected supervisor. An ordinary
+single-computer run uses `--worker NAME` or the saved default.
 
-The supervisor owns the parent job and continues supervising when its client
-detaches. Use `--supervisor NAME` and the printed parent job number for later
-commands. Supervision is a role of an existing worker process; no separate
-service is needed. Include the supervisor in `--workers` if it should also
-search. The client computer does not search unless its worker is listed.
+The supervisor must answer before submission. An unavailable supervisor causes
+an error; another worker is not silently selected. This applies to both the
+first-listed default and an explicit `--supervisor`. Once accepted, available
+participants can start while others join later. There is no supervisor failover
+or durable recovery after a supervisor restart.
 
-For an ordinary single-worker solve, use `--worker NAME` or the saved default.
-`--worker` cannot be combined with `--workers` or `--supervisor`. For a shared
-run, the first listed worker is the default supervisor even if the saved
-single-worker default names a different computer.
+Supervision is a role of the existing worker service, not an extra solver
+process. Include the supervisor in `--workers` if it should also search.
+The client computer only searches when its worker is listed.
 
-Rebuild each participating installation with `./install.py --remote
---install-command`; `--remote-only` does not rebuild the native solver. Stop the
-existing ORCAS worker before updating, then restart it after installation passes
-so it loads the new code. Keep the broker running. Restarting a worker clears
-its in-memory queue, so finish or stop any jobs whose results you need first.
+`--threads` is the count **per participating computer**. Omit it or use `0` for
+automatic selection. Each computer needs memory for its own complete model;
+this feature does not pool RAM. Continuous cooperation currently supports
+CP-SAT. All five backends remain available for ordinary single-worker solving.
 
-Each participating worker uses its normal configured thread budget. Add
-`--threads N` to set the count per worker. A shared job occupies capacity on
-every participating computer; it does not combine their RAM into one pool.
+The limit applies to the whole shared job. Its active clock estimates periods
+when at least one participant is running; simultaneous work is counted once.
+Queue waits and confirmed pauses are excluded. A last-known running participant
+continues consuming the budget during connection loss. Summed worker time is
+reported separately: two workers running for 120 seconds can consume 240
+worker-seconds. Native searches continue until completion, stop, or the shared
+budget; they are not restarted every minute.
 
-The time limit is the parent job's estimated active budget, rather than a fresh
-full budget for each task. It samples the periods when any participant is
-running, rather than summing their times. Queue waits and confirmed pauses are
-excluded; a last-known running participant conservatively continues consuming
-the budget during a connection loss. Stopping or reaching the budget preserves the best
-validated schedule found. Without a feasible schedule, there is no answer to
-save. Output is written on the client, as with an ordinary remote run.
+## Information exchanged
 
-## What is shared
+The default `--cooperative-strategy shared` starts full-model CP-SAT searches
+immediately, with reproducibly different seeds on the selected workers. Each
+keeps CP-SAT's own portfolio, presolve, and accumulated search information.
+Workers exchange improvements while those native searches continue:
 
-ORCAS divides the model's possible assignments into separate, exhaustive
-regions. Workers receive different regions and return their results. The
-supervisor maintains the remaining work and the best validated schedule.
-That schedule's utility becomes a score that subsequent tasks must improve.
-Regions whose upper bounds cannot improve the answer can be discarded.
+- Feasible schedules are validated before their assignments and objective are
+  imported. A better schedule improves the shared score and can tighten the
+  objective threshold used by the other search.
+- Globally valid objective bounds tighten the shared proof bound. Full-model
+  searches solve identical requirements, so their upper bounds can be combined
+  by taking the smallest. Bounds from restricted subproblems cannot be used
+  this way.
+- Updates are monotonic, revisioned, and sent only when new information is
+  available. Polling does not resend an unchanged full schedule.
 
-The default `--cooperative-strategy partition` divides the exact search.
-The alternative `--cooperative-strategy neighborhood` keeps a complete search
-and uses extra workers to improve selected parts of the shared best schedule.
-Before an incumbent is available, those improvement tasks cannot start.
-Restricted neighborhood results never establish a global proof by themselves.
+The bridge validates original-model variable assignments and handles their
+mapping into CP-SAT's presolved model. An assignment enters the native solution
+repository only when that mapping is complete and validates with the same
+objective. Otherwise, a valid original schedule can still tighten the active
+objective cutoff and is retained for the final result. The import counters
+distinguish those effects. Presolve remains enabled.
 
-The prototype exchanges discoveries at task boundaries. It does **not** inject
-new discoveries into an already-running CP-SAT search. Splitting or restarting
-a task can repeat presolve and lose internal learned search information. Those
-costs are part of the benchmark, not an assumed benefit.
+Proof bounds come from the selected workers solving the same model; the bridge
+checks their numeric range and consistency with known schedules, not independent
+proof certificates. It does not broadcast arbitrary learned
+clauses or assume independently presolved variable numbers are interchangeable.
+A network connection transports information; native import is what makes it
+useful to a running search.
 
-Because the regions differ, the overall upper bound is the **largest** upper
-bound among the remaining regions. Finishing one region does not prove the
-whole problem optimal. The supervisor must account for every region before
-reporting a proof. A timeout or missing worker reply is not evidence that a
-region has been solved.
+Live status reports imported schedules, tightened cutoffs, and imported proof
+bounds. These counters show that information reached the native search. They
+are not themselves evidence that the exchange improved solve time. The
+benchmark includes a no-sharing control to measure that difference.
 
-## Inspect and control the parent
+## Inspect and control the shared job
 
-Replace `JOB` with the parent number printed by `run`:
+Use the parent number printed by `run` and its supervisor:
 
 ```bash
+orcas-remote list --all --live
 orcas-remote status JOB --supervisor worker-a --live
 orcas-remote get JOB --supervisor worker-a -o current-best.result.json
 orcas-remote pause JOB --supervisor worker-a
 orcas-remote priority JOB 10 --supervisor worker-a
 orcas-remote resume JOB --supervisor worker-a
-orcas-remote stop JOB --supervisor worker-a -o stopped-best.result.json
+orcas-remote stop JOB --supervisor worker-a
 ```
 
-These operations target the shared job through its supervisor. Ctrl-C in a
-monitoring client detaches; it does not cancel the search. Keep the supervisor
-service running. This prototype does not add durable recovery after a worker
-or supervisor restart. `--uniqueness` is rejected before shared-job submission;
-ordinary single-worker uniqueness checks still work.
+The queue labels supervisor and participant rows. A supervisor row represents
+the shared job; participant rows represent its actual searches. They are not
+three separate solves. Continuous participants use the parent budget. Detailed
+status reports per-worker progress and summed worker time.
 
-Participants use a 30-second supervisor lease. If coordination is lost for
-longer than that, a participant stops its task; unfinished regions remain work
-to retry, never a proof. This limits orphaned tasks but can repeat search after
-a long network interruption.
+Ctrl-C in a monitoring client detaches without cancelling. Stopping preserves
+the best validated schedule available. Without a feasible schedule there is no
+answer to save. Results are saved on the client, with a unique filename in its
+current directory unless `-o` specifies another path. Use `get` to copy the
+current best schedule without stopping.
 
-## Check the controls without replacing existing services
+Keep the supervisor service running. Participants use a 30-second supervisor
+lease; a longer interruption stops their tasks to prevent orphaned searches.
+An interrupted or missing search is never treated as a proof. Restarting a
+worker loses its native search state. Shared `--uniqueness` is not implemented;
+ordinary single-worker uniqueness checks remain available.
 
-Use two temporary worker names and your existing broker. Replace
-`broker.example` with its reachable hostname. Start these in separate terminals
-using the feature build:
+Bash completion follows the command parser, including strategy choices,
+space-separated worker lists, supervisor names, and job selectors. Enable it
+in the current shell with `source completions/orcas.bash`.
 
-```bash
-orcas-remote worker --name test-a --server nats://broker.example:4222
-```
+## Measure performance
 
-```bash
-orcas-remote worker --name test-b --server nats://broker.example:4222
-```
-
-Then, in a client terminal:
-
-```bash
-export ORCAS_NATS_SERVER=nats://broker.example:4222
-orcas-remote run problems/washer_problem/problem_statement.echo \
-  --workers test-a test-b --threads 2 \
-  --time-limit 60 -o washer-shared.result.json
-```
-
-The original washer's optimum is **200**. Compare the saved schedule with an
-ordinary solve, and check that the parent finishes and releases both workers.
-Use the longer satellite example to exercise live status, `get`, pause,
-resume, priority and graceful stop. Verify that a saved intermediate answer is
-feasible and that stopping saves the best collected answer.
-
-Two temporary workers on one computer check coordination, not multi-computer
-speedup. Stop their worker terminals after their test jobs have finished; this
-does not require reinstalling or replacing your regular services.
-
-## Measure useful performance
-
-On two different computers, compare three cases with the same input and budget:
-
-```bash
-orcas-remote run problems/capture_data/problem_statement.echo \
-  --worker worker-a --seed 1 --time-limit 600 -o satellite-a.result.json
-
-orcas-remote run problems/capture_data/problem_statement.echo \
-  --worker worker-b --seed 1 --time-limit 600 -o satellite-b.result.json
-
-orcas-remote run problems/capture_data/problem_statement.echo \
-  --workers worker-a worker-b --seed 1 \
-  --time-limit 600 -o satellite-shared.result.json
-```
-
-Run the shared case after the baseline jobs have finished. Keep per-computer
-thread counts and other workloads comparable; repeat with several seeds.
-Measure time to the same utility, utility reached within the budget, and time
-to prove optimality. Compare against the faster single-computer baseline.
-The satellite optimum is **400**, but additional difficult models are needed
-before drawing a general performance conclusion.
-
-To automate the comparison, run this from the feature checkout with both
-workers idle:
+Use the same input, thread allocation, and budget for every configuration, with
+unrelated work off the selected computers. The default benchmark compares each
+computer alone, both computers without exchange (`portfolio`), and both with
+exchange (`shared`). Portfolio and shared use the same seed diversification.
+The no-sharing control separates the value of communication from the value of
+simply adding another computer.
 
 ```bash
 .venv/bin/python tools/benchmark_cooperative.py \
   problems/capture_data/problem_statement.echo \
-  --workers worker-a worker-b --seeds 1 2 3 --time-limit 600
+  --workers worker-a worker-b --threads 16 \
+  --seeds 1 2 3 --time-limit 900
 ```
 
-For each seed it runs each computer alone, then partition and neighborhood
-search, sequentially. Logs, results and a JSON summary go under an ignored
-`build/cooperative_benchmark_*` directory. Ctrl-C detaches the current job and
-prints how to stop it. Two computers and three seeds mean twelve runs, each
-with a budget of up to ten active minutes in this example.
+For the representative [three-case suite](../benchmarks/README.md), preview the
+plan and then run a first comparison:
 
-Also test a paused participant, a temporary disconnect, client detachment and
-reattachment, and stop before any feasible answer. Check that unresolved work
-never becomes a false proof and that paused time does not consume the active
-budget. Until those checks and physical benchmarks pass, keep the feature on
-its branch.
+```bash
+.venv/bin/python tools/benchmark_cooperative.py --suite \
+  --workers worker-a worker-b --seeds 1 --threads 16 --time-limit 900 --plan
 
-## Internal task interface
+.venv/bin/python tools/benchmark_cooperative.py --suite \
+  --workers worker-a worker-b --seeds 1 --threads 16 --time-limit 900
+```
 
-The supervisor uses `bin/orcas --cooperative-plan INPUT OUTPUT` to prepare a
-model and `bin/orcas --cooperative-task INPUT TASK OUTPUT` to execute a region.
-These are internal prototype interfaces, not replacements for `orcas` or
-`orcas-remote`.
+This runs the satellite, a production scheduling fixture, and the furnished
+room in four configurations each: 12 runs, up to three active wall-clock hours
+plus startup and communication. Proved runs finish earlier. Use
+`--cases satellite production` to select cases; use `--seeds 1 2 3` for stronger
+evidence, with up to nine hours for all cases. These are maximum budgets, not
+predicted completion times.
 
-## Checks completed during implementation
+Runs are sequential and their order rotates across seeds. The tool records time
+to the first schedule, time to objective targets, time to proof, final score and
+bound, elapsed time, and available sharing/worker-time counters. Progress times
+observed by the client include reporting delay. A timed-out run is censored,
+not a completed solve with a measured time to optimum. Compare time to the same
+answer; a 50% higher objective does not mean a 1.5x speedup.
 
-The native task interface was compiled and checked with all five backends,
-including washer optimum 200 and incumbent cutoffs. Both cooperative
-strategies also completed that model through a real NATS broker and two worker
-processes. Focused ledger, participant, command-line and existing remote tests
-passed. This is not a full release regression run or a physical two-computer
-performance result.
+Prepared inputs, logs, `summary.txt`, and `results.json` stay in the printed
+benchmark directory. Large saved schedules are removed after their measurements
+are extracted unless `--keep-results` is specified. Embedded hints are removed
+by default; `--use-hint` retains the same hint for every configuration. Known
+optima and score targets are for measurement and are not given to the solver.
 
-The follow-up correction fixes the diagnostics test's incomplete fake ping
-reply and separates the duplicate-name probe's short reply wait from the
-configured broker connection timeout. The latter prevents a half-second probe
-budget from cutting off an otherwise valid worker startup connection.
+Use a varied suite: resource flows and windows, prerequisites with shared crews
+or equipment, and coverage as a secondary stress case. Small washer/camera
+examples check correctness, not speed. Pilot each case to find a useful budget;
+then keep the workload and settings fixed. Longer runs and repeated seeds are
+necessary when a problem normally needs several minutes. Do not tune only to
+one satellite instance or claim general improvement from one successful seed.
 
-Before merging: run the full suite, the physical control/disconnection matrix,
-and repeated performance comparisons. Evaluate longer-lived tasks and live
-CP-SAT incumbent exchange if task restarts erase the expected gains.
+The earlier `partition` and `neighborhood` strategies remain explicit
+experimental references. They exchange discoveries at task boundaries and can
+lose learned search state on restart. They are not the default or a substitute
+for live native cooperation. Partition bounds cover separate regions and must
+be combined differently from full-model bounds.
+
+## Update and validate
+
+Stop each ORCAS worker service before updating its Git checkout. Rebuild with
+`./install.py --remote --install-command` and the installation's existing worker
+service options, then restart the service. `--remote-only` does not rebuild the
+native solver. Keep NATS running. Queue contents are held in memory, so stop any
+jobs whose results matter before restarting a worker.
+
+Before merging, run the full regression suite, native import correctness tests,
+and physical two-computer checks for pause/resume, priorities, temporary
+connection loss, client detachment, and graceful stop. Test invalid and stale
+updates, mismatched requirements, and proof completion with a shared incumbent.
+A passing test suite establishes tested behavior, not a performance claim.
+
+The supervisor's native plan/task commands are internal interfaces. Users
+continue to use `orcas` for local solving and `orcas-remote` for remote work.

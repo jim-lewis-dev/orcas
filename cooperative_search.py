@@ -318,3 +318,165 @@ class Ledger:
                 "strategy": self.strategy,
                 "outcome": self.outcome
             }
+
+
+class FullModelLedger:
+    """Merge proofs from uninterrupted searches of the same complete model.
+
+    Every participant covers the full feasible set. Consequently the tightest
+    upper bound is the minimum, unlike the maximum needed for partition unions.
+    Portfolio mode uses exactly the same accounting but sends no discoveries to
+    other solvers; it provides a controlled comparison for live cooperation.
+    """
+
+    def __init__(self, plan, workers, strategy="shared"):
+        if strategy not in {"shared", "portfolio"}:
+            raise ValueError("full-model search requires shared or portfolio strategy")
+        if not workers or len(set(workers)) != len(workers):
+            raise ValueError("full-model search requires distinct workers")
+        self.strategy = strategy
+        self._validator = Ledger(plan, initial_partitions=1, strategy="neighborhood")
+        self._lock = threading.RLock()
+        self._workers = tuple(workers)
+        self._leases = {}
+        self._worker_tasks = {}
+        self._completed = set()
+        self._next_task = 1
+        self._incumbent = self._validator.incumbent
+        self._upper_bound = _bound(plan.get("upper_bound"))
+        self._infeasible = False
+        self._revision = 1
+        self._incumbent_updates = 0
+        self._bound_updates = 0
+
+    def claim(self, worker, settings=None):
+        with self._lock:
+            if worker not in self._workers:
+                raise ValueError("worker is not a selected participant")
+            if self.finished or worker in self._worker_tasks or worker in self._completed:
+                return None
+            task_id = f"task-{self._next_task}"
+            self._next_task += 1
+            task_settings = copy.deepcopy(settings or {})
+            # The supervisor applies the whole-job active budget. There is no
+            # independent quantum and no restart on an ordinary elapsed timer.
+            task_settings["time_limit"] = 0
+            task = {"version": 1, "task_id": task_id, "bounds": [],
+                    "cutoff": None, "settings": task_settings,
+                    "strategy": self.strategy}
+            self._leases[task_id] = (worker, copy.deepcopy(task))
+            self._worker_tasks[worker] = task_id
+            return task
+
+    def update(self, task_id, result):
+        """Accept a checked live discovery without ending its native search."""
+        with self._lock:
+            lease = self._leases.get(task_id)
+            if lease is None:
+                return False
+            _, task = lease
+            region = self._validator._regions[0]
+            status, objective, bound = self._validator._validate_response(task_id, result, task, region)
+            if self._infeasible and objective is not None:
+                raise ValueError("feasible schedule contradicts established full-model infeasibility")
+            candidate_best = self.objective if objective is None else max(
+                objective, self.objective if self.objective is not None else objective)
+            candidate_bound = self._upper_bound
+            if bound is not None:
+                candidate_bound = bound if candidate_bound is None else min(candidate_bound, bound)
+            if status == "optimal":
+                candidate_bound = objective if candidate_bound is None else min(candidate_bound, objective)
+            if (candidate_best is not None and candidate_bound is not None
+                    and candidate_best > candidate_bound):
+                raise ValueError("full-model discovery contradicts the established global objective or bound")
+            if status == "infeasible" and candidate_best is not None:
+                raise ValueError("full-model infeasibility contradicts a validated feasible schedule")
+            changed = False
+            if objective is not None and (self.objective is None or objective > self.objective):
+                self._incumbent = copy.deepcopy(result)
+                self._incumbent_updates += 1
+                changed = True
+            if candidate_bound is not None and (self._upper_bound is None or candidate_bound < self._upper_bound):
+                self._upper_bound = candidate_bound
+                self._bound_updates += 1
+                changed = True
+            if status == "infeasible":
+                self._infeasible = True
+                changed = True
+            if changed:
+                self._revision += 1
+            return True
+
+    def complete(self, task_id, result):
+        with self._lock:
+            if not self.update(task_id, result):
+                return False
+            worker, _ = self._leases.pop(task_id)
+            self._worker_tasks.pop(worker, None)
+            self._completed.add(worker)
+            return True
+
+    def release(self, task_id):
+        with self._lock:
+            lease = self._leases.pop(task_id, None)
+            if lease is None:
+                return False
+            self._worker_tasks.pop(lease[0], None)
+            # Already established full-model bounds remain valid after a lost
+            # process. A replacement resumes searching from those discoveries.
+            return True
+
+    def exchange(self, objective=None, upper_bound=None):
+        """Return only improvements beyond the recipient's known information."""
+        with self._lock:
+            if self.strategy != "shared":
+                return None
+            incumbent = self._incumbent
+            new_candidate = (incumbent is not None and incumbent.get("values") is not None
+                             and (objective is None or incumbent["objective"] > objective))
+            new_bound = (self._upper_bound is not None
+                         and (upper_bound is None or self._upper_bound < upper_bound))
+            if not new_candidate and not new_bound:
+                return None
+            return {"version": 1, "revision": self._revision,
+                    "objective": incumbent["objective"] if new_candidate else None,
+                    "values": copy.deepcopy(incumbent["values"]) if new_candidate else None,
+                    "upper_bound": self._upper_bound if new_bound else None}
+
+    @property
+    def incumbent(self):
+        with self._lock:
+            return copy.deepcopy(self._incumbent)
+
+    @property
+    def objective(self):
+        with self._lock:
+            return None if self._incumbent is None else self._incumbent["objective"]
+
+    @property
+    def upper_bound(self):
+        with self._lock:
+            return self._upper_bound
+
+    @property
+    def finished(self):
+        with self._lock:
+            return self._infeasible or (self.objective is not None and self._upper_bound is not None
+                                        and self.objective >= self._upper_bound)
+
+    @property
+    def outcome(self):
+        with self._lock:
+            return "infeasible" if self._infeasible else ("optimal" if self.finished else "running")
+
+    def snapshot(self):
+        with self._lock:
+            best, upper = self.objective, self.upper_bound
+            return {"best": best, "upper_bound": upper,
+                    "gap": None if best is None or upper is None else upper - best,
+                    "pending": 0 if self.finished else len(self._workers) - len(self._leases) - len(self._completed),
+                    "running": len(self._leases), "helpers": 0,
+                    "completed": len(self._completed), "strategy": self.strategy,
+                    "outcome": self.outcome,
+                    "sharing": {"incumbent_updates": self._incumbent_updates,
+                                "bound_updates": self._bound_updates}}

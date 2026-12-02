@@ -11,20 +11,20 @@ ORTOOLS_DIR   := third_party/or-tools
 ORTOOLS_BUILD := $(ORTOOLS_DIR)/build
 
 # OR-Tools / deps include dirs
-CXXFLAGS += -I$(ORTOOLS_DIR) \
-            -I$(ORTOOLS_BUILD) \
-            -I$(ORTOOLS_BUILD)/_deps/protobuf-src/src \
-            -I$(ORTOOLS_BUILD)/_deps/absl-src \
-            -I$(ORTOOLS_BUILD)/_deps/glpk-src/src \
-            -I$(ORTOOLS_BUILD)/_deps/highs-src/highs \
-            -I$(ORTOOLS_BUILD)/_deps/highs-build \
-            -I$(ORTOOLS_BUILD)/_deps/cbc-src/Cbc/src \
-            -I$(ORTOOLS_BUILD)/_deps/clp-src/Clp/src \
-            -I$(ORTOOLS_BUILD)/_deps/clp-src/Clp/src/OsiClp \
-            -I$(ORTOOLS_BUILD)/_deps/osi-src/Osi/src/Osi \
-            -I$(ORTOOLS_BUILD)/_deps/coinutils-src/CoinUtils/src \
-            -I$(ORTOOLS_BUILD)/_deps/scip-src/src \
-            -I$(ORTOOLS_BUILD)/_deps/scip-build
+CXXFLAGS += -isystem $(ORTOOLS_DIR) \
+            -isystem $(ORTOOLS_BUILD) \
+            -isystem $(ORTOOLS_BUILD)/_deps/protobuf-src/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/absl-src \
+            -isystem $(ORTOOLS_BUILD)/_deps/glpk-src/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/highs-src/highs \
+            -isystem $(ORTOOLS_BUILD)/_deps/highs-build \
+            -isystem $(ORTOOLS_BUILD)/_deps/cbc-src/Cbc/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/clp-src/Clp/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/clp-src/Clp/src/OsiClp \
+            -isystem $(ORTOOLS_BUILD)/_deps/osi-src/Osi/src/Osi \
+            -isystem $(ORTOOLS_BUILD)/_deps/coinutils-src/CoinUtils/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/scip-src/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/scip-build
 
 # Required because cp_model.pb.h uses OR_PROTO_DLL for DLL exports.
 # When we build OR-Tools ourselves like this, that macro is normally
@@ -43,6 +43,12 @@ LDFLAGS  := -L$(ORTOOLS_LIBDIR) -Wl,-rpath,'$$ORIGIN/../$(ORTOOLS_LIBDIR):$$ORIG
 # Link against libortools (shared), plus the usual deps
 # Adapters use the pinned native APIs for cooperative stopping.
 LIBS     := -lortools -lGLPK -lhighs -lCbcSolver -lCbc -lOsiClp -lClp -lOsi -lCoinUtils -lscip -labsl_status -labsl_log_internal_check_op -labsl_log_internal_message -labsl_log_internal_nullguard -labsl_time -lprotobuf -lpthread -lz -ldl
+# The reviewed CP-SAT entry point uses these upstream Abseil components directly.
+LIBS += -labsl_flags_internal -labsl_hash -labsl_random_internal_entropy_pool \
+        -labsl_random_internal_randen -labsl_random_internal_randen_hwaes_impl \
+        -labsl_random_internal_randen_slow -labsl_random_internal_seed_material \
+        -labsl_raw_hash_set -labsl_raw_logging_internal -labsl_str_format_internal \
+        -labsl_strings -labsl_synchronization -labsl_throw_delegate -labsl_vlog_config_internal
 
 # === Outputs ===
 OBJDIR   := build
@@ -56,6 +62,7 @@ SRCS := \
     source/main.cpp \
     source/solver_factory.cpp \
     source/solver_cp_sat.cpp \
+    source/cp_sat_live.cpp \
     source/solver_cbc.cpp \
     source/solver_highs.cpp \
     source/solver_glpk.cpp \
@@ -67,6 +74,8 @@ WAYFINDER_SRCS := \
     third_party/json11/json11.cpp
 
 OBJS := $(SRCS:%.cpp=$(OBJDIR)/%.o)
+LIVE_SOLVER_OBJ := $(OBJDIR)/generated/cp_sat_live_solver.o
+OBJS += $(LIVE_SOLVER_OBJ)
 DEPS := $(OBJS:.o=.d)
 
 WAYFINDER_OBJS := $(WAYFINDER_SRCS:%.cpp=$(OBJDIR)/%.o)
@@ -81,12 +90,35 @@ TEST_SCIP := $(OBJDIR)/tests/test_scip
 TEST_GUIDANCE := $(OBJDIR)/tests/test_guidance
 TEST_JSON := $(OBJDIR)/tests/test_json
 TEST_UNIQUENESS := $(OBJDIR)/tests/test_uniqueness
-SOLVER_OBJS := $(filter $(OBJDIR)/source/solver_%.o,$(OBJS))
+TEST_COOPERATIVE_LIVE := $(OBJDIR)/tests/test_cooperative_live
+TEST_CP_SAT_LIVE := $(OBJDIR)/tests/test_cp_sat_live
+SOLVER_OBJS := $(filter $(OBJDIR)/source/solver_%.o,$(OBJS)) $(OBJDIR)/source/cp_sat_live.o $(LIVE_SOLVER_OBJ)
 
 .PHONY: all test clean rebuild native-fixes
 
 # === Default target ===
 all: $(TARGET) $(WAYFINDER_TARGET) $(ECHO_TARGET)
+
+# Cached builds can lack generated dependency files. Rebuild adapters together
+# when their shared ABI or compilation flags change.
+$(OBJS): include/solver_api.hpp Makefile
+
+$(OBJDIR)/generated/cp_sat_live_solver.cpp: prepare_cp_sat_live.py $(ORTOOLS_DIR)/ortools/sat/cp_model_solver.cc
+	$(PYTHON) prepare_cp_sat_live.py
+
+$(LIVE_SOLVER_OBJ): $(OBJDIR)/generated/cp_sat_live_solver.cpp include/cp_sat_live.hpp
+	$(CXX) $(CXXFLAGS) -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-pedantic -c $< -o $@
+
+# Abseil's native containers must use the same Release layout as libortools.
+$(LIVE_SOLVER_OBJ) $(OBJDIR)/source/cp_sat_live.o $(OBJDIR)/source/solver_cp_sat.o $(TEST_CP_SAT_LIVE): CXXFLAGS += -DNDEBUG
+
+$(TEST_COOPERATIVE_LIVE): tests/test_cooperative_live.cpp third_party/json11/json11.cpp $(wildcard include/*.hpp)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) tests/test_cooperative_live.cpp third_party/json11/json11.cpp -o $@
+
+$(TEST_CP_SAT_LIVE): tests/test_cp_sat_live.cpp $(SOLVER_OBJS) include/solver_api.hpp Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) tests/test_cp_sat_live.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
 
 # A normal make/update repairs the pinned native dependency before using it.
 # Order-only keeps verified shared-library reuse from forcing ORCAS relinks.
@@ -135,7 +167,7 @@ $(TEST_UNIQUENESS): tests/test_uniqueness.cpp $(SOLVER_OBJS) include/solver_api.
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_uniqueness.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
 
-test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_SCIP) $(TEST_GUIDANCE) $(TEST_JSON) $(TEST_UNIQUENESS)
+test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_SCIP) $(TEST_GUIDANCE) $(TEST_JSON) $(TEST_UNIQUENESS) $(TEST_COOPERATIVE_LIVE) $(TEST_CP_SAT_LIVE)
 	$(TEST_VALIDATION)
 	$(TEST_SAVE)
 	$(TEST_SOLVERS)
@@ -143,6 +175,8 @@ test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_SCIP) $(TEST_GU
 	$(TEST_GUIDANCE)
 	$(TEST_JSON)
 	$(TEST_UNIQUENESS)
+	$(TEST_COOPERATIVE_LIVE)
+	$(TEST_CP_SAT_LIVE)
 	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
 
 # Compile .cpp -> .o

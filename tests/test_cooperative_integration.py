@@ -150,6 +150,49 @@ class CooperativeIntegrationTests(unittest.TestCase):
     def test_neighborhood_washer_optimum(self):
         self.solve_shared_washer("neighborhood")
 
+    def test_shared_washer_optimum(self):
+        self.solve_shared_washer("shared")
+
+    def test_portfolio_washer_optimum(self):
+        self.solve_shared_washer("portfolio")
+
+    def test_continuous_searches_report_live_exchange_and_control(self):
+        from benchmarks.models import production
+
+        model, witness = production()
+        # This is a transport/correctness test, not a speed benchmark. A small
+        # validated starting schedule makes early graceful-stop checks stable.
+        model["solution"] = {"event_timeline": witness}
+        source = self.folder / "production.json"
+        source.write_text(json.dumps(model), encoding="utf-8")
+        for strategy in ("shared", "portfolio"):
+            with self.subTest(strategy=strategy):
+                target = self.folder / ("production-" + strategy + ".result.json")
+                command = [sys.executable, str(REMOTE), "run", str(source),
+                           "--workers", "coop-test-a", "coop-test-b",
+                           "--cooperative-strategy", strategy, "--threads", "2", "--seed", "1",
+                           "--time-limit", "12", "--server", self.server,
+                           "--request-timeout", "3", "-o", str(target)]
+                result = subprocess.run(command, cwd=ROOT, env=self.environment,
+                                        capture_output=True, text=True, timeout=35)
+                detail = result.stdout + result.stderr + "\n" + "\n".join(
+                    log.read_text(errors="replace") for log in self.worker_logs)
+                self.assertEqual(result.returncode, 0, detail)
+                saved = json.loads(target.read_text())["solution"]
+                self.assertGreaterEqual(saved["objective"], 80, detail)
+                metrics = saved["cooperative"]
+                self.assertEqual(set(metrics["participants"]), {"coop-test-a", "coop-test-b"})
+                self.assertTrue(all(peer["active_seconds"] > 0 for peer in metrics["participants"].values()), detail)
+                counters = metrics["sharing"]
+                self.assertEqual(counters.get("rejected", 0), 0, detail)
+                self.assertEqual(counters.get("rejected_envelopes", 0), 0, detail)
+                if strategy == "shared":
+                    self.assertGreater(counters.get("received_envelopes", 0), 0, detail)
+                else:
+                    self.assertEqual(counters.get("received_envelopes", 0), 0, detail)
+                    for name in ("imported_solutions", "imported_bounds", "imported_cutoffs"):
+                        self.assertEqual(counters.get(name, 0), 0, detail)
+
 
 if __name__ == "__main__":
     unittest.main()

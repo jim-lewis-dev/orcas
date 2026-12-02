@@ -29,6 +29,24 @@ inline bool backend_supports_solution_hint(SolverBackend backend) {
 
 struct Solution;
 
+// Live cooperation exchanges use the original NeutralModel variable order.
+// A candidate is checked again by the receiving native solver before use.
+struct SharedSearchUpdate {
+	std::uint64_t revision = 0;
+	std::optional<std::int64_t> objective;
+	std::optional<double> upper_bound;
+	std::vector<std::int64_t> values;
+};
+
+struct SharedSearchStats {
+	std::uint64_t received_updates = 0;
+	std::uint64_t imported_solutions = 0;
+	std::uint64_t imported_bounds = 0;
+	std::uint64_t imported_cutoffs = 0;
+	std::uint64_t rejected_updates = 0;
+	std::uint64_t stale_updates = 0;
+};
+
 struct SolveOptions {
 	SolverBackend backend = SolverBackend::CP_SAT;
 	int threads = 0;			   // 0 = solver default
@@ -43,6 +61,10 @@ struct SolveOptions {
 	std::function<void(double)> on_best_bound;
 	// Opt-in owned CP-SAT assignment. The observer must not retain callback state.
 	std::function<void(Solution)> on_solution;
+	// Called by a dedicated bridge thread, never while a native solver mutex
+	// is held. Only full-model CP-SAT solves may enable live imports.
+	std::function<std::optional<SharedSearchUpdate>()> poll_shared;
+	std::function<void(const SharedSearchStats&)> on_shared_stats;
 	std::stop_token stop_token;
 };
 

@@ -350,8 +350,21 @@ def validate_job(job):
     if ("phase" not in job or job["phase"] not in (None, "solving", "uniqueness")
             or type(job.get("primary_available")) is not bool):
         raise RemoteError("Worker returned invalid progress metadata; update both client and worker")
+    if "cooperative_task" in job and (
+            type(job["cooperative_task"]) is not bool
+            or job["cooperative_task"] and (
+                not isinstance(job.get("task_id"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job["task_id"]))):
+        raise RemoteError("Worker returned invalid cooperative task metadata")
+    # A task can finish correctly without producing a schedule. Its supervisor
+    # still needs the infeasibility or unfinished-search envelope. This exception
+    # applies only to identified internal tasks, never an ordinary solve.
+    empty_task_completion = (job.get("cooperative_task") is True
+                             and job.get("outcome") in {"unknown", "infeasible"}
+                             and job.get("task_status") == job.get("outcome")
+                             and "objective" not in job)
     if (job["state"] in TERMINAL and job["phase"] is not None
-            or job["state"] == "succeeded" and not job["primary_available"]
+            or job["state"] == "succeeded" and not job["primary_available"] and not empty_task_completion
             or job["phase"] == "uniqueness" and (
                 not job["primary_available"] or not settings.get("uniqueness", False)
                 or job.get("outcome") != "optimal")
@@ -649,6 +662,9 @@ class Progress:
         self.budget = None
         self.expired = False
         self.workers = None
+        self.strategy = None
+        self.sharing = None
+        self.sharing_shown = 0.0
 
     def show(self, reply):
         job = reply["job"]
@@ -658,6 +674,15 @@ class Progress:
         if job.get("workers") and job["workers"] != self.workers:
             self.workers = list(job["workers"])
             print("Cooperative workers: " + ", ".join(self.workers), flush=True)
+        cooperative = job.get("cooperative", {})
+        strategy = cooperative.get("strategy") if isinstance(cooperative, dict) else None
+        if strategy and strategy != self.strategy:
+            self.strategy = strategy
+            descriptions = {"shared": "continuous CP-SAT searches with live sharing",
+                            "portfolio": "continuous CP-SAT searches without sharing (benchmark control)",
+                            "partition": "experimental partition reference",
+                            "neighborhood": "experimental neighborhood reference"}
+            print("Search: " + descriptions.get(strategy, str(strategy)), flush=True)
         label = state_label(job)
         if label != self.state:
             print("State: " + styled(label, state_color(job)), flush=True)
@@ -689,6 +714,16 @@ class Progress:
                 fields.append(f"Last improvement: {job['seconds_since_improvement']:.1f} s ago")
             if fields:
                 print("  ".join(fields), flush=True)
+        counters = cooperative.get("sharing", {}) if isinstance(cooperative, dict) else {}
+        keys = ("imported_solutions", "imported_cutoffs", "imported_bounds", "rejected_updates")
+        counts = tuple(counters.get(key, 0) for key in keys) if isinstance(counters, dict) else (0,) * len(keys)
+        now = time.monotonic()
+        if (strategy == "shared" and counts != self.sharing and any(counts)
+                and (now - self.sharing_shown >= 2.0 or job.get("state") in TERMINAL)):
+            self.sharing, self.sharing_shown = counts, now
+            labels = ("schedules", "cutoffs", "bounds", "rejected")
+            fields = [f"{label} {count}" for label, count in zip(labels, counts) if count]
+            print("Shared imports: " + "; ".join(fields), flush=True)
 
 
 def show_failure(job):
@@ -706,6 +741,43 @@ def show_timing(job):
         print("; ".join(values))
 
 
+def show_cooperation(job):
+    shared = job.get("cooperative", {})
+    if not isinstance(shared, dict):
+        return
+    strategy = shared.get("strategy")
+    if strategy in {"shared", "portfolio"}:
+        print("Role: supervisor; participant searches run on the workers below")
+        if strategy == "portfolio":
+            print("Sharing: disabled for benchmark comparison")
+        else:
+            counters = shared.get("sharing", {})
+            if isinstance(counters, dict):
+                values = [f"{key.replace('_', ' ')}: {value}" for key, value in sorted(counters.items())
+                          if type(value) in {int, float}]
+                if values:
+                    print("Sharing: " + "; ".join(values))
+        total = shared.get("worker_active_seconds", job.get("worker_active_seconds"))
+        if type(total) in {int, float}:
+            print(f"Worker time: {total:.3f} s summed across participants")
+        participants = job.get("participants", {})
+        if isinstance(participants, dict):
+            for name, peer in participants.items():
+                if not isinstance(peer, dict):
+                    continue
+                fields = [f"{name}: {peer.get('state', 'unknown')}"]
+                for key, label in (("best_score", "best"), ("best_bound", "upper")):
+                    if peer.get(key) is not None:
+                        fields.append(f"{label} {number_text(peer[key])}")
+                if type(peer.get("active_seconds")) in {int, float}:
+                    fields.append(f"active {peer['active_seconds']:.1f}s")
+                print("  " + "; ".join(fields))
+    else:
+        counts = [f"{key}: {shared[key]}" for key in ("pending", "running", "completed") if key in shared]
+        if counts:
+            print("Search regions: " + "; ".join(counts))
+
+
 def show_job(reply, details=False):
     job = reply["job"]
     Progress().show(reply)
@@ -717,11 +789,11 @@ def show_job(reply, details=False):
             print("Workers: " + ", ".join(job["workers"]))
             if job.get("timing_estimated"):
                 print("Active time: estimated from participant activity")
-            shared = job.get("cooperative", {})
-            if isinstance(shared, dict):
-                counts = [f"{key}: {shared[key]}" for key in ("pending", "running", "completed") if key in shared]
-                if counts:
-                    print("Search regions: " + "; ".join(counts))
+            show_cooperation(job)
+        parent = job.get("cooperative_parent")
+        if isinstance(parent, dict):
+            print(f"Shared job: {parent.get('name', parent.get('number', '-'))} "
+                  f"via supervisor {parent.get('supervisor', '-')}")
         if job["held"]:
             print("Hold: manual; use resume to make this job eligible again")
         elif job["state"] == "paused":
@@ -751,22 +823,36 @@ def number_text(value):
 def list_text(jobs):
     if not jobs:
         return "No jobs."
-    rows = [("ID", "JOB", "STATE", "PRIORITY", "BEST", "UPPER", "GAP", "ACTIVE", "LIMIT")]
+    cooperative = any(job.get("workers") or job.get("cooperative_parent") for job in jobs)
+    heading = ("ID", "JOB", "STATE", "PRIORITY", "BEST", "UPPER", "GAP", "ACTIVE", "LIMIT")
+    rows = [heading[:2] + ("ROLE",) + heading[2:] if cooperative else heading]
     for job in jobs:
         score, bound = best_score(job), job.get("best_bound")
         label = state_label(job) + (f" / {job['phase']}" if job.get("phase") else "")
-        rows.append((f"{job['number']:05d}", job["name"], label, str(job["priority"]),
-                     number_text(score), number_text(bound),
-                     number_text(bound - score if score is not None and bound is not None else None),
-                     f"{job['active_seconds']:.1f}s" if "active_seconds" in job else "-",
-                     budget_text(job) + (" expired" if job.get("stop_reason") == "time_limit" else "")))
+        parent = job.get("cooperative_parent")
+        role = "supervisor" if job.get("workers") else "participant" if parent else "single"
+        limit = ("parent budget" if parent and not job.get("settings", {}).get("time_limit")
+                 else budget_text(job))
+        row = (f"{job['number']:05d}", job["name"], label, str(job["priority"]),
+               number_text(score), number_text(bound),
+               number_text(bound - score if score is not None and bound is not None else None),
+               f"{job['active_seconds']:.1f}s" if "active_seconds" in job else "-",
+               limit + (" expired" if job.get("stop_reason") == "time_limit" else ""))
+        rows.append(row[:2] + (role,) + row[2:] if cooperative else row)
     widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))]
     lines = []
     for index, row in enumerate(rows):
         cells = [value.ljust(width) for value, width in zip(row, widths)]
         if index:
-            cells[2] = styled(cells[2], state_color(jobs[index - 1]))
+            state_index = 3 if cooperative else 2
+            cells[state_index] = styled(cells[state_index], state_color(jobs[index - 1]))
         lines.append("  ".join(cells).rstrip())
+    if any(job.get("workers") for job in jobs):
+        lines.append("Supervisor rows coordinate shared jobs; participant rows do the solving.")
+    parents = {(str(parent.get("name", parent.get("number", "-"))), str(parent.get("supervisor", "-")))
+               for job in jobs if isinstance(parent := job.get("cooperative_parent"), dict)}
+    for name, supervisor in sorted(parents):
+        lines.append(f"Shared job: {name} via supervisor {supervisor}.")
     return "\n".join(lines)
 
 
@@ -1392,8 +1478,9 @@ def parser():
             part.add_argument("input", type=Path, help="problem JSON or Echo source")
             part.add_argument("--workers", action=WorkerNames, nargs="+", metavar="NAME",
                               help="experimental cooperative search; first worker supervises unless --supervisor is given")
-            part.add_argument("--cooperative-strategy", choices=("partition", "neighborhood"), default="partition",
-                              help="experimental shared-search strategy with --workers (default: partition)")
+            part.add_argument("--cooperative-strategy", choices=("shared", "portfolio", "partition", "neighborhood"), default="shared",
+                              help="shared: live CP-SAT cooperation (default); portfolio: no-sharing benchmark control; "
+                                   "partition/neighborhood: experimental references")
             part.add_argument("--backend", choices=("cp_sat", "cbc", "highs", "glpk", "scip"), default="cp_sat")
             part.add_argument("--priority", type=nonnegative, default=0,
                               help="higher values run first; equal priorities use submission order")
@@ -1444,6 +1531,9 @@ def main(argv=None):
                     if args.worker is not None:
                         raise RemoteError("Use --workers for shared search; --worker selects a single worker. "
                                           "Use --supervisor to override the first listed worker's supervisor role.")
+                    if args.cooperative_strategy in {"shared", "portfolio"} and args.backend != "cp_sat":
+                        raise RemoteError("Continuous cooperative search currently requires --backend cp_sat. "
+                                          "Other backends remain available for ordinary single-worker runs.")
                     # A shared run has its own explicit list; the unrelated
                     # saved single-worker destination must not select its owner.
                     supervisor = supervisor or selected_workers[0]
