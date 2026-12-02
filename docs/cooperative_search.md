@@ -158,9 +158,10 @@ Preview the [benchmark suite](../benchmarks/README.md):
   --warmup-seconds 30 --warmup-repeats 3 --order-seed 1729 --plan
 ```
 
-The complete default experiment includes satellite, production and furnished
-room models: 54 comparison runs plus seven measured warmup runs, with a maximum
-active wall budget of 11 hours 17 minutes. Proofs stop early; setup and
+The complete default experiment includes satellite, production, the original
+furnished room, and both large furniture models (full coverage and rewards):
+90 comparison runs plus seven measured warmup runs, with a maximum active wall
+budget of 18 hours 47 minutes. Proofs stop early; setup and
 communication add overhead. The 900-second limit is an observation window,
 not a promise of completed proofs. The suite guide covers execution, warmup,
 resuming interrupted measurements, and result files. Keep unrelated solves off
@@ -175,7 +176,9 @@ to optimum. Client-observed progress includes reporting delay; repeated seeds
 and several model families are needed before claiming a reliable improvement.
 Use small washer/camera cases for correctness, not speed. The furnished room
 provides a different coverage and proof workload alongside the two scheduling
-models. These three instances are not a representative sample of all workloads.
+models. The large rooms test full-coverage feasibility and partial-coverage
+improvements without supplied hints. These five instances are not a
+representative sample of all workloads.
 Zero-import runs remain in comparisons; failed or incomplete measurements are
 reported rather than silently discarded. Clean timing comparisons also require
 participant health records so hidden restarts or communication failures cannot

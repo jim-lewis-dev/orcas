@@ -5,7 +5,11 @@
       "family": "resource flows and availability windows",
       "hypothesis": "Does schedule or cutoff exchange help find better schedules after proof bounds already agree?",
       "path": "problems/capture_data/problem_statement.echo",
-      "targets": [200, 300, 400],
+      "targets": [
+        200,
+        300,
+        400
+      ],
       "optimum": 400
     },
     {
@@ -13,7 +17,11 @@
       "family": "precedence and shared renewable resources",
       "hypothesis": "Which exchange channel improves order selection, utility and proof bounds under competing capacities and deadlines?",
       "generator": "production",
-      "targets": [1000, 1200, 1300]
+      "targets": [
+        1000,
+        1200,
+        1300
+      ]
     },
     {
       "name": "furnished_room",
@@ -21,8 +29,36 @@
       "hypothesis": "Does sharing shorten time to a complete return-to-dock route or its minimum-movement proof?",
       "path": "problems/roomba/coverage_furniture.json",
       "format": "wayfinder",
-      "targets": [-38, -36, -34],
+      "targets": [
+        -38,
+        -36,
+        -34
+      ],
       "optimum": -34
+    },
+    {
+      "name": "furnished_room_hard",
+      "family": "large full-coverage feasibility and movement",
+      "hypothesis": "Does sharing find a complete return-to-dock route sooner on the original large furniture model?",
+      "path": "benchmarks/fixtures/roomba_furniture_hard.json",
+      "targets": [
+        -200,
+        -190,
+        -188
+      ]
+    },
+    {
+      "name": "furnished_room_rewards",
+      "family": "large partial coverage with first-visit rewards",
+      "hypothesis": "Does sharing improve partial coverage and movement from scratch on the original large furniture reward model?",
+      "path": "benchmarks/fixtures/roomba_furniture_rewards.json",
+      "targets": [
+        0,
+        5000,
+        15000,
+        25000,
+        28153
+      ]
     }
   ]
 }

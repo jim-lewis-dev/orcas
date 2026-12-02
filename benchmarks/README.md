@@ -16,20 +16,34 @@ another computer, not the isolated effect of sharing. Single-computer baselines
 run concurrently on separate computers; each cooperative run gets its own wave.
 The experiment does not exchange learned clauses or variable-domain bounds.
 
-All three problems are included:
+All five problems are included:
 
 | Problem | What it exercises | Reference |
 | --- | --- | --- |
 | `satellite` | Resource flows and windows; finding better schedules after an early tight bound | Optimum 400 |
 | `production` | Profitable order selection, precedence, shared capacities and deadlines | Optimum unknown |
 | `furnished_room` | Complete coverage, return to dock, and proving minimum movement | Optimum -34 |
+| `furnished_room_hard` | Large room; first complete route, then less repeated movement | Feasible -188; optimum unknown |
+| `furnished_room_rewards` | Large room; improve partial coverage, then reduce movement | Feasible 28153; optimum unknown |
 
 Satellite tests whether schedule/cutoff exchange helps when proof bounds already
 agree. Production tests the two channels on a richer sequence of utilities and
 resource tradeoffs. The furnished room tests finding and proving a shortest
 complete route; it is the original 6x6 example, not the larger reward experiment.
-Three instances cannot establish a general speedup across scheduling workloads.
+Five instances cannot establish a general speedup across scheduling workloads.
 Repeated seeds measure variation within these instances.
+
+The two large rooms are the original archived 12x14 models: 26 furniture cells,
+142 accessible cells, a 200-tick horizon and return to dock. The hard model
+requires every floor cell to be visited; its utility is minus the move count.
+The reward model gives 201 points for the first visit to each non-dock floor
+cell and charges one point per move. Revisits earn no additional reward, and
+partial coverage is feasible. Neither fixture contains an embedded solution.
+The validated 188-move route and reward score 28153 are reference milestones,
+not hints submitted to the solver or claims of optimality. The archived reward
+encoding is preserved exactly; regenerating it with a newer wayfinder would
+change its search formulation. These are benchmark fixtures, not new public
+showcase examples.
 
 Production is a deterministic 18-order, 54-event fixture. Fabrication and assembly
 each have two stations, inspection has one, and four people are shared across
@@ -51,8 +65,8 @@ Start the exact plan in the directory printed by that command:
 .venv/bin/python tools/benchmark_cooperative.py --resume build/PRINTED_DIRECTORY
 ```
 
-This is **54 comparison runs in 45 waves**, plus seven measured warmup runs in
-four waves. The maximum active wall budget is **11 hours 17 minutes**, with
+This is **90 comparison runs in 75 waves**, plus seven measured warmup runs in
+four waves. The maximum active wall budget is **18 hours 47 minutes**, with
 startup, queuing and communication added. Proofs stop early. Keep the selected
 workers free of unrelated solves. The 900-second limit is an observation window,
 not a guarantee that every run will prove optimality.

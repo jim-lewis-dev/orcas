@@ -359,10 +359,12 @@ class CooperativeBenchmarkTests(unittest.TestCase):
         comparisons = [wave for wave in plan if not wave[0]["warmup"]]
         self.assertEqual(len(warmups), 4)
         self.assertEqual(sum(map(len, warmups)), 7)
-        self.assertEqual(len(comparisons), 45)
-        self.assertEqual(sum(map(len, comparisons)), 54)
-        self.assertEqual(sum(max(case["time_limit"] for case in wave) for wave in plan), 40620)
-        self.assertEqual({case["model"] for wave in comparisons for case in wave}, {"satellite", "production", "furnished_room"})
+        self.assertEqual(len(comparisons), 75)
+        self.assertEqual(sum(map(len, comparisons)), 90)
+        self.assertEqual(sum(max(case["time_limit"] for case in wave) for wave in plan), 67620)
+        self.assertEqual({case["model"] for wave in comparisons for case in wave}, {
+            "satellite", "production", "furnished_room", "furnished_room_hard", "furnished_room_rewards"
+        })
 
     def test_warmup_repeats_validate_and_zero_seconds_disables_all_warmups(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
