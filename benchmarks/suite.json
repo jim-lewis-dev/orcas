@@ -3,6 +3,7 @@
     {
       "name": "satellite",
       "family": "resource flows and availability windows",
+      "hypothesis": "Does schedule or cutoff exchange help find better schedules after proof bounds already agree?",
       "path": "problems/capture_data/problem_statement.echo",
       "targets": [200, 300, 400],
       "optimum": 400
@@ -10,12 +11,14 @@
     {
       "name": "production",
       "family": "precedence and shared renewable resources",
+      "hypothesis": "Which exchange channel improves order selection, utility and proof bounds under competing capacities and deadlines?",
       "generator": "production",
       "targets": [1000, 1200, 1300]
     },
     {
       "name": "furnished_room",
-      "family": "coverage and movement, secondary stress case",
+      "family": "coverage and movement",
+      "hypothesis": "Does sharing shorten time to a complete return-to-dock route or its minimum-movement proof?",
       "path": "problems/roomba/coverage_furniture.json",
       "format": "wayfinder",
       "targets": [-38, -36, -34],

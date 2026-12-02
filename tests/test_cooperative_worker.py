@@ -203,7 +203,7 @@ class LiveSupervisorTests(unittest.TestCase):
     def controller(self, call):
         from types import SimpleNamespace
         from cooperative_worker import CooperativeWorker
-        return CooperativeWorker(SimpleNamespace(instance="supervisor-session"), "supervisor", call)
+        return CooperativeWorker(SimpleNamespace(instance="supervisor-session", max_jobs=16), "supervisor", call)
 
     def test_running_native_search_receives_peer_discovery_without_relaunch(self):
         group = self.group()
@@ -258,6 +258,159 @@ class LiveSupervisorTests(unittest.TestCase):
         self.assertEqual(group.ledger.upper_bound, 8)
         self.assertEqual(controller._worker_active(group), 1)
         self.assertEqual(controller._sharing(group)["imported_solutions"], 1)
+
+    def recovering_run(self, failure):
+        """Exercise the participant loop through faults, recovery and receipt retention."""
+        from unittest.mock import patch
+        clock = [100.0]
+
+        class ImmediateWait:
+            def is_set(self):
+                return False
+
+            def wait(self, seconds):
+                clock[0] += seconds
+                return False
+
+        group = self.group()
+        group.submitted = group.last_tick = clock[0]
+        group.settings["time_limit"] = 0
+        calls, submissions = [], []
+        polls = 0
+        task = None
+        instance = "worker-session-1"
+
+        def call(worker, request):
+            nonlocal polls, task, instance
+            calls.append(request["op"])
+            self.assertLess(len(calls), 40, "Recovery entered a retry loop")
+            reply = {"ok": True, "instance": instance}
+            op = request["op"]
+            if op == "ping":
+                return {**reply, "cooperative": True, "cooperative_live": True}
+            if op == "submit":
+                task = request["cooperative_task"]
+                submissions.append(request["job_id"])
+                return {**reply, "job": {"name": f"child-{len(submissions)}"}}
+            if op == "cooperate":
+                polls += 1
+                if polls == 2:
+                    if failure == "worker_restart":
+                        instance = "worker-session-2"
+                        return {"ok": False, "error": "worker_restarted", "message": "old session"}
+                    raise TimeoutError("participant reply timed out")
+                if failure == "lease_loss" and polls == 3:
+                    clock[0] += 31
+                    raise TimeoutError("participant still unavailable")
+                return {**reply, "job": {"state": "running" if polls == 1 else "succeeded",
+                                        "active_seconds": 1.0},
+                        "cooperative_live": {"version": 1, "revision": polls,
+                                             "task_id": task["task_id"], "status": "unknown",
+                                             "objective": None, "upper_bound": 10,
+                                             "sharing": {"imported_bounds": 1 if polls == 1 else 2}}}
+            if op == "status":
+                # A lost lease's old child is cancelled and collected before replacement.
+                return {**reply, "job": {"state": "succeeded", "active_seconds": 1.0}}
+            if op == "result":
+                return {**reply, "job": {"state": "succeeded"},
+                        "cooperative_result": {"version": 1, "task_id": task["task_id"],
+                                               "status": "unknown", "objective": None,
+                                               "upper_bound": 10,
+                                               "sharing": {"imported_bounds": 2}}}
+            return reply
+
+        controller = self.controller(call)
+        controller._closed = ImmediateWait()
+        with patch("cooperative_worker.time.monotonic", side_effect=lambda: clock[0]):
+            controller._participant(group, "second")
+            group.state, group.outcome, group.elapsed = "succeeded", "unknown", clock[0] - group.submitted
+            controller._groups[group.job_id] = group
+            request = {"instance": controller.instance, "job_id": group.job_id}
+            before = controller.handle({"op": "result", **request})
+            self.assertTrue(controller.handle({"op": "ack", **request})["ok"])
+            retained = controller.handle({"op": "result", **request})
+        self.assertTrue(retained["ok"])
+        self.assertEqual(before["job"]["participants"], retained["job"]["participants"])
+        peer = retained["job"]["participants"]["second"]
+        self.assertNotIn("message", peer)
+        self.assertFalse(peer["health"]["unavailable"])
+        self.assertEqual(peer["health"]["attempts"][-1]["end_reason"], "completed")
+        self.assertEqual(peer["health"]["attempts_total"], len(submissions))
+        return peer, submissions, calls
+
+    def test_recovered_peer_timeout_remains_visible_without_false_restart(self):
+        peer, submissions, _ = self.recovering_run("short_outage")
+        health = peer["health"]
+        self.assertEqual(len(submissions), 1)
+        self.assertEqual(health["rpc_failures"], 1)
+        self.assertEqual(health["connection_interruptions"], 1)
+        self.assertGreaterEqual(health["unavailable_seconds"], 1)
+        self.assertEqual(health["search_restarts"], 0)
+        self.assertEqual(health["lease_losses"], 0)
+        self.assertEqual(health["worker_instance_changes"], 0)
+
+    def test_lost_lease_preserves_outage_and_replacement_evidence_after_recovery(self):
+        peer, submissions, calls = self.recovering_run("lease_loss")
+        health = peer["health"]
+        self.assertEqual(len(set(submissions)), 2)
+        self.assertIn("cancel", calls)
+        self.assertEqual(health["rpc_failures"], 2)
+        self.assertEqual(health["connection_interruptions"], 1)
+        self.assertGreaterEqual(health["unavailable_seconds"], 32)
+        self.assertEqual(health["lease_losses"], 1)
+        self.assertEqual(health["search_restarts"], 1)
+        self.assertEqual(health["worker_instance_changes"], 0)
+        self.assertEqual(health["attempts"][0]["end_reason"], "lease_lost")
+        self.assertEqual(peer["sharing"]["imported_bounds"], 3)
+
+    def test_restarted_worker_is_distinct_from_a_transport_timeout(self):
+        peer, submissions, _ = self.recovering_run("worker_restart")
+        health = peer["health"]
+        self.assertEqual(len(set(submissions)), 2)
+        self.assertEqual(health["rpc_failures"], 0)
+        self.assertEqual(health["protocol_failures"], 1)
+        self.assertEqual(health["connection_interruptions"], 0)
+        self.assertEqual(health["worker_instance_changes"], 1)
+        self.assertEqual(health["search_restarts"], 1)
+        self.assertEqual(health["last_instance"], "worker-session-2")
+        self.assertEqual([item["instance"] for item in health["attempts"]],
+                         ["worker-session-1", "worker-session-2"])
+        self.assertEqual(health["attempts"][0]["end_reason"], "worker_restarted")
+
+    def test_partition_task_transitions_are_not_search_restarts(self):
+        group = self.group()
+        group.strategy = "partition"
+        peer = group.participants["first"]
+        controller = self.controller(None)
+        for number in range(20):
+            controller._begin_attempt(peer, group, {"task_id": str(number)}, str(number), "instance")
+            controller._end_attempt(peer, group, "completed")
+            controller._reset_peer(peer)
+        health = controller._health_snapshot(peer)
+        self.assertEqual(health["attempts_total"], 20)
+        self.assertEqual(len(health["attempts"]), 16)
+        self.assertEqual(health["search_restarts"], 0)
+        # Snapshot consumers cannot mutate retained history.
+        health["attempts"][0]["end_reason"] = "changed"
+        self.assertEqual(controller._health_snapshot(peer)["attempts"][0]["end_reason"], "completed")
+
+    def test_unresolved_outage_time_freezes_when_parent_finishes(self):
+        from unittest.mock import patch
+        group = self.group()
+        group.submitted = group.last_tick = 100
+        controller = self.controller(None)
+        peer = group.participants["first"]
+        with patch("cooperative_worker.time.monotonic", return_value=110):
+            controller._peer_unavailable(peer)
+        with patch("cooperative_worker.time.monotonic", return_value=115):
+            live = controller._snapshot(group)["participants"]["first"]["health"]
+        self.assertEqual(live["unavailable_seconds"], 5)
+        group.state, group.elapsed = "failed", 20
+        with patch("cooperative_worker.time.monotonic", return_value=500):
+            retained = controller._snapshot(group)["participants"]["first"]["health"]
+        self.assertTrue(retained["unavailable"])
+        self.assertEqual(retained["unavailable_seconds"], 10)
+        self.assertEqual(retained["connection_interruptions"], 1)
 
     def test_controlled_modes_send_only_selected_discoveries_without_restarting(self):
         for strategy in ("shared", "solutions", "bounds", "portfolio"):

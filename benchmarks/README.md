@@ -1,99 +1,125 @@
 # Cooperative search benchmarks
 
-Measure whether sharing discoveries helps CP-SAT, using the same computers,
-thread counts, participant seeds, frozen inputs and time budgets.
+Test whether exchanging discoveries improves CP-SAT, and which exchange channel
+helps. The primary control is the same two computers searching independently,
+with identical inputs, thread counts, participant seeds and budgets.
 
-| Mode | Discoveries shared |
+| Mode | Discoveries imported into each search |
 | --- | --- |
 | `portfolio` | None; the two-computer control |
-| `solutions` | Validated schedules, or their objective cutoffs when a schedule cannot enter the presolved model |
-| `bounds` | Global proof bounds |
+| `solutions` | Validated schedules, or objective cutoffs when a complete schedule cannot enter the presolved model |
+| `bounds` | Global objective proof bounds |
 | `shared` | Both channels |
 
-Each sharing mode is compared primarily with `portfolio`. Single-computer runs
-provide context for the benefit of an additional computer. They run concurrently
-on separate computers; each cooperative run then occupies its own wave. No wave
-oversubscribes a worker. Mode order rotates across problems and seeds.
+Each computer also runs alone. Those comparisons measure the benefit of using
+another computer, not the isolated effect of sharing. Single-computer baselines
+run concurrently on separate computers; each cooperative run gets its own wave.
+The experiment does not exchange learned clauses or variable-domain bounds.
 
-| Problem | Structure | Reference |
+All three problems are included:
+
+| Problem | What it exercises | Reference |
 | --- | --- | --- |
-| `satellite` | Resource flows, availability windows and coupled events | Optimum 400 |
-| `production` | 18 orders, 54 events, renewable resources, precedence and deadlines | Optimum unknown |
-| `furnished_room` | Coverage, obstacles and movement | Optimum -34 |
+| `satellite` | Resource flows and windows; finding better schedules after an early tight bound | Optimum 400 |
+| `production` | Profitable order selection, precedence, shared capacities and deadlines | Optimum unknown |
+| `furnished_room` | Complete coverage, return to dock, and proving minimum movement | Optimum -34 |
 
-Production is an original deterministic fixture. Fabrication and assembly each
-have two stations, inspection has one, and four people are shared across events.
-Rewards require completing inspection within a 90-tick shift. A checked witness
-completes order 1 at ticks 0, 7 and 13 for utility 80; it is not supplied as a hint.
-These are three instances, not a representative sample of every scheduling
-workload. Repeated seeds measure variation within these instances.
+Satellite tests whether schedule/cutoff exchange helps when proof bounds already
+agree. Production tests the two channels on a richer sequence of utilities and
+resource tradeoffs. The furnished room tests finding and proving a shortest
+complete route; it is the original 6x6 example, not the larger reward experiment.
+Three instances cannot establish a general speedup across scheduling workloads.
+Repeated seeds measure variation within these instances.
 
-Preview and save the complete plan without submitting jobs:
+Production is a deterministic 18-order, 54-event fixture. Fabrication and assembly
+each have two stations, inspection has one, and four people are shared across
+operations during a 90-tick shift. Only completed inspections earn utility. A
+checked witness earns 80; it is not supplied as a hint.
+
+Preview and save the full experiment without submitting jobs:
 
 ```bash
 .venv/bin/python tools/benchmark_cooperative.py --suite \
   --workers worker-a worker-b --threads 8 \
-  --seeds 1 2 3 --time-limit 900 --plan
+  --seeds 1 2 3 --time-limit 900 \
+  --warmup-seconds 30 --warmup-repeats 3 --order-seed 1729 --plan
 ```
 
-The printed directory contains frozen inputs and the plan. Start that exact plan:
+Start the exact plan in the directory printed by that command:
 
 ```bash
 .venv/bin/python tools/benchmark_cooperative.py --resume build/PRINTED_DIRECTORY
 ```
 
-The full default plan has 54 comparison runs in 45 waves, plus three measured
-warmup runs in two waves. Its maximum active wall budget is 11 hours 16 minutes;
-proofs stop early, while startup, queuing and communication add overhead. Use
-`--cases satellite production`, fewer `--seeds`, or a different `--time-limit`
-when preparing a smaller plan. `--modes` selects sharing variants; single-worker
-baselines are always included. Keep the workers free of unrelated solves.
+This is **54 comparison runs in 45 waves**, plus seven measured warmup runs in
+four waves. The maximum active wall budget is **11 hours 17 minutes**, with
+startup, queuing and communication added. Proofs stop early. Keep the selected
+workers free of unrelated solves. The 900-second limit is an observation window,
+not a guarantee that every run will prove optimality.
 
-Initial warmups use the first selected problem: both computers independently,
-then together with sharing, for up to 30 seconds each wave. Their full measurements
-are retained separately, including progress and imports. They are not labelled
-cold-cache runs, and caches are never flushed. `--warmup-seconds 0` disables them.
-Warmups have a shorter budget and are excluded from the main paired ratios.
+Warmup comprises three identical single-computer repetitions on each host,
+with the hosts running concurrently, followed by one shared repetition. Each
+uses the first selected problem and a 30-second budget. All warmup scores,
+bounds, timings, progress and imports are retained separately. These are initial
+measurements, not guaranteed cold-cache runs; caches are never flushed. A faster
+repeat alone does not distinguish warming from search variation. Warmups do not
+enter the main paired comparisons.
 
-Eight threads per computer is the default. Single-worker runs use the requested
-seed; cooperative worker `i` uses `(seed + 104729 * i) % 2147483648`. The same
-allocation is used in all four cooperative modes and recorded in each case.
-Prepared inputs are identical, and embedded solutions are removed unless
-`--use-hint` is selected. Targets and known optima are checked by the benchmark;
-they are never passed to the solver.
+Problem/seed blocks and the waves within them use a reproducible randomized
+order, frozen in the saved plan by `--order-seed`. This is not a claim of a
+balanced Latin-square design. The order seed is separate from solver seeds.
+Single-computer runs use the requested solver seed; cooperative worker `i` uses
+`(seed + 104729 * i) % 2147483648`. All four cooperative modes use that same
+allocation, recorded per case. Inputs are frozen, embedded solutions are removed
+by default, and targets and known optima are never passed to the solver.
 
-`summary.txt` shows final scores and bounds, first-answer and proof times, target
-times, interruptions, and each worker's accepted schedule, cutoff and bound
-imports. A cutoff import is not a complete schedule import. `results.json`
-retains exact commands, settings, seeds, input hashes, case order, warmup data,
-progress and structured worker reports. Missing telemetry is unavailable, not
-zero. Full result schedules are discarded unless `--keep-results` is selected;
-logs, reports and measurements remain.
+`summary.txt` shows scores, bounds, first-answer and proof times, target times,
+interruptions, and each worker's accepted schedule, cutoff and bound imports.
+`results.json` retains exact commands, applied and requested settings, seeds,
+input hashes, case order, warmup data, progress and worker reports. A cutoff
+import is not a complete schedule import. Zero-import runs remain in the
+comparison; missing telemetry is unavailable, not zero. A received message or
+an import count alone does not establish a performance benefit.
 
-Times are observed at the client and include communication and polling. Active
-solver time is separate. Unfinished proofs and unreached targets are censored,
-not assigned invented completion times. Ratios exclude invalid runs, monitoring
-interruptions, resumed measurements, missing sharing telemetry and proofs under
-five active seconds. Zero native imports cannot establish a sharing benefit.
-Repeated-pair medians show how many pairs completed; they are descriptive,
-not a general speedup guarantee. The next tuning step should follow the observed
-channel-specific imports and results, with separate held-out problems later.
+Stored trajectories also give client-observed wall checkpoints at 60, 300 and
+600 seconds and the chosen limit, when applicable. These compare the same
+observation time, including startup, network and polling delay. An early proof
+remains valid at later checkpoints; an early unproved termination is not
+extrapolated. Final scores at the active-time limit and wall checkpoints are
+different measurements. Score ratios are never reported as speedup.
+
+Timeouts, runs without a feasible answer, and unavailable proofs remain visible.
+An unfinished proof has no measured completion time. Clean timing comparisons
+require valid results and complete worker health and sharing telemetry. They
+exclude monitoring interruptions, participant communication failures, search
+restarts, lease losses, replaced worker sessions, resumed measurements and
+proofs under five active seconds. Excluded outcomes remain in the report.
+Repeated-pair summaries state how many pairs completed; they are descriptive,
+not a universal speedup guarantee.
 
 Ctrl-C detaches every client in the current wave without cancelling remote jobs.
-The benchmark prints commands to inspect or stop those jobs. `--resume` skips
-completed cases and reattaches unfinished cases to their recorded worker session;
-it never resubmits an uncertain job. A missing receipt, replaced worker session,
-still-running client or failed validation requires inspection before continuing.
-Settings and frozen inputs stay unchanged.
-Resume also requires the plan's original Git revision; a changed or unverifiable
-revision requires a new plan so measurements from different code are not mixed.
+The benchmark prints commands to inspect or stop them. `--resume` skips finished
+cases and reattaches unfinished cases to their recorded worker session; it never
+resubmits an uncertain job. Missing receipts, changed sessions, still-running
+clients or failed validations require inspection. Frozen inputs, settings and
+the Git revision must match the saved plan.
 
-Rebuild an old report from its existing logs and measurements without solving:
+Rebuild an existing report from its logs and measurements without solving:
 
 ```bash
 .venv/bin/python tools/benchmark_cooperative.py --reanalyze build/PRINTED_DIRECTORY
 ```
 
-This corrects interruption counts from older log messages and preserves the
-original settings and timings. In particular, 16-thread evidence stays 16-thread
+Original settings and timings are preserved: 16-thread evidence stays 16-thread
 evidence. Older reports without a saved plan can be reanalyzed but not resumed.
+Full result schedules are removed unless `--keep-results` was selected; logs,
+structured reports and measurements remain.
+
+Methodological background: [Beiranvand, Hare and Lucet](https://arxiv.org/abs/1709.08242)
+discuss test selection, fair comparisons and reporting limitations;
+[Hoos and Stutzle](https://arxiv.org/abs/1301.7383) explain why randomized-search
+runtime distributions and unfinished runs matter. [Berthold and Csizmadia](https://optimization-online.org/wp-content/uploads/2020/07/7910.pdf)
+motivate examining solution quality over time rather than ranking solvers solely
+at an arbitrary cutoff. ORCAS records trajectories and checkpoints; it does not
+implement their confined primal integral or infer a runtime distribution from
+three samples.

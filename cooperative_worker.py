@@ -140,13 +140,72 @@ class CooperativeWorker:
                 totals[key] = value
         return totals
 
+    def _peer_health(self, peer):
+        return peer.setdefault("health", {
+            "version": 1, "rpc_failures": 0, "protocol_failures": 0,
+            "connection_interruptions": 0, "unavailable_seconds": 0.0,
+            "worker_instance_changes": 0, "search_restarts": 0,
+            "lease_losses": 0, "attempts_total": 0, "attempts": [],
+        })
+
+    def _health_snapshot(self, peer, observed_at=None):
+        health = self._peer_health(peer)
+        result = {key: value for key, value in health.items() if not key.startswith("_")}
+        result["attempts"] = [dict(attempt) for attempt in health["attempts"]]
+        started = health.get("_outage_started")
+        result["unavailable"] = started is not None
+        now = time.monotonic() if observed_at is None else observed_at
+        result["unavailable_seconds"] = round(health["unavailable_seconds"] + (
+            max(0.0, now - started) if started is not None else 0.0), 3)
+        return result
+
+    def _peer_unavailable(self, peer):
+        # This clock begins when a failed RPC is observed, not when an
+        # unobservable network fault first occurred. Keep it across lease loss.
+        health = self._peer_health(peer)
+        health["rpc_failures"] += 1
+        if "_outage_started" not in health:
+            health["_outage_started"] = time.monotonic()
+            health["connection_interruptions"] += 1
+
+    def _peer_recovered(self, peer):
+        health = self._peer_health(peer)
+        started = health.pop("_outage_started", None)
+        if started is not None:
+            health["unavailable_seconds"] += max(0.0, time.monotonic() - started)
+
+    def _begin_attempt(self, peer, group, task, child, session):
+        health = self._peer_health(peer)
+        if health.pop("_restart_pending", False):
+            health["search_restarts"] += 1
+        health["attempts_total"] += 1
+        health["attempts"].append({
+            "job_id": child, "task_id": task["task_id"], "instance": session,
+            "started_elapsed_seconds": round(max(0.0, time.monotonic() - group.submitted), 3),
+        })
+        # Long reference partition runs can create many tasks. Counters retain
+        # the entire run; recent attempt identities keep reports bounded.
+        del health["attempts"][:-16]
+
+    def _end_attempt(self, peer, group, reason, *, replace=False):
+        health = self._peer_health(peer)
+        attempts = health["attempts"]
+        if attempts and "end_reason" not in attempts[-1]:
+            attempts[-1].update(
+                ended_elapsed_seconds=round(max(0.0, time.monotonic() - group.submitted), 3),
+                end_reason=reason)
+            if replace and group.strategy in CONTINUOUS_STRATEGIES:
+                health["_restart_pending"] = True
+
     def _reset_peer(self, peer, state="queued", message=None):
         total_active = peer.get("total_active", 0.0)
         previous_sharing = self._peer_sharing(peer)
         exchanges = peer.get("exchange_updates", 0)
+        health = self._peer_health(peer)
         peer.clear()
         peer.update(state=state, total_active=total_active, active_seconds=total_active,
-                    previous_sharing=previous_sharing, exchange_updates=exchanges)
+                    previous_sharing=previous_sharing, exchange_updates=exchanges,
+                    health=health)
         if message:
             peer["message"] = message
 
@@ -165,6 +224,7 @@ class CooperativeWorker:
     def _snapshot(self, group):
         self._tick(group)
         terminal = group.state in TERMINAL
+        health_observed_at = group.submitted + group.elapsed if terminal else None
         cooperative = group.ledger.snapshot() if group.ledger else {"pending": 0, "running": 0, "completed": 0, "outcome": "planning", "strategy": group.strategy}
         cooperative.update(sharing=self._sharing(group), worker_active_seconds=self._worker_active(group))
         result = {"job_id": group.job_id, "number": group.number, "name": group.name,
@@ -180,7 +240,8 @@ class CooperativeWorker:
                   "timing_estimated": True,
                   "participants": {name: {**{k: v for k, v in peer.items()
                                               if k in {"state", "job_id", "name", "message", "best_score", "best_bound", "active_seconds"}},
-                                          "sharing": self._peer_sharing(peer)}
+                                          "sharing": self._peer_sharing(peer),
+                                          "health": self._health_snapshot(peer, health_observed_at)}
                                    for name, peer in group.participants.items()}}
         if group.objective is not None:
             result["best_score"] = group.objective
@@ -461,6 +522,12 @@ class CooperativeWorker:
                     if group.strategy in CONTINUOUS_STRATEGIES and hello.get("cooperative_live") is not True:
                         raise _PeerError({"error": "unsupported", "message": "Worker does not support live cooperative search; update all selected workers"})
                     session = hello["instance"]
+                    with self._lock:
+                        health = self._peer_health(group.participants[name])
+                        previous_instance = health.get("last_instance")
+                        if previous_instance is not None and previous_instance != session:
+                            health["worker_instance_changes"] += 1
+                        health["last_instance"] = session
                 if abandoned:
                     old_session, old_child = abandoned[0]
                     if old_session != session:
@@ -495,6 +562,7 @@ class CooperativeWorker:
                             task = group.ledger.claim(name, settings=settings)
                         if task is not None:
                             child = uuid.uuid4().hex
+                            self._begin_attempt(group.participants[name], group, task, child, session)
                             group.participants[name].update(job_id=child, state="queued")
                             command_state, priority = None, group.priority
                     if task is None:
@@ -578,6 +646,7 @@ class CooperativeWorker:
                             peer["sharing"] = live["sharing"]
                         self._refresh(group, live.get("seconds_since_improvement"), live.get("seconds_since_improvement_wall"))
                     peer.pop("message", None)
+                    self._peer_recovered(peer)
                     unavailable_since = None
                 if reply["job"]["state"] in TERMINAL:
                     result = self._peer(name, {"op": "result", "instance": session, "job_id": child})
@@ -596,6 +665,7 @@ class CooperativeWorker:
                         self._refresh(group, reply["job"].get("seconds_since_improvement"), reply["job"].get("seconds_since_improvement_wall"))
                     self._peer(name, {"op": "ack", "instance": session, "job_id": child})
                     with self._lock:
+                        self._end_attempt(peer, group, "completed")
                         if group.strategy in CONTINUOUS_STRATEGIES:
                             peer["state"] = "finished"
                             peer.pop("job_id", None)
@@ -606,11 +676,14 @@ class CooperativeWorker:
                 self._closed.wait(0.2)
             except _PeerError as error:
                 with self._lock:
-                    group.participants[name]["message"] = str(error)
+                    peer = group.participants[name]
+                    self._peer_health(peer)["protocol_failures"] += 1
+                    peer["message"] = str(error)
                     if error.code in {"worker_restarted", "unknown_job", "closed"}:
                         if task is not None:
                             group.ledger.release(task["task_id"])
-                        self._reset_peer(group.participants[name])
+                        self._end_attempt(peer, group, error.code, replace=True)
+                        self._reset_peer(peer)
                         child, task, session = None, None, None
                     elif error.code not in {"capacity", "worker_failed"}:
                         group.message = f"{name}: {error}"
@@ -639,6 +712,8 @@ class CooperativeWorker:
                 # The same submission/status is retried after reconnection.
                 with self._lock:
                     now = time.monotonic()
+                    peer = group.participants[name]
+                    self._peer_unavailable(peer)
                     unavailable_since = unavailable_since if unavailable_since is not None else now
                     duration = now - unavailable_since
                     group.participants[name]["message"] = f"Connection unavailable: {error}"
@@ -648,8 +723,12 @@ class CooperativeWorker:
                             group.ledger.release(task["task_id"])
                         group.participants[name]["state"] = "unreachable"
                         group.participants[name]["message"] = "Stop unconfirmed; participant task lease will expire"
+                        self._end_attempt(peer, group, "stop_unconfirmed")
                         return
                     if duration >= 30:
+                        if child is not None:
+                            self._peer_health(peer)["lease_losses"] += 1
+                            self._end_attempt(peer, group, "lease_lost", replace=True)
                         if child is not None and session is not None:
                             abandoned.append((session, child))
                         if task is not None:

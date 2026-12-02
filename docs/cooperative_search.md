@@ -154,11 +154,17 @@ Preview the [benchmark suite](../benchmarks/README.md):
 
 ```bash
 .venv/bin/python tools/benchmark_cooperative.py --suite \
-  --workers worker-a worker-b --seeds 1 --threads 8 --time-limit 900 --plan
+  --workers worker-a worker-b --seeds 1 2 3 --threads 8 --time-limit 900 \
+  --warmup-seconds 30 --warmup-repeats 3 --order-seed 1729 --plan
 ```
 
-The suite guide covers execution, warmup, resuming interrupted measurements,
-and result files. Keep unrelated work off the selected workers. Embedded hints
+The complete default experiment includes satellite, production and furnished
+room models: 54 comparison runs plus seven measured warmup runs, with a maximum
+active wall budget of 11 hours 17 minutes. Proofs stop early; setup and
+communication add overhead. The 900-second limit is an observation window,
+not a promise of completed proofs. The suite guide covers execution, warmup,
+resuming interrupted measurements, and result files. Keep unrelated solves off
+the selected workers. Embedded hints
 are removed by default; `--use-hint` retains the same original hint for every
 configuration. Known optima and score targets are measurement references,
 never extra solver constraints.
@@ -167,8 +173,13 @@ Compare time to the same score and time to a complete optimality proof, along
 with final score and bound at the budget. A timed-out run has no measured time
 to optimum. Client-observed progress includes reporting delay; repeated seeds
 and several model families are needed before claiming a reliable improvement.
-Use small washer/camera cases for correctness, not speed. Scheduling workloads
-are the primary evidence; coverage remains a secondary stress case.
+Use small washer/camera cases for correctness, not speed. The furnished room
+provides a different coverage and proof workload alongside the two scheduling
+models. These three instances are not a representative sample of all workloads.
+Zero-import runs remain in comparisons; failed or incomplete measurements are
+reported rather than silently discarded. Clean timing comparisons also require
+participant health records so hidden restarts or communication failures cannot
+be mistaken for search performance.
 
 The earlier `partition` and `neighborhood` strategies remain explicit
 experimental references. They exchange discoveries at task boundaries and can

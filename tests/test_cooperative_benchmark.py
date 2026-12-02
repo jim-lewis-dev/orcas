@@ -25,6 +25,7 @@ def record(mode="shared", worker="a", status=None, proof=None):
         "connection_losses": 0, "time_limit_reached": False, "progress": [],
         "workers": [worker] if mode == "single" else ["a", "b"],
         "sharing_telemetry_available": True, "sharing_rejections": 0,
+        "participant_health_available": True,
         "native_imports": {"imported_solutions": 1, "imported_bounds": 0, "imported_cutoffs": 0}
     }
 
@@ -37,6 +38,91 @@ class CooperativeBenchmarkTests(unittest.TestCase):
         result = benchmark.comparisons([single, shared])[0]
         self.assertFalse(result["paired_proofs_complete"])
         self.assertIsNone(result["observed_proof_speedup"])
+        self.assertEqual(result["proof_outcome"], "shared_only")
+        self.assertTrue(result["valid_pair"])
+
+    def test_zero_import_runs_remain_in_policy_effectiveness_comparisons(self):
+        baseline = record("portfolio", status="optimal", proof=180)
+        shared = record(status="optimal", proof=120)
+        baseline["objective"] = shared["objective"] = 400
+        shared["native_imports"] = dict.fromkeys(benchmark.IMPORT_KEYS, 0)
+        pair = benchmark.comparisons([baseline, shared])[0]
+        self.assertTrue(pair["valid_pair"])
+        self.assertFalse(pair["native_imports_observed"])
+        self.assertEqual(pair["observed_proof_speedup"], 1.5)
+        self.assertEqual(benchmark.repeated_comparisons([pair])[0]["zero_import_pairs"], 1)
+
+    def test_target_comparison_retains_all_censoring_patterns(self):
+        baseline = record("portfolio", status="feasible")
+        shared = record(status="feasible")
+        baseline.update(targets=[100, 200, 300, 400], target_observed_seconds={"100": 10, "200": 20},
+                        objective=200, upper_bound=500, time_limit_reached=True)
+        shared.update(targets=[100, 200, 300, 400], target_observed_seconds={"100": 5, "200": 25, "300": 30},
+                      objective=300, upper_bound=400, time_limit_reached=True)
+        pair = benchmark.comparisons([baseline, shared])[0]
+        self.assertEqual({key: item["outcome"] for key, item in pair["target_outcomes"].items()},
+                         {"100": "both", "200": "both", "300": "shared_only", "400": "neither"})
+        self.assertEqual(pair["fixed_budget"]["objective_difference"], 100)
+        self.assertEqual(pair["fixed_budget"]["upper_bound_difference"], -100)
+        summary = benchmark.repeated_comparisons([pair])[0]
+        self.assertEqual(summary["target_pairs"]["400"]["outcomes"]["neither"], 1)
+        self.assertEqual(summary["proof_outcomes"]["neither"], 1)
+        self.assertEqual(summary["fixed_budget"]["upper_bound_comparison"]["shared_tighter"], 1)
+        baseline["target_observed_seconds"]["400"] = 50
+        baseline["objective"] = 400
+        self.assertEqual(benchmark.comparisons([baseline, shared])[0]["target_outcomes"]["400"]["outcome"], "baseline_only")
+
+    def test_timeout_without_incumbent_is_a_valid_budget_outcome(self):
+        baseline = record("portfolio", status="unknown")
+        shared = record(status="feasible")
+        baseline.update(time_limit_reached=True, returncode=1, upper_bound=400)
+        shared.update(time_limit_reached=True, objective=300, upper_bound=400)
+        pair = benchmark.comparisons([baseline, shared])[0]
+        self.assertTrue(pair["valid_pair"])
+        self.assertTrue(pair["fixed_budget"]["available"])
+        self.assertEqual(pair["fixed_budget"]["incumbents"], "shared_only")
+        self.assertIsNone(pair["fixed_budget"]["objective_difference"])
+        shared["time_limit_reached"] = False
+        self.assertFalse(benchmark.comparisons([baseline, shared])[0]["fixed_budget"]["available"])
+
+    def test_fast_success_keeps_proof_and_target_counts(self):
+        baseline = record("portfolio", status="optimal", proof=180)
+        shared = record(status="optimal", proof=2)
+        for run in (baseline, shared):
+            run.update(objective=400, targets=[400], target_observed_seconds={"400": run["proof_observed_seconds"]})
+        shared["too_fast_for_performance"] = True
+        pair = benchmark.comparisons([baseline, shared])[0]
+        self.assertTrue(pair["valid_pair"])
+        self.assertTrue(pair["paired_proofs_complete"])
+        self.assertEqual(pair["proof_outcome"], "both")
+        self.assertIsNone(pair["observed_proof_speedup"])
+        self.assertEqual(pair["target_outcomes"]["400"]["outcome"], "both")
+        summary = benchmark.repeated_comparisons([pair])[0]
+        self.assertEqual(summary["completed_proof_pairs"], 1)
+        self.assertEqual(summary["proof_ratio_pairs"], 0)
+
+    def test_completion_denominators_do_not_drop_hard_seeds(self):
+        samples = []
+        for seed in (1, 2, 3):
+            baseline = record("portfolio", status="optimal", proof=180)
+            shared = record(status="optimal" if seed < 3 else "feasible", proof=120 if seed < 3 else None)
+            baseline.update(seed=seed, objective=400)
+            shared.update(seed=seed, objective=400 if seed < 3 else 300, time_limit_reached=seed == 3)
+            samples.extend([baseline, shared])
+        summary = benchmark.repeated_comparisons(benchmark.comparisons(samples))[0]
+        self.assertEqual(summary["valid_pairs"], 3)
+        self.assertEqual(summary["proof_outcomes"], {"both": 2, "baseline_only": 1, "shared_only": 0, "neither": 0})
+        self.assertEqual(summary["median_completed_proof_ratio"], 1.5)
+
+    def test_recovered_participant_failure_invalidates_timing_even_if_parent_stayed_connected(self):
+        baseline = record("portfolio", status="optimal", proof=180)
+        shared = record(status="optimal", proof=120)
+        baseline["objective"] = shared["objective"] = 400
+        shared["participant_health"] = {"b": {"attempts_total": 2, "unavailable": False, "search_restarts": 1}}
+        pair = benchmark.comparisons([baseline, shared])[0]
+        self.assertFalse(pair["valid_pair"])
+        self.assertIn("participant", pair["exclusion"])
+        self.assertIsNone(pair["observed_proof_speedup"])
 
     def test_paired_completed_proofs_have_measured_time_ratio(self):
         single = record("single", status="optimal", proof=180)
@@ -99,6 +185,48 @@ class CooperativeBenchmarkTests(unittest.TestCase):
         self.assertEqual(sum(run["native_imports"].values()), 5)
         self.assertEqual(run["sharing_rejections"], 1)
 
+    def test_terminal_health_evidence_survives_report_ingestion(self):
+        run = record()
+        run.update(log="case_001.log", report="case_001.report.json")
+        health = dict.fromkeys(benchmark.HEALTH_COUNTERS, 0)
+        health.update(version=1, unavailable=False, attempts_total=1)
+        counters = dict.fromkeys((*benchmark.IMPORT_KEYS, "rejected", "rejected_envelopes"), 0)
+        report = {"version": 1, "job": {"state": "succeeded", "outcome": "optimal", "best_score": 400,
+            "cooperative": {"sharing": counters}, "participants": {
+                name: {"sharing": counters, "health": health} for name in ("a", "b")}}}
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / run["report"]).write_text(json.dumps(report))
+            benchmark.read_terminal_report(run, folder)
+        benchmark.finish_record(run)
+        self.assertTrue(run["participant_health_available"])
+        self.assertIsNone(benchmark.performance_issue(run))
+        run["participant_health"]["b"]["connection_interruptions"] = 1
+        self.assertIn("participant", benchmark.performance_issue(run))
+
+    def test_missing_health_is_not_mistaken_for_no_incidents(self):
+        run = record()
+        benchmark.finish_record(run)
+        self.assertFalse(run["participant_health_available"])
+
+    def test_missing_participant_health_stops_suite_before_more_runs(self):
+        run = record(status="optimal", proof=10)
+        run.update(objective=400, returncode=0, participant_health_available=False)
+        self.assertTrue(run["sharing_telemetry_available"])
+        self.assertIn("update all workers", benchmark.case_error(run))
+        run["participant_health_available"] = True
+        run["participant_health"] = {"b": {"attempts_total": 1, "connection_interruptions": 1, "unavailable": False}}
+        self.assertIsNone(benchmark.case_error(run))
+        self.assertIsNotNone(benchmark.performance_issue(run))
+
+    def test_final_bound_cannot_be_below_incumbent_or_known_optimum(self):
+        for objective, optimum in ((400, None), (300, 400)):
+            with self.subTest(objective=objective, optimum=optimum):
+                run = record()
+                run.update(objective=objective, known_optimum=optimum, upper_bound=350)
+                benchmark.finish_record(run)
+                self.assertIn("upper bound", run["validation_error"])
+
     def test_sharing_rejections_prevent_performance_claim(self):
         single = record("single", status="optimal", proof=180)
         shared = record(status="optimal", proof=120)
@@ -106,10 +234,28 @@ class CooperativeBenchmarkTests(unittest.TestCase):
         shared["sharing_rejections"] = 1
         self.assertIsNone(benchmark.comparisons([single, shared])[0]["observed_proof_speedup"])
 
-    def test_full_rotation_balances_run_position(self):
-        orders = [benchmark.case_order(["a", "b"], ["portfolio", "shared"], "a", i) for i in range(4)]
-        for position in range(4):
-            self.assertEqual(len({order[position] for order in orders}), 4)
+    def test_actual_plan_freezes_reproducible_randomized_complete_blocks(self):
+        args = benchmark.parser().parse_args(["model.json", "--workers", "a", "b", "--seeds", "1", "2",
+                                              "--order-seed", "7", "--warmup-seconds", "0"])
+        specifications = [{"name": "alpha"}, {"name": "beta"}]
+        plan = benchmark.make_plan(args, specifications)
+        self.assertEqual(plan, benchmark.make_plan(args, specifications))
+        self.assertEqual([(plan[index][0]["model"], plan[index][0]["seed"]) for index in range(0, 20, 5)],
+                         [("beta", 2), ("alpha", 2), ("alpha", 1), ("beta", 1)])
+        self.assertEqual([wave[0]["mode"] for wave in plan[:5]], ["portfolio", "bounds", "solutions", "shared", "single"])
+        for index in range(0, len(plan), 5):
+            block = plan[index:index + 5]
+            self.assertEqual({wave[0]["mode"] for wave in block}, {"single", "portfolio", "solutions", "bounds", "shared"})
+            self.assertEqual({wave[0]["block"] for wave in block}, {index // 5 + 1})
+            self.assertEqual([wave[0]["wave_position"] for wave in block], list(range(1, 6)))
+            for wave in block:
+                if wave[0]["mode"] == "single":
+                    self.assertEqual([case["worker"] for case in wave], ["a", "b"])
+                else:
+                    self.assertEqual(len(wave), 1)
+        self.assertEqual([case["number"] for wave in plan for case in wave], list(range(1, 25)))
+        args.order_seed = 8
+        self.assertNotEqual(plan, benchmark.make_plan(args, specifications))
 
     def test_command_comparison_uses_equal_threads_and_budget(self):
         args = benchmark.parser().parse_args(["model.json", "--workers", "a", "b"])
@@ -193,13 +339,83 @@ class CooperativeBenchmarkTests(unittest.TestCase):
     def test_plan_has_parallel_singles_separate_modes_and_measured_warmups(self):
         args = benchmark.parser().parse_args(["model.json", "--workers", "a", "b", "--seeds", "1"])
         plan = benchmark.make_plan(args, [{"name": "test"}])
-        self.assertEqual(len(plan), 7)
+        self.assertEqual(len(plan), 9)
         self.assertEqual(len(plan[0]), 2)
-        self.assertTrue(all(case["warmup"] for wave in plan[:2] for case in wave))
-        self.assertTrue(all(not case["warmup"] for wave in plan[2:] for case in wave))
-        self.assertEqual([case["number"] for wave in plan for case in wave], list(range(1, 10)))
-        self.assertEqual(sum(max(case["time_limit"] for case in wave) for wave in plan), 4560)
-        self.assertEqual([case["mode"] for wave in plan[3:] for case in wave], ["portfolio", "solutions", "bounds", "shared"])
+        self.assertTrue(all(case["warmup"] for wave in plan[:4] for case in wave))
+        self.assertTrue(all(not case["warmup"] for wave in plan[4:] for case in wave))
+        self.assertEqual([case["number"] for wave in plan for case in wave], list(range(1, 14)))
+        self.assertEqual(sum(max(case["time_limit"] for case in wave) for wave in plan), 4620)
+        self.assertEqual({case["mode"] for wave in plan[4:] for case in wave}, {"single", "portfolio", "solutions", "bounds", "shared"})
+        for repeat, wave in enumerate(plan[:3], 1):
+            self.assertEqual([case["worker"] for case in wave], ["a", "b"])
+            self.assertTrue(all(case["mode"] == "single" and case["seed"] == 1 and case["time_limit"] == 30
+                                and case["warmup_repeat"] == repeat for case in wave))
+        self.assertEqual(plan[3][0]["mode"], "shared")
+
+    def test_full_suite_plan_retains_every_case_mode_and_seed(self):
+        args = benchmark.parser().parse_args(["--suite", "--workers", "a", "b"])
+        plan = benchmark.make_plan(args, benchmark.selected_specs(args))
+        warmups = [wave for wave in plan if wave[0]["warmup"]]
+        comparisons = [wave for wave in plan if not wave[0]["warmup"]]
+        self.assertEqual(len(warmups), 4)
+        self.assertEqual(sum(map(len, warmups)), 7)
+        self.assertEqual(len(comparisons), 45)
+        self.assertEqual(sum(map(len, comparisons)), 54)
+        self.assertEqual(sum(max(case["time_limit"] for case in wave) for wave in plan), 40620)
+        self.assertEqual({case["model"] for wave in comparisons for case in wave}, {"satellite", "production", "furnished_room"})
+
+    def test_warmup_repeats_validate_and_zero_seconds_disables_all_warmups(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            benchmark.parser().parse_args(["model.json", "--warmup-repeats", "0"])
+        args = benchmark.parser().parse_args(["model.json", "--workers", "a", "b", "--warmup-seconds", "0"])
+        self.assertFalse(any(case["warmup"] for wave in benchmark.make_plan(args, [{"name": "test"}]) for case in wave))
+
+    def test_warmup_report_compares_matched_repeats_without_inventing_missing_targets(self):
+        initial = record("single")
+        initial.update(case_number=1, warmup_repeat=1, seed=1, threads=8, time_limit=30,
+                       wall_elapsed_seconds=33, reported_active_seconds=30, first_running_observed_seconds=1,
+                       first_feasible_observed_seconds=5, objective=100, upper_bound=400,
+                       targets=[100, 200], target_observed_seconds={"100": 5})
+        repeat = dict(initial, case_number=3, warmup_repeat=2, wall_elapsed_seconds=32,
+                      first_feasible_observed_seconds=4, first_running_observed_seconds=0.5, objective=200,
+                      target_observed_seconds={"100": 4, "200": 20})
+        for run in (initial, repeat):
+            benchmark.finish_record(run)
+        measurements = benchmark.warmup_comparisons([repeat, initial])[0]
+        self.assertTrue(measurements["initial_available"])
+        self.assertEqual([run["repeat"] for run in measurements["runs"]], [1, 2])
+        self.assertEqual(measurements["runs"][0]["non_active_wall_seconds"], 3)
+        self.assertEqual(measurements["runs"][1]["difference_from_initial"]["wall_elapsed_seconds"], -1)
+        self.assertEqual(measurements["runs"][0]["target_outcomes"]["200"], "censored")
+        self.assertNotIn("200", measurements["runs"][0]["target_observed_seconds"])
+
+    def test_wall_checkpoints_use_observations_and_only_carry_forward_proofs(self):
+        run = record("single")
+        run.update(time_limit=900, wall_elapsed_seconds=350, progress=[
+            {"observed_seconds": 10, "objective": 100, "upper_bound": 500},
+            {"observed_seconds": 100, "objective": 200, "upper_bound": 400}])
+        points = benchmark.wall_checkpoints(run)
+        self.assertEqual(points["60"]["objective"], 100)
+        self.assertEqual(points["300"]["objective"], 200)
+        self.assertFalse(points["600"]["observed"])
+        self.assertIsNone(points["600"]["objective"])
+        run.update(status="optimal", proof_observed_seconds=340, objective=400)
+        points = benchmark.wall_checkpoints(run)
+        self.assertEqual(points["300"]["objective"], 200)
+        self.assertTrue(points["600"]["proved"])
+        self.assertEqual(points["900"]["objective"], 400)
+        self.assertEqual(points["900"]["upper_bound"], 400)
+
+    def test_wall_checkpoint_pairs_report_differences_at_the_same_observed_time(self):
+        baseline = record("portfolio")
+        shared = record()
+        for run, score, bound in ((baseline, -38, -32), (shared, -36, -34)):
+            run.update(time_limit=600, wall_elapsed_seconds=610,
+                       progress=[{"observed_seconds": 30, "objective": score, "upper_bound": bound}])
+        pair = benchmark.comparisons([baseline, shared])[0]
+        self.assertEqual(set(pair["wall_checkpoints"]), {"60", "300", "600"})
+        self.assertEqual(pair["wall_checkpoints"]["300"]["objective_difference"], 2)
+        self.assertEqual(pair["wall_checkpoints"]["300"]["upper_bound_difference"], -2)
 
     def test_single_baselines_actually_overlap_and_keep_unique_records(self):
         args = benchmark.parser().parse_args(["model.json", "--workers", "a", "b"])
