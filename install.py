@@ -5,6 +5,7 @@ import argparse
 import codecs
 from collections import deque
 from contextlib import contextmanager
+from importlib import metadata
 import json
 import os
 from pathlib import Path
@@ -290,19 +291,52 @@ def ensure_python(root=ROOT, *, remote=False):
         run([sys.executable, "-m", "venv", venv], cwd=root)
     if not python.is_file():
         raise InstallError(f"{venv} is incomplete. Repair or remove that environment, then rerun.")
-    requirements = ["-r", root / "requirements.txt"]
-    imports = "import tkinter; import matplotlib"
-    if remote:
-        requirements += ["-r", root / "requirements-remote.txt"]
-        imports += "; from agent_messenger import AgentMessenger; from nats_transport import NatsTransport"
-    run([python, "-m", "pip", "install", "--disable-pip-version-check", *requirements], cwd=root)
+    run([python, "-m", "pip", "install", "--disable-pip-version-check",
+         "-r", root / "requirements.txt"], cwd=root)
     # Import works without a display; an actual window needs a desktop session.
-    run([python, "-c", imports], cwd=root)
+    run([python, "-c", "import tkinter; import matplotlib"], cwd=root)
+    if remote:
+        ensure_remote_python(root, python)
     env = os.environ.copy()
     env["PATH"] = str(venv / "bin") + os.pathsep + env.get("PATH", "")
     # The test suite renders figures without requiring a desktop session.
     env["MPLBACKEND"] = "Agg"
     return python, env
+
+
+def installed_remote_pins_match(root=ROOT):
+    """Run in the target interpreter; compare both VCS pins with pip's PEP 610 receipts."""
+    requirements = (root / "requirements-remote.txt").read_text().splitlines()
+    for name in ("agent-messenger", "nats-transport-wrapper"):
+        pin = next((line.rsplit("@", 1)[-1] for line in requirements
+                    if re.match(rf"^{name}\s*@\s*git\+", line, re.I)), None)
+        if not pin or not re.fullmatch(r"[0-9a-f]{40}", pin):
+            return False
+        try:
+            package = metadata.distribution(name)
+            receipt = json.loads(package.read_text("direct_url.json") or "{}")
+        except (metadata.PackageNotFoundError, ValueError):
+            return False
+        if receipt.get("vcs_info", {}).get("commit_id") != pin:
+            return False
+        requirements = package.requires or []
+    return True
+
+
+def ensure_remote_python(root, python):
+    # pip can retain an older Git commit when the distribution version is
+    # unchanged. Only refresh the small remote stack, never native or GUI deps.
+    query = "from install import installed_remote_pins_match; print(installed_remote_pins_match())"
+    current = run([python, "-c", query], cwd=root, capture=True).strip() == "True"
+    options = [] if current else ["--force-reinstall"]
+    run([python, "-m", "pip", "install", "--disable-pip-version-check", *options,
+         "-r", root / "requirements-remote.txt"], cwd=root)
+    verify = ("from install import installed_remote_pins_match; "
+              "from agent_messenger import AgentMessenger; from nats_transport import NatsTransport; "
+              "NatsTransport.is_connected; NatsTransport.is_closed; "
+              "raise SystemExit(0 if installed_remote_pins_match() else "
+              "'Installed remote Git revisions differ from the required pins.')")
+    run([python, "-c", verify], cwd=root)
 
 
 def install_remote_dependencies(root):
@@ -312,10 +346,7 @@ def install_remote_dependencies(root):
             or not native.is_file() or not os.access(native, os.X_OK)):
         raise InstallError("--remote-only requires an installed ORCAS project. "
                            "For a fresh installation, run ./install.py --remote.")
-    run([python, "-m", "pip", "install", "--disable-pip-version-check",
-         "-r", root / "requirements-remote.txt"], cwd=root)
-    run([python, "-c", "from agent_messenger import AgentMessenger; "
-         "from nats_transport import NatsTransport"], cwd=root)
+    ensure_remote_python(root, python)
 
 
 def read_cache(path):

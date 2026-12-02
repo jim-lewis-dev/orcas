@@ -110,14 +110,17 @@ def decode(text):
     return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
 
 
-def messaging():
+def messaging(*, worker=False):
     global NETWORK_ERRORS
     try:
         from agent_messenger import AgentMessenger, AgentMessengerError, RequestTimeout
         from nats_transport import NatsTransport, NatsTransportError
     except ImportError as error:
-        raise RemoteError("Install remote dependencies first: "
-                          ".venv/bin/python -m pip install -r requirements-remote.txt") from error
+        raise RemoteError("Remote dependencies are missing. Run ./install.py --remote-only "
+                          "from the ORCAS checkout.") from error
+    if worker and not all(hasattr(NatsTransport, name) for name in ("is_connected", "is_closed")):
+        raise RemoteError("The installed NATS transport lacks the connection state needed by this worker. "
+                          "Run ./install.py --remote-only from the ORCAS checkout.")
     NETWORK_ERRORS = (OSError, TimeoutError, AgentMessengerError, NatsTransportError)
 
     class BoundedTransport(NatsTransport):
@@ -166,7 +169,7 @@ def check_worker_available(args, request_timeout_error):
 
 @contextlib.contextmanager
 def connection(args, on_event=None):
-    AgentMessenger, Transport, errors, request_timeout_error = messaging()
+    AgentMessenger, Transport, errors, request_timeout_error = messaging(worker=args.command == "worker")
     owner = None
     phase = "connect"
     # Keep the local identity lock until Messenger and its transport have closed.

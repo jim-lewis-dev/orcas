@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import install
 import native_fixes
@@ -285,14 +285,38 @@ class InstallTests(unittest.TestCase):
         with patch.object(install, "run") as run:
             actual_python, _env = install.ensure_python(self.root, remote=True)
         self.assertEqual(actual_python, python)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 5)
         self.assertTrue(all(call.args[0][0] == python for call in run.call_args_list))
-        self.assertEqual(run.call_args_list[0].args[0][-4:],
-                         ["-r", self.root / "requirements.txt", "-r", self.root / "requirements-remote.txt"])
+        self.assertEqual(run.call_args_list[0].args[0][-2:], ["-r", self.root / "requirements.txt"])
+        self.assertNotIn("--force-reinstall", run.call_args_list[0].args[0])
+        self.assertIn("--force-reinstall", run.call_args_list[3].args[0])
+        self.assertEqual(run.call_args_list[3].args[0][-2:], ["-r", self.root / "requirements-remote.txt"])
         self.assertIn("from agent_messenger import AgentMessenger", run.call_args_list[-1].args[0][2])
         self.assertIn("from nats_transport import NatsTransport", run.call_args_list[-1].args[0][2])
         self.assertEqual(python.read_text(), "existing interpreter")
         self.assertEqual((venv / "pyvenv.cfg").read_text(), "existing environment")
+
+    def test_remote_revision_checks_both_same_version_vcs_distributions(self):
+        messenger_pin, transport_pin = "1" * 40, "2" * 40
+        requirements = self.root / "requirements-remote.txt"
+        requirements.write_text("agent-messenger @ git+https://example.org/m.git@" + messenger_pin)
+        messenger, transport = Mock(), Mock()
+        messenger.requires = ["nats-transport-wrapper@git+https://example.org/t.git@" + transport_pin]
+        messenger.read_text.return_value = json.dumps({"vcs_info": {"commit_id": messenger_pin}})
+        with patch.object(install.metadata, "distribution", side_effect=lambda name:
+                          {"agent-messenger": messenger, "nats-transport-wrapper": transport}[name]):
+            for received, expected in ((None, False), ("f" * 40, False), (transport_pin, True)):
+                with self.subTest(received=received):
+                    transport.read_text.return_value = json.dumps({"vcs_info": {"commit_id": received}})
+                    self.assertEqual(install.installed_remote_pins_match(self.root), expected)
+            messenger.read_text.return_value = json.dumps({"vcs_info": {"commit_id": "0" * 40}})
+            self.assertFalse(install.installed_remote_pins_match(self.root))
+
+    def test_matching_remote_pins_do_not_force_a_reinstallation(self):
+        with patch.object(install, "run", return_value="True\n") as run:
+            install.ensure_remote_python(self.root, Path("python"))
+        self.assertNotIn("--force-reinstall", run.call_args_list[1].args[0])
+        self.assertIn("NatsTransport.is_connected", run.call_args_list[-1].args[0][2])
 
     def test_source_preflight_requires_remote_files_before_installation(self):
         actual_is_file = Path.is_file
@@ -334,7 +358,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(install.main(args), 0)
             self.assertEqual(install.main(["--remote-only", "--install-command"]), 0)
             build.assert_not_called()
-            self.assertEqual(run.call_count, 4)
+            self.assertEqual(run.call_count, 6)
             installs = [call.args[0] for call in run.call_args_list
                         if call.args[0][1:4] == ["-m", "pip", "install"]]
             self.assertEqual(len(installs), 2)

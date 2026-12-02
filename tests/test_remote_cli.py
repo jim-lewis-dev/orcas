@@ -1226,7 +1226,7 @@ class RemoteClientTests(unittest.TestCase):
         with patch.dict(sys.modules, {"agent_messenger": None}), \
                 contextlib.redirect_stderr(self.stderr):
             self.assertEqual(remote.main(["list"]), 1)
-        self.assertIn("requirements-remote.txt", self.stderr.getvalue())
+        self.assertIn("./install.py --remote-only", self.stderr.getvalue())
         self.assertNotIn("Traceback", self.stderr.getvalue())
 
     def test_removed_commands_and_switches_are_rejected_before_connecting(self):
