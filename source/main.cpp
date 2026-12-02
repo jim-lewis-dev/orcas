@@ -599,6 +599,10 @@ static bool parse_backend(const std::string &s, SolverBackend &out) {
 #include "cooperative_task.hpp"
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--cooperative-capabilities") {
+        std::cout << "orcas-cooperative-trials-1\n";
+        return 0;
+    }
     const auto job_started = Clock::now();
     SolverInterrupt interrupt;
     if (!interrupt.installed()) {
@@ -788,19 +792,23 @@ int main(int argc, char** argv) {
             continue;
         }
 
-		if (a == "--seed" || a.rfind("--seed=", 0) == 0) {
-			if (a == "--seed" && i + 1 >= argc) {
-				std::cerr << "Error: --seed requires a value\n";
-				return 2;
-			}
-			try {
-				opts.random_seed = nonnegative_integer(a == "--seed" ? argv[++i] : a.substr(7));
-			} catch (...) {
-				std::cerr << "Error: invalid --seed value\n";
-				return 2;
-			}
-			continue;
-		}
+        if (a == "--seed" || a.rfind("--seed=", 0) == 0 ||
+            a == "--presolve-seed" || a.rfind("--presolve-seed=", 0) == 0) {
+            const auto flag = a.substr(0, a.find('='));
+            if (a == flag && i + 1 >= argc) {
+                std::cerr << "Error: " << flag << " requires a value\n";
+                return 2;
+            }
+            try {
+                const int value = nonnegative_integer(a == flag ? argv[++i] : a.substr(flag.size() + 1));
+                if (flag == "--seed") opts.random_seed = value;
+                else opts.common_presolve_seed = value;
+            } catch (...) {
+                std::cerr << "Error: invalid " << flag << " value\n";
+                return 2;
+            }
+            continue;
+        }
 
 		if (a == "--log-search") {
 			opts.log_search_progress = true;
@@ -841,6 +849,10 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 
+    if (opts.common_presolve_seed && opts.backend != SolverBackend::CP_SAT) {
+        std::cerr << "Error: --presolve-seed requires CP-SAT\n";
+        return 2;
+    }
     if (!progress_path.empty() && (stop_path.empty() || opts.backend != SolverBackend::CP_SAT)) {
         std::cerr << "Error: --progress-file requires --stop-file and CP-SAT\n";
         return 2;

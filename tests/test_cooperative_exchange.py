@@ -91,6 +91,108 @@ class CooperativeExchangeTests(unittest.TestCase):
         with self.assertRaisesRegex(_RequestError, "payload"):
             self.exchange(1, objective=1, values=[0] * 1000)
 
+    def test_candidate_coordinates_do_not_outlive_their_original_assignment(self):
+        self.exchange(1, objective=-10, values=[1], presolved_id="layout-A", presolved_values=[2])
+        self.exchange(2, upper_bound=0)
+        self.assertEqual(self.inbox()["presolved_values"], [2])
+        self.exchange(3, objective=-8, values=[3])
+        self.assertNotIn("presolved_values", self.inbox())
+        self.assertNotIn("presolved_id", self.inbox())
+        self.exchange(4, objective=-8, values=[3], presolved_id="layout-C", presolved_values=[5])
+        self.assertEqual(self.inbox()["presolved_values"], [5])
+        self.exchange(5, objective=-8, values=[99], presolved_id="layout-D", presolved_values=[9])
+        self.assertEqual(self.inbox()["presolved_id"], "layout-C")
+        for fields in ({"presolved_id": "A"}, {"presolved_values": [1]},
+                       {"presolved_id": "A", "presolved_values": [True]}):
+            with self.subTest(fields=fields), self.assertRaisesRegex(_RequestError, "presolved"):
+                self.exchange(6, objective=-5, values=[4], **fields)
+
+    def test_channels_enforced_at_participant(self):
+        self.job.cooperative_task.update(strategy="cutoff")
+        self.exchange(1, objective=5, values=[1])
+        with self.assertRaisesRegex(_RequestError, "Proof-bound"):
+            self.exchange(2, upper_bound=15)
+        self.job.cooperative_task.update(strategy="shared", accept_candidate=False)
+        with self.assertRaisesRegex(_RequestError, "Candidate"):
+            self.exchange(2, objective=6, values=[1])
+        self.exchange(2, upper_bound=15)
+
+    def test_facts_survive_coalescing_and_respect_channels(self):
+        identity = "original-v1-1234567890abcdef"
+        def facts(bounds=None, clauses=None):
+            return {"identity": identity, "bounds": bounds or [], "clauses": clauses or []}
+        with self.assertRaisesRegex(_RequestError, "disabled"):
+            self.exchange(1, facts=facts([[0, 0, 9]]))
+        self.job.cooperative_task.update(share_variable_bounds=True, share_clauses=True)
+        self.exchange(1, facts=facts([[0, 0, 9]], [[0, -2]]))
+        self.exchange(2, facts=facts([[0, 2, 8], [3, -1, 1]], [[0, -2], [3, -5]]))
+        self.exchange(3, upper_bound=7)
+        self.assertEqual(self.inbox()["facts"], facts([[0, 2, 8], [3, -1, 1]], [[0, -2], [3, -5]]))
+        for invalid in (facts([[0, 2, 1]]), facts([[False, 1, 2]]), facts(clauses=[[1]]),
+                        facts([[i, 0, 1] for i in range(257)])):
+            with self.subTest(invalid=invalid), self.assertRaises(_RequestError):
+                self.exchange(4, facts=invalid)
+
+    def test_conditional_suggestions_remain_separate_after_coalescing(self):
+        packet = {"identity": "original-v1-1234567890abcdef", "bounds": [], "clauses": [],
+                  "suggestions": [[1, 6, 9]]}
+        with self.assertRaisesRegex(_RequestError, "disabled"):
+            self.exchange(1, facts=packet)
+        self.job.cooperative_task["share_variable_bounds"] = True
+        self.exchange(1, facts=packet)
+        self.exchange(2, facts={**packet, "bounds": [[1, 0, 12]], "suggestions": [[1, 7, 10]]})
+        merged = self.inbox()["facts"]
+        self.assertEqual(merged["bounds"], [[1, 0, 12]])
+        self.assertEqual(merged["suggestions"], [[1, 7, 9]])
+        with self.assertRaises(_RequestError):
+            self.exchange(3, facts={**packet, "suggestions": None})
+
+    def test_suggestion_capacity_keeps_last_new_signals_and_preserves_proved_facts(self):
+        original = [[n, 0, 5] for n in range(256)]
+        self.job.cooperative_task["share_variable_bounds"] = True
+        packet = {"identity": "original-v1-1234567890abcdef", "bounds": original,
+                  "clauses": [], "suggestions": original}
+        self.exchange(1, facts=packet)
+        self.exchange(2, facts={**packet, "suggestions": [[0, 2, 5], [1, 0, 5], [256, 0, 4]]})
+        stored = self.inbox()["facts"]
+        self.assertEqual(stored["bounds"], original)
+        self.assertEqual(stored["suggestions"], original[2:] + [[0, 2, 5], [256, 0, 4]])
+
+    def test_presolve_seed_is_independent_from_participant_search_seed(self):
+        task = {"version": 1, "task_id": "child", "strategy": "portfolio", "bounds": [],
+                "settings": {"backend": "cp_sat", "seed": 142}, "presolve_seed": 9}
+        validated = _cooperative_task(task, None)
+        self.assertEqual((validated["settings"]["seed"], validated["presolve_seed"]), (142, 9))
+        for seed in (-1, 1 << 31, True, None, "9"):
+            with self.subTest(seed=seed), self.assertRaisesRegex(_RequestError, "presolve_seed"):
+                _cooperative_task({**task, "presolve_seed": seed}, None)
+
+    def test_only_restricted_region_tasks_export_a_trail(self):
+        task = {"version": 1, "task_id": "child", "strategy": "region", "bounds": [[1, 3, 3]],
+                "cutoff": 5, "settings": {"backend": "cp_sat"}, "export_trail": True}
+        self.assertTrue(_cooperative_task(task, None)["export_trail"])
+        with self.assertRaisesRegex(_RequestError, "Only region"):
+            _cooperative_task({**task, "strategy": "shared"}, None)
+        result = {"version": 1, "task_id": "child", "status": "unknown", "trail_bounds": [[1, 3, 3]]}
+        with self.assertRaisesRegex(ValueError, "Unexpected trail"):
+            self.worker._check_cooperative_output(self.job, result)
+        self.job.cooperative_task = task
+        self.assertEqual(self.worker._check_cooperative_output(self.job, result), result)
+
+    def test_per_peer_receipts_preserve_signed_scores_across_attempts(self):
+        from cooperative_worker import CooperativeWorker
+        peer = {"previous_sharing": {"candidate_receipts": [[2, "inserted_native"]],
+                                     "imported_solutions": 1, "last_candidate_score": 2},
+                "sharing": {"candidate_receipts": [[-10, "already_known"]], "imported_solutions": 3,
+                            "last_candidate_score": -10, "last_candidate_action": "already_known"}}
+        supervisor = CooperativeWorker.__new__(CooperativeWorker)
+        result = supervisor._peer_sharing(peer)
+        self.assertEqual(result["imported_solutions"], 4)
+        self.assertEqual(result["last_candidate_score"], -10)
+        self.assertEqual(result["candidate_receipts"], [[2, "inserted_native"], [-10, "already_known"]])
+        group = type("Group", (), {"ledger": None, "participants": {"worker": peer}})
+        self.assertNotIn("last_candidate_score", supervisor._sharing(group))
+
     def test_only_new_candidate_is_transmitted(self):
         self.job.cooperative_live = {"version": 1, "revision": 5, "candidate_revision": 3,
             "task_id": "child", "status": "feasible", "objective": 12, "upper_bound": 20,

@@ -35,7 +35,8 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 		return false;
 	};
 	if (opts.threads < 0 || !std::isfinite(opts.time_limit_seconds) || opts.time_limit_seconds < 0 ||
-		(opts.random_seed && *opts.random_seed < 0)) {
+		(opts.random_seed && *opts.random_seed < 0) ||
+        (opts.common_presolve_seed && *opts.common_presolve_seed < 0)) {
 		return fail(SolveStatus::Error, "Invalid solver option: values must be finite and nonnegative");
 	}
 	if (opts.stop_token.stop_requested()) {
@@ -180,7 +181,7 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 
     CpSolverResponse response;
     std::shared_ptr<orcas_cp_sat::ExchangeState> exchange;
-    if (opts.poll_shared) {
+    if (opts.poll_shared || opts.common_presolve_seed) {
         exchange = std::make_shared<orcas_cp_sat::ExchangeState>();
         exchange->options = &opts;
         exchange->maximize = model.maximize;
@@ -204,6 +205,10 @@ bool CPSatBackend::Solve(const NeutralModel &model,
                         // below the externally validated best schedule.
                         {
                             std::lock_guard lock(exchange->mutex);
+                            if (!exchange->pending_native_values.empty()) {
+                                candidate.presolved_values = std::move(exchange->pending_native_values);
+                                candidate.presolved_id = exchange->presolved_id;
+                            }
                             if (exchange->external_best && model.maximize)
                                 candidate.best_bound = std::max(*candidate.best_bound,
                                     exchange->external_best->objective_value);
@@ -315,6 +320,10 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	for (const auto &var : vars) {
 		sol.var_values.push_back(SolutionIntegerValue(response, var));
 	}
+    if (exchange && !exchange->pending_native_values.empty()) {
+        sol.presolved_values = std::move(exchange->pending_native_values);
+        sol.presolved_id = exchange->presolved_id;
+    }
 	sol.objective_value = response.objective_value();
 	if (!std::isfinite(sol.objective_value)) {
 		sol.var_values.clear();

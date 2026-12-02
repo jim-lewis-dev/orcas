@@ -91,6 +91,7 @@ TEST_GUIDANCE := $(OBJDIR)/tests/test_guidance
 TEST_JSON := $(OBJDIR)/tests/test_json
 TEST_UNIQUENESS := $(OBJDIR)/tests/test_uniqueness
 TEST_COOPERATIVE_LIVE := $(OBJDIR)/tests/test_cooperative_live
+TEST_COOPERATIVE_FACTS := $(OBJDIR)/tests/test_cooperative_facts
 TEST_CP_SAT_LIVE := $(OBJDIR)/tests/test_cp_sat_live
 SOLVER_OBJS := $(filter $(OBJDIR)/source/solver_%.o,$(OBJS)) $(OBJDIR)/source/cp_sat_live.o $(LIVE_SOLVER_OBJ)
 
@@ -110,11 +111,15 @@ $(LIVE_SOLVER_OBJ): $(OBJDIR)/generated/cp_sat_live_solver.cpp include/cp_sat_li
 	$(CXX) $(CXXFLAGS) -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-pedantic -c $< -o $@
 
 # Abseil's native containers must use the same Release layout as libortools.
-$(LIVE_SOLVER_OBJ) $(OBJDIR)/source/cp_sat_live.o $(OBJDIR)/source/solver_cp_sat.o $(TEST_CP_SAT_LIVE): CXXFLAGS += -DNDEBUG
+$(LIVE_SOLVER_OBJ) $(OBJDIR)/source/cp_sat_live.o $(OBJDIR)/source/solver_cp_sat.o $(TEST_CP_SAT_LIVE) $(TEST_COOPERATIVE_FACTS): CXXFLAGS += -DNDEBUG
 
 $(TEST_COOPERATIVE_LIVE): tests/test_cooperative_live.cpp third_party/json11/json11.cpp $(wildcard include/*.hpp)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_cooperative_live.cpp third_party/json11/json11.cpp -o $@
+
+$(TEST_COOPERATIVE_FACTS): tests/test_cooperative_facts.cpp include/cooperative_facts.hpp include/solver_api.hpp Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $< $(LDFLAGS) $(LIBS) -o $@
 
 $(TEST_CP_SAT_LIVE): tests/test_cp_sat_live.cpp $(SOLVER_OBJS) include/solver_api.hpp Makefile
 	@mkdir -p $(dir $@)
@@ -167,7 +172,7 @@ $(TEST_UNIQUENESS): tests/test_uniqueness.cpp $(SOLVER_OBJS) include/solver_api.
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) tests/test_uniqueness.cpp $(SOLVER_OBJS) $(LDFLAGS) $(LIBS) -o $@
 
-test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_SCIP) $(TEST_GUIDANCE) $(TEST_JSON) $(TEST_UNIQUENESS) $(TEST_COOPERATIVE_LIVE) $(TEST_CP_SAT_LIVE)
+test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_SCIP) $(TEST_GUIDANCE) $(TEST_JSON) $(TEST_UNIQUENESS) $(TEST_COOPERATIVE_LIVE) $(TEST_CP_SAT_LIVE) $(TEST_COOPERATIVE_FACTS)
 	$(TEST_VALIDATION)
 	$(TEST_SAVE)
 	$(TEST_SOLVERS)
@@ -177,6 +182,7 @@ test: all $(TEST_VALIDATION) $(TEST_SAVE) $(TEST_SOLVERS) $(TEST_SCIP) $(TEST_GU
 	$(TEST_UNIQUENESS)
 	$(TEST_COOPERATIVE_LIVE)
 	$(TEST_CP_SAT_LIVE)
+	$(TEST_COOPERATIVE_FACTS)
 	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
 
 # Compile .cpp -> .o

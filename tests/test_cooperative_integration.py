@@ -162,6 +162,15 @@ class CooperativeIntegrationTests(unittest.TestCase):
     def test_bounds_washer_optimum(self):
         self.solve_shared_washer("bounds")
 
+    def test_trial_strategies_preserve_the_known_washer_optimum(self):
+        from trial_modes import SCREEN_MODES
+
+        for mode in SCREEN_MODES:
+            if mode in {"portfolio", "solutions", "bounds"}:
+                continue  # Already exercised individually above.
+            with self.subTest(mode=mode):
+                self.solve_shared_washer(mode)
+
     def test_continuous_searches_report_live_exchange_and_control(self):
         from benchmarks.models import production
 

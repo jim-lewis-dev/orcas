@@ -179,13 +179,13 @@ def _priority(value):
 
 
 def _settings(value):
-    if not isinstance(value, dict) or set(value) - {"backend", "threads", "time_limit", "seed", "uniqueness"}:
+    if not isinstance(value, dict) or set(value) - {"backend", "threads", "time_limit", "seed", "presolve_seed", "uniqueness"}:
         raise _RequestError("invalid_request", "settings accepts backend, threads, time_limit, seed and uniqueness")
     backend = value.get("backend", "cp_sat")
     if not isinstance(backend, str) or backend not in BACKENDS:
         raise _RequestError("invalid_request", "Unknown solver backend")
     result = {"backend": backend, "time_limit": 0}
-    for name in ("threads", "time_limit", "seed"):
+    for name in ("threads", "time_limit", "seed", "presolve_seed"):
         if name in value:
             number = value[name]
             if type(number) is not int or not 0 <= number <= INT_MAX:
@@ -193,7 +193,7 @@ def _settings(value):
             result[name] = number
     if backend in {"cbc", "glpk"} and result.get("threads", 0) > 0:
         raise _RequestError("invalid_request", f"{backend} does not support a threads override")
-    if backend != "cp_sat" and "seed" in result:
+    if backend != "cp_sat" and ("seed" in result or "presolve_seed" in result):
         raise _RequestError("invalid_request", "Only cp_sat supports an explicit seed")
     if "uniqueness" in value:
         if type(value["uniqueness"]) is not bool:
@@ -215,9 +215,95 @@ def _filename(value):
     return value
 
 
+LIVE_TASK_STRATEGIES = frozenset({"shared", "portfolio", "cutoff", "region"})
+MAX_SHARED_FACTS = 256
+EXACT_JSON_INTEGER = 9007199254740991
+
+
+def _wire_int(value):
+    return type(value) is int and abs(value) <= EXACT_JSON_INTEGER
+
+
+def _wire_identity(value):
+    return isinstance(value, str) and 0 < len(value) <= 128 and all("!" <= ch <= "~" for ch in value)
+
+
+def _check_presolved(candidate):
+    values = candidate.get("presolved_values")
+    identity = candidate.get("presolved_id")
+    if values is None and identity is None:
+        return
+    if (candidate.get("objective") is None or not _wire_identity(identity)
+            or not isinstance(values, list) or not all(_wire_int(item) for item in values)):
+        raise ValueError("Invalid presolved assignment or identity")
+
+
+def _check_fact_bounds(bounds):
+    if not isinstance(bounds, list) or len(bounds) > MAX_SHARED_FACTS:
+        raise ValueError("Invalid number of shared variable bounds")
+    for row in bounds:
+        if (not isinstance(row, list) or len(row) != 3 or not all(_wire_int(v) for v in row)
+                or not 0 <= row[0] <= INT_MAX or row[1] > row[2]):
+            raise ValueError("Invalid shared variable bound")
+
+
+def _check_facts(facts, task):
+    if (not isinstance(facts, dict) or set(facts) - {"suggestions"} != {"identity", "bounds", "clauses"}
+            or not _wire_identity(facts["identity"])):
+        raise ValueError("Invalid shared fact identity or fields")
+    bounds, clauses = facts["bounds"], facts["clauses"]
+    suggestions = facts.get("suggestions", [])
+    _check_fact_bounds(bounds)
+    _check_fact_bounds(suggestions)
+    if not isinstance(clauses, list) or len(clauses) > MAX_SHARED_FACTS:
+        raise ValueError("Invalid number of shared clauses")
+    if (((bounds or suggestions) and not task.get("share_variable_bounds")) or (clauses and not task.get("share_clauses"))
+            or not (bounds or clauses or suggestions)):
+        raise ValueError("Shared facts use an empty or disabled channel")
+    for row in clauses:
+        if (not isinstance(row, list) or len(row) != 2 or
+                any(type(v) is not int or not -INT_MAX <= v <= INT_MAX for v in row)):
+            raise ValueError("Invalid shared clause literal")
+
+
+def _merge_facts(old, new):
+    # Repeated RPCs and the asynchronous native mailbox may coalesce before
+    # the solver polls. Keep a bounded union of facts in the same coordinates.
+    if not old or new["identity"] != old["identity"]:
+        return new
+    def merge_ranges(before, after, rotate=False):
+        bounds = {row[0]: row for row in before}
+        for index, lower, upper in after:
+            if index in bounds:
+                _, old_lower, old_upper = bounds[index]
+                lower, upper = max(old_lower, lower), min(old_upper, upper)
+                if lower <= upper and (lower, upper) != (old_lower, old_upper):
+                    if rotate:
+                        del bounds[index]
+                    bounds[index] = [index, lower, upper]
+            elif rotate or len(bounds) < MAX_SHARED_FACTS:
+                if len(bounds) == MAX_SHARED_FACTS:
+                    del bounds[next(iter(bounds))]
+                bounds[index] = [index, lower, upper]
+        return list(bounds.values())
+
+    clauses = dict.fromkeys(tuple(pair) for pair in old["clauses"])
+    for pair in new["clauses"]:
+        if len(clauses) == MAX_SHARED_FACTS:
+            break
+        clauses[tuple(pair)] = None
+    result = {"identity": new["identity"], "bounds": merge_ranges(old["bounds"], new["bounds"]),
+              "clauses": [list(p) for p in clauses]}
+    suggestions = merge_ranges(old.get("suggestions", []), new.get("suggestions", []), rotate=True)
+    if suggestions:
+        result["suggestions"] = suggestions
+    return result
+
+
 def _cooperative_task(value, max_payload):
     """Validate the private partition request before it enters the queue."""
-    allowed = {"version", "task_id", "bounds", "cutoff", "settings", "hint_values", "stop_file", "strategy"}
+    allowed = {"version", "task_id", "bounds", "cutoff", "settings", "hint_values", "stop_file", "strategy",
+               "presolve_seed", "share_variable_bounds", "share_clauses", "export_trail", "accept_candidate", "accept_upper_bound"}
     if (not isinstance(value, dict) or set(value) - allowed
             or type(value.get("version")) is not int or value["version"] != 1):
         raise _RequestError("invalid_request", "Invalid cooperative task version or fields")
@@ -237,10 +323,26 @@ def _cooperative_task(value, max_payload):
     if hint is not None and (not isinstance(hint, list) or any(type(item) is not int for item in hint)):
         raise _RequestError("invalid_request", "Cooperative hint must contain integers")
     settings = _settings(value.get("settings", {}))
+    if "presolve_seed" in settings:
+        # Single-worker trial baselines use an ordinary run setting. Cooperative
+        # tasks receive their common seed from their supervisor in the envelope.
+        raise _RequestError("invalid_request", "A participant presolve_seed belongs in its task envelope")
     strategy = value.get("strategy")
-    if strategy is not None and (not isinstance(strategy, str) or strategy not in {"shared", "portfolio"}):
+    if strategy is not None and (not isinstance(strategy, str) or strategy not in LIVE_TASK_STRATEGIES):
         raise _RequestError("invalid_request", "Unknown native cooperation strategy")
-    if strategy in {"shared", "portfolio"} and (bounds or cutoff is not None or settings["backend"] != "cp_sat"):
+    for field in ("share_variable_bounds", "share_clauses", "export_trail", "accept_candidate", "accept_upper_bound"):
+        if field in value and type(value[field]) is not bool:
+            raise _RequestError("invalid_request", f"{field} must be a boolean")
+    if "presolve_seed" in value and (strategy not in LIVE_TASK_STRATEGIES or
+            type(value["presolve_seed"]) is not int or not 0 <= value["presolve_seed"] <= INT_MAX):
+        raise _RequestError("invalid_request", "presolve_seed must be a nonnegative CP-SAT seed on a live task")
+    if value.get("export_trail") and strategy != "region":
+        raise _RequestError("invalid_request", "Only region tasks can export a trail")
+    if (value.get("share_variable_bounds") or value.get("share_clauses")) and strategy not in {"shared", "region"}:
+        raise _RequestError("invalid_request", "Fact exchange requires a shared or region task")
+    if strategy in LIVE_TASK_STRATEGIES and settings["backend"] != "cp_sat":
+        raise _RequestError("invalid_request", "Live cooperation requires CP-SAT")
+    if strategy in LIVE_TASK_STRATEGIES - {"region"} and (bounds or cutoff is not None):
         raise _RequestError("invalid_request", "Live cooperation requires the complete CP-SAT model")
     if settings.get("uniqueness"):
         raise _RequestError("invalid_request", "Cooperative tasks cannot run a local uniqueness check")
@@ -402,6 +504,8 @@ class SolveWorker:
             raise ValueError("max_jobs must be a positive integer")
         if max_payload is not None and (type(max_payload) is not int or max_payload < 1):
             raise ValueError("max_payload must be a positive integer")
+        self.trial_capabilities = None
+        self.trial_revision = None
         self.max_jobs = max_jobs
         self.max_payload = max_payload
         self.instance = uuid.uuid4().hex
@@ -491,7 +595,7 @@ class SolveWorker:
                 if not isinstance(op, str) or op not in {
                         "ping", "list", "submit", "status", "result", "stop", "cancel", "ack", "pause", "resume", "priority", "snapshot", "cooperate"}:
                     raise _RequestError("invalid_request", "Unknown operation")
-                fields = {"op"} if op == "ping" else {"op", "instance"}
+                fields = {"op", "trials"} if op == "ping" else {"op", "instance"}
                 if op == "submit":
                     fields |= {"job_id", "problem_json", "settings", "priority", "filename", "cooperative_task", "cooperative_parent"}
                 elif op == "ack":
@@ -507,6 +611,12 @@ class SolveWorker:
                 if set(request) - fields:
                     raise _RequestError("invalid_request", "Request contains unsupported fields")
                 if op == "ping":
+                    if not isinstance(request.get("trials", False), bool):
+                        raise _RequestError("invalid_request", "trials must be a boolean")
+                    capabilities = {}
+                    if request.get("trials"):
+                        modes = self.trial_capabilities() if self.trial_capabilities else ()
+                        capabilities.update(cooperative_modes=list(modes), trial_revision=self.trial_revision)
                     counts = {"running": 0, "queued": 0, "paused": 0, "held": 0}
                     for job in self._jobs.values():
                         if job.state in counts:
@@ -514,6 +624,7 @@ class SolveWorker:
                     return self._reply(active_job=self._active, retained_jobs=len(self._jobs),
                                        max_jobs=self.max_jobs, keep_best=True, snapshot=True,
                                        cooperative=True, cooperative_live=True,
+                                       **capabilities,
                                        hardware=_hardware(), job_counts=counts, backend_options=sorted(BACKENDS),
                                        observed_backend_versions=dict(self._observed_versions))
                 if request.get("instance") != self.instance:
@@ -849,7 +960,7 @@ class SolveWorker:
             job.original_identity = (identity.st_dev, identity.st_ino)
             argv = [str(self.executable), str(job.model), "--backend", job.settings["backend"],
                     "--time-limit", "0", "--stop-file", "stop"]
-            for key, flag in (("threads", "--threads"), ("seed", "--seed")):
+            for key, flag in (("threads", "--threads"), ("seed", "--seed"), ("presolve_seed", "--presolve-seed")):
                 if key in job.settings:
                     argv += [flag, str(job.settings[key])]
             if job.settings.get("uniqueness"):
@@ -865,7 +976,7 @@ class SolveWorker:
                                "progress_file": str(Path(job.folder.name) / "progress.json"),
                                "incumbent_file": str(Path(job.folder.name) / "incumbent.json"),
                                "live_file": str(Path(job.folder.name) / "cooperative_live.json")}
-                if job.cooperative_task.get("strategy") == "shared":
+                if job.cooperative_task.get("strategy") in {"shared", "cutoff", "region"}:
                     native_task["exchange_file"] = str(Path(job.folder.name) / "cooperative_exchange.json")
                     if job.cooperative_exchange is not None:
                         self._write_exchange(job, job.cooperative_exchange)
@@ -927,7 +1038,8 @@ class SolveWorker:
 
     def _check_cooperative_output(self, job, result, live=False):
         allowed = {"version", "task_id", "status", "objective", "upper_bound", "values", "problem_json", "message",
-                   "sharing", "revision", "candidate_revision", "improvement_monotonic"}
+                   "sharing", "revision", "candidate_revision", "improvement_monotonic",
+                   "presolved_id", "presolved_values", "facts", "trail_bounds"}
         if (not isinstance(result, dict) or set(result) - allowed
                 or type(result.get("version")) is not int or result["version"] != 1
                 or result.get("task_id") != job.cooperative_task["task_id"]
@@ -943,14 +1055,31 @@ class SolveWorker:
             raise ValueError("Cooperative result has an invalid upper bound")
         if values is not None and (not isinstance(values, list) or any(type(value) is not int for value in values)):
             raise ValueError("Cooperative result has invalid variable values")
+        _check_presolved(result)
+        if result.get("facts") is not None:
+            _check_facts(result["facts"], job.cooperative_task)
+        if "trail_bounds" in result:
+            if not job.cooperative_task.get("export_trail"):
+                raise ValueError("Unexpected trail for a task without trail exchange")
+            _check_fact_bounds(result["trail_bounds"])
         if result.get("message") is not None and not isinstance(result["message"], str):
             raise ValueError("Cooperative result has an invalid message")
         sharing = result.get("sharing", {})
-        if (not isinstance(sharing, dict) or any(
-                not isinstance(key, str) or
-                ((not isinstance(value, str) or len(value) > 2000) if key == "last_rejection"
-                 else (type(value) is not int or value < 0)) for key, value in sharing.items())):
+        if not isinstance(sharing, dict):
             raise ValueError("Cooperative result has invalid sharing counters")
+        for key, value in sharing.items():
+            if key in {"last_rejection", "last_candidate_action"}:
+                valid = isinstance(value, str) and len(value) <= 2000
+            elif key == "candidate_receipts":
+                valid = isinstance(value, list) and len(value) <= 64 and all(
+                    isinstance(row, list) and len(row) == 2 and _wire_int(row[0])
+                    and isinstance(row[1], str) and 0 < len(row[1]) <= 128 for row in value)
+            elif key == "last_candidate_score":
+                valid = value is None or _wire_int(value)
+            else:
+                valid = isinstance(key, str) and type(value) is int and value >= 0
+            if not valid:
+                raise ValueError("Cooperative result has invalid sharing counters")
         if live:
             if type(result.get("revision")) is not int or result["revision"] < 1:
                 raise ValueError("Cooperative live result has an invalid revision")
@@ -992,22 +1121,34 @@ class SolveWorker:
 
     def _cooperate(self, job, request):
         """Exchange monotone global discoveries without restarting a native solve."""
-        if job.cooperative_task is None or job.cooperative_task.get("strategy") not in {"shared", "portfolio"}:
-            raise _RequestError("invalid_request", "Live cooperation requires a full-model cooperative task")
+        if job.cooperative_task is None or job.cooperative_task.get("strategy") not in LIVE_TASK_STRATEGIES:
+            raise _RequestError("invalid_request", "Live exchange requires a continuous CP-SAT participant")
         after = request.get("after", 0)
         if type(after) is not int or after < 0:
             raise _RequestError("invalid_request", "after must be a nonnegative revision")
         try:
             if "exchange" in request:
-                if job.cooperative_task["strategy"] != "shared":
+                if job.cooperative_task["strategy"] == "portfolio":
                     raise ValueError("Portfolio control runs do not import discoveries")
                 delta = request["exchange"]
                 if (not isinstance(delta, dict)
-                        or set(delta) - {"version", "revision", "objective", "upper_bound", "values"}
+                        or set(delta) - {"version", "revision", "objective", "upper_bound", "values",
+                                         "presolved_id", "presolved_values", "facts"}
                         or type(delta.get("version")) is not int or delta["version"] != 1
                         or type(delta.get("revision")) is not int or delta["revision"] < 1):
                     raise ValueError("Invalid cooperative exchange identity or fields")
                 objective, values, upper = delta.get("objective"), delta.get("values"), delta.get("upper_bound")
+                task = job.cooperative_task
+                _check_presolved(delta)
+                facts = delta.get("facts")
+                if facts is not None:
+                    _check_facts(facts, task)
+                if objective is not None and not task.get("accept_candidate", True):
+                    raise ValueError("Candidate imports are disabled for this task")
+                if upper is not None and (not task.get("accept_upper_bound", True) or task["strategy"] == "cutoff"):
+                    raise ValueError("Proof-bound imports are disabled for this task")
+                if upper is None and objective is None and facts is None:
+                    raise ValueError("Exchange contains no useful discovery")
                 if objective is not None and (type(objective) is not int or abs(objective) > 9007199254740991):
                     raise ValueError("Exchange objective must be an exact integer")
                 if ((objective is None) != (values is None)
@@ -1021,8 +1162,18 @@ class SolveWorker:
                 if delta["revision"] > previous["revision"]:
                     merged = dict(previous)
                     merged["revision"] = delta["revision"]
-                    if objective is not None and (merged["objective"] is None or objective > merged["objective"]):
+                    upgrade = (objective is not None and objective == merged["objective"] and
+                               values == merged["values"] and delta.get("presolved_id") and
+                               not merged.get("presolved_id"))
+                    if objective is not None and (merged["objective"] is None or objective > merged["objective"] or upgrade):
                         merged.update(objective=objective, values=values)
+                        for key in ("presolved_id", "presolved_values"):
+                            if delta.get(key) is None:
+                                merged.pop(key, None)
+                            else:
+                                merged[key] = delta[key]
+                    if facts is not None:
+                        merged["facts"] = _merge_facts(previous.get("facts"), facts)
                     if upper is not None and (merged["upper_bound"] is None or upper < merged["upper_bound"]):
                         merged["upper_bound"] = upper
                     if (merged["objective"] is not None and merged["upper_bound"] is not None
@@ -1058,6 +1209,8 @@ class SolveWorker:
                     live["seconds_since_improvement_wall"] = max(0.0, now - changed)
                 if live["status"] != "optimal" and live.get("candidate_revision", live["revision"]) <= after:
                     live.update(objective=None, values=None, problem_json=None)
+                    live.pop("presolved_id", None)
+                    live.pop("presolved_values", None)
                     if live["status"] == "feasible":
                         live["status"] = "unknown"
                 reply["cooperative_live"] = live

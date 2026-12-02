@@ -307,13 +307,15 @@ class RemoteClientTests(unittest.TestCase):
 
     def test_priority_submission_preserves_settings_and_reports_queued_acceptance(self):
         code, messenger = self.run_client(
-            ["run", str(self.source), "-o", str(self.output), "--priority", "10", "--seed", "7"],
+            ["run", str(self.source), "-o", str(self.output), "--priority", "10", "--seed", "7",
+             "--presolve-seed", "3"],
             lambda request: self.reply(request, state="queued" if request["op"] == "submit" else "succeeded",
                                        text=self.solved() if request["op"] == "result" else None))
         self.assertEqual(code, 0, self.stderr.getvalue())
         submitted = messenger.requests[1]
         self.assertEqual(submitted["priority"], 10)
-        self.assertEqual(submitted["settings"], {"backend": "cp_sat", "time_limit": 0, "seed": 7})
+        self.assertEqual(submitted["settings"], {"backend": "cp_sat", "time_limit": 0, "seed": 7,
+                                                  "presolve_seed": 3})
         self.assertIn("Accepted by", self.stdout.getvalue())
         self.assertIn("State: queued", self.stdout.getvalue())
 

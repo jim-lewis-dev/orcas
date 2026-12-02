@@ -31,6 +31,136 @@ def record(mode="shared", worker="a", status=None, proof=None):
 
 
 class CooperativeBenchmarkTests(unittest.TestCase):
+    def staged(self, stage, *extra):
+        flags = ["--stage", stage, "--workers", "a", "b", *extra]
+        args = benchmark.parser().parse_args(flags)
+        benchmark.trials.configure(args, set(flags))
+        return args
+
+    def test_screen_plans_12_isolated_policies_and_matched_solo_commands(self):
+        args = self.staged("screen")
+        specs = [{"name": s} for s in ("one", "two", "three")]
+        waves = benchmark.make_plan(args, specs)
+        cap = sum(max(c["time_limit"] for c in wave) for wave in waves)
+        self.assertEqual(cap, 3 * 13 * 300 + 4 * 30)
+        measured = [case for wave in waves for case in wave if not case["warmup"]]
+        self.assertEqual(len(measured), 3 * (2 + 12))
+        for spec in specs:
+            cases = [c for c in measured if c["model"] == spec["name"]]
+            self.assertCountEqual([c["mode"] for c in cases], ["single", "single", *benchmark.SCREEN_MODES])
+            solos = {c["worker"]: c for c in cases if c["mode"] == "single"}
+            self.assertEqual(solos["a"]["requested_seed"], 1)
+            self.assertEqual(solos["b"]["requested_seed"], 104730)
+            self.assertTrue(all(c["qualification"] for c in solos.values()))
+        self.assertEqual(waves, benchmark.make_plan(args, specs))
+
+    def test_solo_and_cooperative_commands_request_same_presolve_and_peer_search_seeds(self):
+        args = self.staged("screen")
+        args.presolve_seed = 2
+        solo = benchmark.command(args, "m.json", "single", "b", 104731, "out.json")
+        self.assertEqual(solo[solo.index("--presolve-seed")+1], "2")
+        self.assertEqual(solo[solo.index("--seed")+1], "104731")
+        shared = benchmark.command(args, "m.json", "domains", "a", 2, "out.json")
+        self.assertNotIn("--presolve-seed", shared)
+        self.assertEqual(shared[shared.index("--seed")+1], "2")
+
+    def test_qualification_detects_uninformative_pairs_but_keeps_partial_evidence(self):
+        records = [dict(qualification=True, model="one", seed=1, objective=None) for _ in range(2)]
+        self.assertIn("neither solo", benchmark.trials.qualification_results(records)[0])
+        records[0]["objective"] = 1
+        self.assertEqual(benchmark.trials.qualification_results(records), [])
+        for row in records:
+            row["too_fast_for_performance"] = True
+        self.assertIn("under five", benchmark.trials.qualification_results(records)[0])
+
+    def test_confirmation_budget_repeats_and_no_unmatched_seeds(self):
+        args = self.staged("confirm", "--candidate", "domains")
+        specs = [{"name": s} for s in ("four", "five", "six")]
+        waves = benchmark.make_plan(args, specs)
+        measured = [c for wave in waves for c in wave if not c["warmup"]]
+        blocks = {(c["model"], c["seed"], c["repeat"]) for c in measured}
+        self.assertEqual(len(blocks), 12)
+        for block in blocks:
+            members = [c["mode"] for c in measured if (c["model"], c["seed"], c["repeat"]) == block]
+            self.assertCountEqual(members, ["portfolio", "domains", "single", "single"])
+        self.assertEqual(sum(max(c["time_limit"] for c in w) for w in waves), 9 * 3600 + 120)
+        pairs = []
+        for repeat in (1, 2):
+            for mode in ("portfolio", "domains"):
+                row = record(mode, status="optimal", proof=150)
+                row.update(stage="confirm", repeat=repeat, time_limit=900, reported_active_seconds=150,
+                           worker_seeds={"a": 1, "b": 104730}, objective=400)
+                pairs.append(row)
+        self.assertEqual(len(benchmark.comparisons(pairs)), 2)
+        pairs[-1]["worker_seeds"] = {"a": 1, "b": 1}
+        self.assertFalse(benchmark.comparisons(pairs)[1]["valid_pair"])
+
+    def test_screen_gate_rejects_worker_missing_requested_capability(self):
+        import remote
+        args = self.staged("screen")
+        with patch.object(remote, "connection", return_value=contextlib.nullcontext((object(), None))), \
+             patch.object(remote, "request", side_effect=[{"cooperative_modes": ["domains"]}, {"cooperative_modes": []}]), \
+             patch("remote_config.resolve_remote", return_value=("nats://test", "a")):
+            with self.assertRaisesRegex(ValueError, "b lacks trial modes: domains"):
+                benchmark.trials.check_workers(args, ["domains"])
+
+    def test_fresh_trial_waits_for_unrelated_work_without_blocking_receipted_resume(self):
+        import remote
+        args = self.staged("screen")
+        hello = {"cooperative_modes": ["portfolio"], "job_counts": {"queued": 1}}
+        with patch.object(remote, "connection", return_value=contextlib.nullcontext((object(), None))), \
+             patch.object(remote, "request", return_value=hello), \
+             patch("remote_config.resolve_remote", return_value=("nats://test", "a")):
+            with self.assertRaisesRegex(ValueError, "already has runnable work"):
+                benchmark.trials.check_workers(args, ["portfolio"], require_idle=True)
+            self.assertEqual(len(benchmark.trials.check_workers(args, ["portfolio"], require_idle=False)), 2)
+
+    def test_screen_gate_detects_client_worker_revision_mismatch(self):
+        import remote
+        args = self.staged("screen")
+        with patch.object(remote, "connection", return_value=contextlib.nullcontext((object(), None))), \
+             patch.object(remote, "request", return_value={"cooperative_modes": ["portfolio"], "trial_revision": "worker-rev"}), \
+             patch("remote_config.resolve_remote", return_value=("nats://test", "a")):
+            with self.assertRaisesRegex(ValueError, "reports revision worker-rev"):
+                benchmark.trials.check_workers(args, ["portfolio"], "client-rev")
+
+    def test_isolated_domain_channel_rejects_cross_channel_clause(self):
+        row = record("domains")
+        counters = {**dict.fromkeys(benchmark.TRIAL_IMPORT_KEYS, 0), "imported_clauses": 1,
+                    "rejected": 0, "rejected_envelopes": 0}
+        row.update(stage="screen", metadata={"cooperative": {"sharing": counters,
+                   "participants": {"a": {"sharing": counters}, "b": {"sharing": counters}}}})
+        benchmark.finish_record(row)
+        self.assertTrue(row["sharing_telemetry_available"])
+        self.assertIn("selected sharing mode", row["validation_error"])
+
+    def test_worker_receipt_must_match_requested_solver_seed(self):
+        row = record("single", worker="b", status="feasible")
+        row.update(stage="screen", terminal_state="succeeded", requested_seed=104730, time_limit=300, threads=8,
+                   requested_settings={"seed": 1, "backend": "cp_sat", "threads": 8, "time_limit": 300})
+        benchmark.finish_record(row)
+        self.assertIn("receipt", row["validation_error"])
+
+    def test_best_of_solos_uses_faster_host_and_requires_both_valid_proofs(self):
+        cases = [record("single", "a", status="optimal", proof=40),
+                 record("single", "b", status="optimal", proof=70), record(status="optimal", proof=20)]
+        for run in cases:
+            run["objective"] = 50
+        matched = benchmark.fastest_solo_proofs(benchmark.comparisons(cases), 2)
+        self.assertEqual((matched[0]["fastest_solo"], matched[0]["observed_proof_ratio"]), ("a", 2))
+        cases[1]["status"] = "feasible"
+        self.assertIsNone(benchmark.fastest_solo_proofs(benchmark.comparisons(cases), 2)[0]["observed_proof_ratio"])
+
+    def test_capped_proof_metric_includes_full_budget_without_a_schedule(self):
+        baseline = record("portfolio", status="unknown")
+        shared = record("bounds", status="optimal", proof=200.5)
+        baseline.update(time_limit=300, time_limit_reached=True)
+        shared.update(time_limit=300, reported_active_seconds=200.0, objective=400)
+        pair = benchmark.comparisons([baseline, shared])[0]
+        self.assertIsNone(pair["observed_proof_speedup"])
+        self.assertEqual(pair["fixed_budget"]["capped_proof_active_seconds_saved"], 100)
+        self.assertEqual(benchmark.repeated_comparisons([pair])[0]["mean_capped_proof_active_seconds_saved"], 100)
+
     def test_timeout_does_not_become_a_speedup(self):
         single = record("single", status="feasible")
         shared = record(status="optimal", proof=90)
@@ -51,6 +181,40 @@ class CooperativeBenchmarkTests(unittest.TestCase):
         self.assertFalse(pair["native_imports_observed"])
         self.assertEqual(pair["observed_proof_speedup"], 1.5)
         self.assertEqual(benchmark.repeated_comparisons([pair])[0]["zero_import_pairs"], 1)
+
+    def test_screen_skips_only_failed_qualification_case_and_saves_reason(self):
+        args = self.staged("screen", "--modes", "portfolio", "domains", "--warmup-seconds", "0")
+        specs = [{"name": "empty"}, {"name": "informative"}]
+        plan = benchmark.make_plan(args, specs)
+        self.assertTrue(all(c["qualification"] for wave in plan[:2] for c in wave))
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            inputs = []
+            for spec in specs:
+                name = spec["name"]
+                path = folder / f"{name}.input.json"
+                path.write_bytes(b"{}")
+                inputs.append({**spec, "prepared_model": str(path), "sha256": benchmark.hashlib.sha256(b"{}").hexdigest()})
+            report = {"models": inputs, "plan": plan, "cases": [], "warmups": [], "configuration": {"stage": "screen"}}
+            calls = []
+            def complete(_args, wave, _specs, _folder, saved):
+                calls.extend(wave)
+                records = []
+                for c in wave:
+                    row = record(mode=c["mode"], worker=c["worker"], status="feasible")
+                    row.update(c, case_number=c["number"], objective=5 if c["model"] == "informative" else None,
+                               completed=True)
+                    records.append(row)
+                    benchmark.put_record(saved, row)
+                return records, False
+            with patch.object(benchmark.trials, "check_workers", return_value={}), \
+                 patch.object(benchmark, "execute_wave", side_effect=complete), \
+                 patch.object(benchmark, "write_summary"), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(benchmark.run_plan(args, report, folder), 0)
+        self.assertCountEqual([c["mode"] for c in calls if c["model"] == "empty"], ["single", "single"])
+        self.assertCountEqual([c["mode"] for c in calls if c["model"] == "informative"],
+                              ["single","single","portfolio","domains"])
+        self.assertEqual({v["mode"] for v in report["skipped_cases"].values()}, {"portfolio", "domains"})
 
     def test_target_comparison_retains_all_censoring_patterns(self):
         baseline = record("portfolio", status="feasible")

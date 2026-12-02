@@ -1,0 +1,52 @@
+{
+  "screen": [
+    {
+      "name": "production",
+      "family": "optional orders and deadlines",
+      "hypothesis": "Can exchanging schedules improve profitable order selection under shared capacities?",
+      "generator": "production",
+      "targets": [1000, 1200, 1300]
+    },
+    {
+      "name": "psplib_j3013_1",
+      "family": "PSPLIB cumulative project scheduling",
+      "hypothesis": "Do certified bounds or work division improve makespan proofs with four scarce renewable resources?",
+      "generator": "published_schedule",
+      "targets": [-63, -60, -58],
+      "optimum": -58
+    },
+    {
+      "name": "ta01_compact",
+      "family": "Taillard-derived unary machine job shop",
+      "hypothesis": "Can workers share useful machine-order implications for ten jobs following different machine sequences?",
+      "generator": "published_schedule",
+      "targets": [-82, -75, -69],
+      "optimum": -69
+    }
+  ],
+  "confirm": [
+    {
+      "name": "production_shift",
+      "family": "optional orders and deadlines",
+      "hypothesis": "Does the selected policy transfer to a different staffing level, order mix and stage durations?",
+      "generator": "published_schedule",
+      "targets": [850, 1000, 1150]
+    },
+    {
+      "name": "psplib_j3013_5",
+      "family": "PSPLIB cumulative project scheduling",
+      "hypothesis": "Does the selected policy generalize to a different published project?",
+      "generator": "published_schedule",
+      "targets": [-77, -71, -67],
+      "optimum": -67
+    },
+    {
+      "name": "ta02_compact",
+      "family": "Taillard-derived unary machine job shop",
+      "hypothesis": "Does the policy generalize to another machine ordering and duration matrix?",
+      "generator": "published_schedule",
+      "targets": [-82, -73, -66],
+      "optimum": -66
+    }
+  ]
+}

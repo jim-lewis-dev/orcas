@@ -19,7 +19,8 @@ import threading
 import time
 import uuid
 
-from cooperative_search import CONTINUOUS_STRATEGIES
+from cooperative_search import CONTINUOUS_STRATEGIES, LIVE_STRATEGIES, REGIONAL_STRATEGIES
+from cooperative_regions import RegionTrialLedger
 from remote_worker import (TERMINAL, COPY_RETENTION_SECONDS, _RequestError,
                            _filename, _priority, _settings, _checked_output,
                            parse_problem_json)
@@ -134,7 +135,12 @@ class CooperativeWorker:
     def _peer_sharing(self, peer):
         totals = dict(peer.get("previous_sharing", {}))
         for key, value in peer.get("sharing", {}).items():
-            if type(value) is int and value >= 0:
+            if key == "candidate_receipts":
+                totals[key] = (totals.get(key, []) + value)[-64:]
+            elif key == "last_candidate_score":
+                if type(value) is int:
+                    totals[key] = value
+            elif type(value) is int and value >= 0:
                 totals[key] = totals.get(key, 0) + value
             elif isinstance(value, str) and value:
                 totals[key] = value
@@ -181,6 +187,7 @@ class CooperativeWorker:
         health["attempts_total"] += 1
         health["attempts"].append({
             "job_id": child, "task_id": task["task_id"], "instance": session,
+            "seed": task.get("settings", {}).get("seed"), "presolve_seed": task.get("presolve_seed"),
             "started_elapsed_seconds": round(max(0.0, time.monotonic() - group.submitted), 3),
         })
         # Long reference partition runs can create many tasks. Counters retain
@@ -214,7 +221,7 @@ class CooperativeWorker:
         totals["exchange_updates"] = sum(peer.get("exchange_updates", 0) for peer in group.participants.values())
         for peer in group.participants.values():
             for key, value in self._peer_sharing(peer).items():
-                if type(value) is int and value >= 0:
+                if key != "last_candidate_score" and type(value) is int and value >= 0:
                     totals[key] = totals.get(key, 0) + value
         return totals
 
@@ -379,10 +386,10 @@ class CooperativeWorker:
                 or len(set(workers)) != len(workers)):
             raise _RequestError("invalid_request", "Cooperative work requires 2-32 distinct worker names")
         strategy = request.get("cooperative_strategy", "shared")
-        if not isinstance(strategy, str) or strategy not in CONTINUOUS_STRATEGIES | {"partition", "neighborhood"}:
+        if not isinstance(strategy, str) or strategy not in LIVE_STRATEGIES | {"partition", "neighborhood"}:
             raise _RequestError("invalid_request", "Unknown cooperative strategy")
         settings = _settings(request.get("settings", {}))
-        if strategy in CONTINUOUS_STRATEGIES and settings["backend"] != "cp_sat":
+        if strategy in LIVE_STRATEGIES and settings["backend"] != "cp_sat":
             raise _RequestError("invalid_request", "Live cooperative search currently requires cp_sat")
         if settings.get("uniqueness"):
             raise _RequestError("invalid_request", "Cooperative uniqueness is not implemented; run uniqueness on the final result separately")
@@ -459,6 +466,8 @@ class CooperativeWorker:
                 group.plan_process = None
                 group.ledger = (FullModelLedger(plan, group.workers, strategy=group.strategy)
                                 if group.strategy in CONTINUOUS_STRATEGIES else
+                                RegionTrialLedger(plan, group.workers, strategy=group.strategy)
+                                if group.strategy in REGIONAL_STRATEGIES else
                                 Ledger(plan, initial_partitions=max(2, len(group.workers) * 2), strategy=group.strategy))
                 group.participants = {name: {"state": "queued"} for name in group.workers}
             threads = [threading.Thread(target=self._participant, args=(group, name),
@@ -519,7 +528,7 @@ class CooperativeWorker:
                     hello = self._peer(name, {"op": "ping"})
                     if hello.get("cooperative") is not True:
                         raise _PeerError({"error": "unsupported", "message": "Worker does not support cooperative tasks; update all workers"})
-                    if group.strategy in CONTINUOUS_STRATEGIES and hello.get("cooperative_live") is not True:
+                    if group.strategy in LIVE_STRATEGIES and hello.get("cooperative_live") is not True:
                         raise _PeerError({"error": "unsupported", "message": "Worker does not support live cooperative search; update all selected workers"})
                     session = hello["instance"]
                     with self._lock:
@@ -553,14 +562,16 @@ class CooperativeWorker:
                             group.participants[name]["state"] = "paused"
                             task = None
                         else:
-                            settings = {k: v for k, v in group.settings.items() if k != "uniqueness"}
-                            if group.strategy in CONTINUOUS_STRATEGIES:
+                            settings = {k: v for k, v in group.settings.items() if k not in {"uniqueness", "presolve_seed"}}
+                            if group.strategy in LIVE_STRATEGIES:
                                 settings["time_limit"] = 0
                                 settings["seed"] = (settings.get("seed", 0) + 104729 * group.workers.index(name)) % 2147483648
                             else:
                                 settings["time_limit"] = 60
                             task = group.ledger.claim(name, settings=settings)
                         if task is not None:
+                            if group.strategy in LIVE_STRATEGIES:
+                                task["presolve_seed"] = group.settings.get("presolve_seed", group.settings.get("seed", 0))
                             child = uuid.uuid4().hex
                             self._begin_attempt(group.participants[name], group, task, child, session)
                             group.participants[name].update(job_id=child, state="queued")
@@ -585,6 +596,9 @@ class CooperativeWorker:
                 with self._lock:
                     desired = "cancel" if group.cancelling or self._closed.is_set() else (
                         "stop" if group.stopping or group.ledger.finished else ("pause" if group.held else "resume"))
+                    if (desired == "resume" and group.strategy in REGIONAL_STRATEGIES and
+                            group.ledger.wants_handoff(task["task_id"], peer.get("child_active", 0))):
+                        desired = "stop"
                     wanted_priority = group.priority
                 if desired != command_state:
                     try:
@@ -604,9 +618,17 @@ class CooperativeWorker:
                         if error.code not in {"job_finished", "job_cancelling"}:
                             raise
                     priority = wanted_priority
-                if group.strategy in CONTINUOUS_STRATEGIES and desired not in {"cancel", "stop"}:
+                if group.strategy in LIVE_STRATEGIES and desired not in {"cancel", "stop"}:
                     with self._lock:
-                        exchange = group.ledger.exchange(peer.get("known_objective"), peer.get("known_bound"))
+                        exchange = peer.get("pending_exchange")
+                        if exchange is None:
+                            score = peer.get("known_objective")
+                            offered_score, offered_id = peer.get("offered_native", (None, None))
+                            layout = offered_id if offered_id and offered_score == score else peer.get("known_presolved_id")
+                            exchange = group.ledger.exchange(score, peer.get("known_bound"),
+                                                             task_id=task["task_id"], presolved_id=layout)
+                            if exchange is not None:
+                                peer["pending_exchange"] = exchange
                         operation = {"op": "cooperate", "instance": session, "job_id": child,
                                      "after": peer.get("live_revision", 0)}
                         if exchange is not None:
@@ -614,8 +636,10 @@ class CooperativeWorker:
                     reply = self._peer(name, operation)
                     with self._lock:
                         if exchange is not None:
+                            peer.pop("pending_exchange", None)
                             if exchange["objective"] is not None:
                                 peer["known_objective"] = exchange["objective"]
+                                peer["offered_native"] = (exchange["objective"], exchange.get("presolved_id"))
                             if exchange["upper_bound"] is not None:
                                 peer["known_bound"] = exchange["upper_bound"]
                             peer["exchange_updates"] = peer.get("exchange_updates", 0) + 1
@@ -633,12 +657,16 @@ class CooperativeWorker:
                             peer[key] = reply["job"][key]
                     group.active = max(group.active, max((p.get("total_active", 0.0) for p in group.participants.values()), default=0.0))
                     live = reply.get("cooperative_live")
-                    if live is not None and group.strategy in CONTINUOUS_STRATEGIES:
+                    if live is not None and group.strategy in LIVE_STRATEGIES:
                         group.ledger.update(task["task_id"], live)
                         peer["live_revision"] = live["revision"]
                         if live.get("objective") is not None:
                             previous = peer.get("known_objective")
-                            peer["known_objective"] = live["objective"] if previous is None else max(previous, live["objective"])
+                            if previous is None or live["objective"] > previous:
+                                peer["known_objective"] = live["objective"]
+                                peer["known_presolved_id"] = live.get("presolved_id")
+                            elif live["objective"] == previous and live.get("presolved_id") is not None:
+                                peer["known_presolved_id"] = live["presolved_id"]
                         if live.get("upper_bound") is not None:
                             previous = peer.get("known_bound")
                             peer["known_bound"] = live["upper_bound"] if previous is None else min(previous, live["upper_bound"])

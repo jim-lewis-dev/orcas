@@ -22,10 +22,20 @@ import time
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from benchmarks import trials
+from trial_modes import MODE_DESCRIPTIONS, SCREEN_MODES
+
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 IMPORT_KEYS = ("imported_solutions", "imported_bounds", "imported_cutoffs")
-SHARING_MODES = {"solutions", "bounds", "shared"}
+SHARING_MODES = (set(SCREEN_MODES) - {"portfolio"}) | {"shared"}
+TRIAL_IMPORT_KEYS = IMPORT_KEYS + ("imported_variable_bounds", "imported_clauses")
+CHANNELS = {
+    "portfolio": set(), "cutoff": {"imported_cutoffs"},
+    "solutions": {"imported_solutions", "imported_cutoffs"}, "bounds": {"imported_bounds"},
+    "domains": {"imported_variable_bounds"}, "clauses": {"imported_clauses"}
+}
 HEALTH_COUNTERS = ("rpc_failures", "protocol_failures", "connection_interruptions",
                    "worker_instance_changes", "search_restarts", "lease_losses")
 
@@ -59,6 +69,10 @@ def worker_name(value):
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("model", nargs="?", type=pathlib.Path, help="problem JSON or Echo input; otherwise use --suite")
+    result.add_argument("--stage", choices=("qualify", "screen", "confirm"),
+                        help="qualify the inputs, screen coordination mechanisms, or confirm one on held-out inputs")
+    result.add_argument("--candidate", choices=[mode for mode in SCREEN_MODES if mode != "portfolio"],
+                        help="mechanism selected from screening for held-out confirmation")
     result.add_argument("--suite", action="store_true", help="use benchmarks/suite.json")
     result.add_argument("--cases", nargs="+", metavar="NAME", help="select named suite cases")
     result.add_argument("--workers", nargs="+", type=worker_name, metavar="NAME", help="at least two participating worker names, separated by spaces")
@@ -67,7 +81,7 @@ def parser():
     result.add_argument("--seeds", nargs="+", type=nonnegative, default=[1, 2, 3], help="space-separated seeds (default: 1 2 3)")
     result.add_argument("--time-limit", type=positive, default=900, help="active seconds per run (default: 900)")
     result.add_argument("--threads", type=positive, default=8, help="threads per computer, identical across cases (default: 8)")
-    result.add_argument("--modes", nargs="+", choices=("portfolio", "solutions", "bounds", "shared", "partition", "neighborhood"),
+    result.add_argument("--modes", nargs="+", choices=tuple(MODE_DESCRIPTIONS),
                         default=["portfolio", "solutions", "bounds", "shared"],
                         help="cooperative comparisons; singles always run (default: portfolio solutions bounds shared)")
     result.add_argument("--targets", nargs="+", type=int, help="utility targets for a single input model")
@@ -122,6 +136,8 @@ def command(args, model, mode, worker, seed, output):
               "--backend", "cp_sat", "--worker" if mode == "single" else "--supervisor", worker,
               "--seed", str(seed), "--time-limit", str(args.time_limit), "-o", str(output),
               "--report-file", str(report_path(output))]
+    if mode == "single" and getattr(args, "presolve_seed", None) is not None:
+        result.extend(["--presolve-seed", str(args.presolve_seed)])
     if mode != "single":
         result.extend(["--workers", *args.workers, "--cooperative-strategy", mode])
     if args.threads is not None:
@@ -175,11 +191,27 @@ class RunControl:
                 process.kill()
 
 
+def check_schedule(record, solution):
+    if not record.get("stage"):
+        return
+    if record["model"].startswith("psplib_") or record["model"] in {"ta01_compact", "ta02_compact"}:
+        from benchmarks.published_schedule import verify_result
+        try:
+            record["replayed_makespan"] = verify_result(
+                record["model"], solution["event_timeline"], solution["objective"])
+        except (KeyError, TypeError, ValueError) as error:
+            record["validation_error"] = f"Independent schedule replay failed: {error}"
+
+
 def run_case(args, spec, mode, worker, seed, folder, number, control=None, prefix=False, warmup=False, previous=None, plan_case=None):
     control = control or RunControl()
     stem = f"case_{number:03d}"
     output, log_path = folder / f"{stem}.result.json", folder / f"{stem}.log"
-    argv = command(args, spec["prepared_model"], mode, worker, seed, output)
+    requested_seed = (plan_case or {}).get("requested_seed", seed)
+    if getattr(args, "stage", None):
+        args = copy.copy(args)
+        args.presolve_seed = seed
+    argv = command(args, spec["prepared_model"], mode, worker, requested_seed, output)
     record = {
         "model": spec["name"],
         "model_sha256": spec["sha256"],
@@ -188,8 +220,8 @@ def run_case(args, spec, mode, worker, seed, folder, number, control=None, prefi
         "workers": [worker] if mode == "single" else args.workers,
         "worker_count": 1 if mode == "single" else len(args.workers),
         "seed": seed,
-        "worker_seeds": ({worker: seed} if mode == "single" else {
-            name: (seed + 104729 * index) % 2147483648 for index, name in enumerate(args.workers)
+        "worker_seeds": ({worker: requested_seed} if mode == "single" else {
+            name: trials.peer_seed(seed, index) for index, name in enumerate(args.workers)
         }),
         "time_limit": args.time_limit,
         "threads": args.threads,
@@ -229,10 +261,18 @@ def run_case(args, spec, mode, worker, seed, folder, number, control=None, prefi
         record["interrupted"] = False
     record.update(case_number=number, warmup=warmup, completed=False)
     if plan_case is not None:
-        record.update({key: plan_case[key] for key in ("warmup_repeat", "block", "wave_position") if key in plan_case})
+        record.update({key: plan_case[key] for key in (
+            "warmup_repeat", "block", "wave_position", "repeat", "requested_seed", "qualification"
+        ) if key in plan_case})
+    if getattr(args, "stage", None):
+        record["stage"] = args.stage
+        record["presolve_seed"] = seed
     state_path = folder / f"{stem}.state.json"
     atomic_json(state_path, record)
     control.emit(f"\nRun {number}: {spec['name']}, {mode}, seed {seed}, worker {worker}")
+    if record.get("stage"):
+        control.emit(f"Presolve seed {seed}. CP-SAT search seeds: "
+                     + ", ".join(f"{w}={v}" for w, v in record["worker_seeds"].items()))
     start = time.monotonic()
     previous_elapsed = record.get("wall_elapsed_seconds", 0.0) if previous is not None else 0.0
     with log_path.open("a" if previous is not None else "w", encoding="utf-8") as log:
@@ -268,6 +308,7 @@ def run_case(args, spec, mode, worker, seed, folder, number, control=None, prefi
                            "metadata": {key: solution.get(key) for key in ("backend", "solver_version", "settings", "timing_seconds", "cooperative")}})
             if solution.get("status") not in {"feasible", "optimal"}:
                 raise ValueError("Missing feasible or optimal result metadata")
+            check_schedule(record, solution)
         except (OSError, ValueError, TypeError, AttributeError) as error:
             record["result_read_error"] = str(error)
     read_terminal_report(record, folder)
@@ -314,13 +355,15 @@ def read_terminal_report(record, folder):
             record["status"] = job["outcome"]
         if job.get("stop_reason") == "time_limit":
             record["time_limit_reached"] = True
-        metadata = record.setdefault("metadata", {})
+        metadata = record.get("metadata") or {}
+        record["metadata"] = metadata
         if "backend" in job:
             metadata.setdefault("backend", job["backend"])
         if "settings" in job:
             record["requested_settings"] = job["settings"]
         if isinstance(job.get("cooperative"), dict):
-            cooperative = metadata.setdefault("cooperative", {})
+            cooperative = metadata.get("cooperative") or {}
+            metadata["cooperative"] = cooperative
             cooperative.update(job["cooperative"])
             if isinstance(job.get("participants"), dict):
                 cooperative["participants"] = job["participants"]
@@ -388,19 +431,20 @@ def finish_record(record):
         record["validation_error"] = "Reported upper bound is below the feasible objective"
     if bound is not None and expected is not None and bound < expected:
         record["validation_error"] = "Reported upper bound contradicts the supplied known optimum"
-    cooperative = record.get("metadata", {}).get("cooperative") or {}
+    cooperative = (record.get("metadata") or {}).get("cooperative") or {}
     sharing = cooperative.get("sharing") or {}
+    keys = TRIAL_IMPORT_KEYS if record.get("stage") else IMPORT_KEYS
     def count(values, key):
         value = values.get(key)
         return value if type(value) is int and value >= 0 else None
     def telemetry(values):
         values = values if isinstance(values, dict) else {}
-        result = {key: count(values, key) for key in IMPORT_KEYS}
+        result = {key: count(values, key) for key in keys}
         rejected = [count(values, key) for key in ("rejected", "rejected_envelopes")]
         result["rejected"] = sum(rejected) if all(value is not None for value in rejected) else None
         return result
     aggregate = telemetry(sharing)
-    record["native_imports"] = {key: aggregate[key] for key in IMPORT_KEYS}
+    record["native_imports"] = {key: aggregate[key] for key in keys}
     record["sharing_rejections"] = aggregate["rejected"]
     record["participant_imports"] = {
         name: telemetry(peer.get("sharing")) for name, peer in (cooperative.get("participants") or {}).items()
@@ -426,8 +470,52 @@ def finish_record(record):
     )
     forbidden = {"portfolio": IMPORT_KEYS, "solutions": ("imported_bounds",),
                  "bounds": ("imported_solutions", "imported_cutoffs")}.get(record["mode"], ())
+    if record.get("stage") and record["mode"] in CHANNELS:
+        forbidden = set(keys) - CHANNELS[record["mode"]]
     if any((record["native_imports"].get(key) or 0) > 0 for key in forbidden):
         record["validation_error"] = "Native imports contradict the selected sharing mode"
+    if record.get("stage") and record.get("terminal_state") in {"succeeded", "failed"}:
+        expected_settings = {"threads": record["threads"], "seed": record["requested_seed"],
+                             "time_limit": record["time_limit"], "backend": "cp_sat"}
+        if record["mode"] == "single" and "presolve_seed" in record:
+            expected_settings["presolve_seed"] = record["presolve_seed"]
+        requested = record.get("requested_settings") or {}
+        applied = (record.get("metadata") or {}).get("settings") or {}
+        if record["mode"] == "single" and any(applied.get(k) is not None and applied[k] != v for k, v in
+                (("threads", record["threads"]), ("random_seed", record["requested_seed"]),
+                 ("presolve_seed", record.get("presolve_seed")))):
+            record["validation_error"] = "Native solver settings disagree with the staged single-host trial"
+        if any(requested.get(k) != v for k, v in expected_settings.items()):
+            record["validation_error"] = "Worker receipt disagrees with requested trial settings"
+        if record["mode"] != "single" and "presolve_seed" in record:
+            for name, expected_seed in record["worker_seeds"].items():
+                health = record["participant_health"].get(name, {})
+                attempts = health.get("attempts", [])
+                if any(a.get("seed") != expected_seed or a.get("presolve_seed") != record["presolve_seed"]
+                       for a in attempts):
+                    record["validation_error"] = f"Worker {name} reported different search or presolve seeds"
+                if health.get("attempts_total", 0) and not attempts:
+                    record["validation_error"] = f"Worker {name} has no recorded settings for its attempts"
+        observed_strategy = cooperative.get("strategy")
+        if record["mode"] != "single" and observed_strategy != record["mode"]:
+            record["validation_error"] = f"Worker reported strategy {observed_strategy!r} for trial {record['mode']}"
+    if record.get("stage") and record["mode"] != "single":
+        record["assignment_receipts"] = {
+            name: peer["sharing"]["candidate_receipts"] for name, peer in (cooperative.get("participants") or {}).items()
+            if isinstance(peer, dict) and isinstance(peer.get("sharing"), dict)
+            and isinstance(peer["sharing"].get("candidate_receipts"), list)
+        }
+        record["mechanism_counts"] = {
+            key: sharing.get(key, cooperative.get(key)) for key in (
+                "fact_candidates", "fact_certified", "fact_suggestions", "imported_conditional_bounds",
+                "conditional_probes", "conditional_proofs", "suggestions_already_known",
+                "mismatched_facts", "pool_selections",
+                "work_steals", "region_leases", "released_leases", "external_region_cutoffs", "region_cutoff_restarts",
+                "native_trail_bounds_applied", "native_trail_bounds_cross_worker",
+                "linear_trail_bounds_applied", "linear_trail_bounds_cross_worker",
+                "scouts_started", "probes_started", "probes_refuted", "probes_solved",
+                "probes_feasible", "probes_inconclusive")
+        }
     record["worker_active_seconds"] = (record["reported_active_seconds"] if record["mode"] == "single"
                                        else cooperative.get("worker_active_seconds"))
     record["too_fast_for_performance"] = (not record["proof_censored"]
@@ -439,9 +527,11 @@ def prepare_model(spec, folder, use_hint):
     """Freeze identical inputs for every comparison; never alter their sources."""
     source = pathlib.Path(spec["path"]).expanduser().resolve() if "path" in spec else None
     if spec.get("generator") == "production":
-        sys.path.insert(0, str(ROOT))
         from benchmarks.models import production
         document, _witness = production()
+    elif spec.get("generator") == "published_schedule":
+        from benchmarks.published_schedule import benchmark_model
+        document = benchmark_model(spec["name"])
     elif spec.get("generator"):
         raise ValueError("Unknown benchmark generator")
     elif source is None or not source.is_file():
@@ -465,6 +555,8 @@ def prepare_model(spec, folder, use_hint):
 
 
 def selected_specs(args):
+    if getattr(args, "stage", None):
+        return trials.specifications(ROOT, args)
     if args.suite:
         specs = json.loads((ROOT / "benchmarks/suite.json").read_text(encoding="utf-8"))["cases"]
         if args.cases:
@@ -554,19 +646,41 @@ def wall_checkpoints(item):
     return result
 
 
+def capped_proof_seconds(item):
+    """Restricted active time. A censored full-budget run contributes its limit."""
+    limit = item.get("time_limit")
+    if not limit or not budget_complete(item):
+        return None
+    if item.get("status") in {"optimal", "infeasible"}:
+        active = item.get("reported_active_seconds")
+        return min(limit, active) if active is not None else None
+    return limit
+
+
 def comparisons(records):
     """Never turn a timeout or an objective ratio into a proof-time speedup."""
     groups = {}
     for item in records:
-        key = (item["model"], item["seed"], item.get("model_sha256"), item.get("threads"), item.get("time_limit"))
+        key = (item["model"], item["seed"], item.get("model_sha256"), item.get("threads"),
+               item.get("time_limit"), item.get("repeat", 1))
         groups.setdefault(key, []).append(item)
     pairs = []
-    for (model, seed, model_hash, threads, limit), items in groups.items():
-        for shared in (item for item in items if item["mode"] in SHARING_MODES):
-            for baseline in sorted((item for item in items if item["mode"] in {"single", "portfolio"}),
+    for (model, seed, model_hash, threads, limit, repeat), items in groups.items():
+        for shared in (item for item in items if item["mode"] in SHARING_MODES
+                       or item.get("stage") and item["mode"] == "portfolio"):
+            controls = {"single", "portfolio"} - {shared["mode"]}
+            if shared.get("stage"):
+                controls.update(trials.CONTRASTS.get(shared["mode"], {}))
+            for baseline in sorted((item for item in items if item["mode"] in controls),
                                    key=lambda item: item["mode"] != "portfolio"):
                 times = (baseline.get("proof_observed_seconds"), shared.get("proof_observed_seconds"))
                 issue = performance_issue(baseline) or performance_issue(shared)
+                if shared.get("stage"):
+                    peer_seeds = shared.get("worker_seeds", {})
+                    baseline_seeds = baseline.get("worker_seeds", {})
+                    if (baseline.get("presolve_seed") != shared.get("presolve_seed") or not baseline_seeds
+                            or any(peer_seeds.get(w) != v for w, v in baseline_seeds.items())):
+                        issue = "participant seeds differ between paired arms"
                 baseline_proved = baseline.get("status") in {"optimal", "infeasible"}
                 shared_proved = shared.get("status") in {"optimal", "infeasible"}
                 matching_proofs = (baseline_proved and shared_proved
@@ -599,6 +713,9 @@ def comparisons(records):
                           "incumbents": hit_pair(before is not None, after is not None),
                           "objective_difference": after - before if fixed_budget_valid and before is not None and after is not None else None,
                           "upper_bound_difference": after_bound - before_bound if fixed_budget_valid and before_bound is not None and after_bound is not None else None}
+                capped = (capped_proof_seconds(baseline), capped_proof_seconds(shared))
+                budget["capped_proof_active_seconds_saved"] = (
+                    capped[0] - capped[1] if fixed_budget_valid and None not in capped else None)
                 checkpoint_pairs = {}
                 baseline_points, shared_points = wall_checkpoints(baseline), wall_checkpoints(shared)
                 for point in baseline_points.keys() & shared_points.keys():
@@ -607,11 +724,12 @@ def comparisons(records):
                     checkpoint_pairs[point] = {"available": usable, "baseline": first, "shared": second,
                         **{field + "_difference": second[field] - first[field] if usable and first[field] is not None and second[field] is not None else None
                            for field in ("objective", "upper_bound")}}
-                pairs.append({"model": model, "seed": seed, "mode": shared["mode"],
+                pairs.append({"model": model, "seed": seed, "repeat": repeat, "mode": shared["mode"],
                               "model_sha256": model_hash, "threads": threads, "time_limit": limit,
                               "baseline": baseline["mode"],
-                              "interpretation": ("effect of sharing at equal worker resources" if baseline["mode"] == "portfolio"
-                                                 else "additional-computer comparison; not an isolated sharing effect"),
+                              "interpretation": trials.CONTRASTS.get(shared["mode"], {}).get(baseline["mode"],
+                                  "effect of coordination at equal worker resources" if baseline["mode"] == "portfolio"
+                                  else "additional-computer comparison"),
                               "worker": baseline["worker"], "valid_pair": issue is None,
                               "paired_proofs_complete": issue is None and matching_proofs,
                               "proof_outcome": hit_pair(baseline_proved, shared_proved),
@@ -638,7 +756,11 @@ def repeated_comparisons(pairs):
         ratios = [sample["observed_proof_speedup"] for sample in samples if sample["observed_proof_speedup"] is not None]
         targets = sorted({target for sample in samples for target in sample["observed_target_speedups"]}, key=float)
         budget_samples = [sample["fixed_budget"] for sample in valid_samples if sample["fixed_budget"]["available"]]
+        capped = [s["capped_proof_active_seconds_saved"] for s in budget_samples
+                  if s.get("capped_proof_active_seconds_saved") is not None]
         result.append({**dict(zip(("model", "model_sha256", "threads", "time_limit", "mode", "baseline", "worker"), key)),
+                       "capped_proof_pairs": len(capped),
+                       "mean_capped_proof_active_seconds_saved": statistics.mean(capped) if capped else None,
                        "seeds": [sample["seed"] for sample in samples], "pairs": len(samples),
                        "valid_pairs": len(valid_samples), "excluded_pairs": len(samples) - len(valid_samples),
                        "proof_outcomes": {outcome: sum(sample["proof_outcome"] == outcome for sample in valid_samples) for outcome in outcomes},
@@ -667,6 +789,25 @@ def repeated_comparisons(pairs):
                                sample["observed_target_speedups"][target] for sample in samples
                                if sample["observed_target_speedups"].get(target) is not None]) >= 2 else None
                        } for target in targets}})
+    return result
+
+
+def fastest_solo_proofs(pairs, worker_count):
+    """A conservative, same-block comparison when both solo proof times exist."""
+    blocks = {}
+    for p in pairs:
+        if p["baseline"] == "single":
+            key = (p["model"], p["seed"], p["repeat"], p["mode"])
+            blocks.setdefault(key, []).append(p)
+    result = []
+    for (model, seed, repeat, mode), samples in blocks.items():
+        if len({p["worker"] for p in samples}) != worker_count:
+            continue
+        complete = all(p["observed_proof_speedup"] is not None for p in samples)
+        fastest = min(samples, key=lambda p: p["baseline_proof_observed_seconds"]) if complete else None
+        result.append({"model": model, "seed": seed, "repeat": repeat, "mode": mode,
+                       "fastest_solo": fastest["worker"] if fastest else None,
+                       "observed_proof_ratio": fastest["observed_proof_speedup"] if fastest else None})
     return result
 
 
@@ -711,6 +852,8 @@ def write_summary(report, folder):
     report["comparisons"] = comparisons(report["cases"])
     report["repeated_comparisons"] = repeated_comparisons(report["comparisons"])
     report["warmup_comparisons"] = warmup_comparisons(report.get("warmups", []))
+    if report.get("configuration", {}).get("stage"):
+        report["fastest_solo_proofs"] = fastest_solo_proofs(report["comparisons"], 2)
     atomic_json(folder / "results.json", report)
     lines = ["ORCAS cooperative benchmark", "",
              "Observed times include polling and communication. Timeouts are censored, not completed proofs.",
@@ -719,6 +862,33 @@ def write_summary(report, folder):
              "Single-worker comparisons include extra computing resources. A few instances do not establish general speedup.",
              "Comparisons exclude invalid runs, outages and missing sharing/participant-health telemetry.",
              "Zero-import runs and censored outcomes remain in valid-pair counts; short runs retain outcomes but no precise timing ratio.", ""]
+    if report.get("configuration", {}).get("stage"):
+        lines[3:4] = ["Modes used in this stage:"] + [
+            f"  {mode}: {MODE_DESCRIPTIONS[mode]}" for mode in report.get("modes", [])]
+    if report.get("configuration", {}).get("stage"):
+        selected = [row for row in report["repeated_comparisons"] if row["baseline"] == "portfolio"]
+        if selected:
+            lines += ["", "Two-host policy versus independent two-host portfolio.",
+                      "Score W/T/L is the number of better/equal/worse final scores when both found a schedule.",
+                      "Proof seconds saved is the mean active-time difference capped at the common budget.",
+                      "Proof counts include timeouts. A single screening block is exploratory.", ""]
+            compact = [["MODEL", "POLICY", "VALID", "PROOFS policy/control", "SCORE W/T/L", "PROOF SEC SAVED"]]
+            for row in selected:
+                outcomes = row["proof_outcomes"]
+                quality = row["fixed_budget"]["objective_comparison"]
+                delta = row["mean_capped_proof_active_seconds_saved"]
+                compact.append([row["model"], row["mode"], f"{row['valid_pairs']}/{row['pairs']}",
+                                f"{outcomes['both'] + outcomes['shared_only']}/{outcomes['both'] + outcomes['baseline_only']}",
+                                f"{quality['shared_better']}/{quality['equal']}/{quality['baseline_better']}",
+                                "-" if delta is None else f"{delta:+.1f}"])
+            widths = [max(len(r[i]) for r in compact) for i in range(len(compact[0]))]
+            lines.extend("  ".join(v.ljust(width) for v, width in zip(r, widths)).rstrip() for r in compact)
+            lines += ["", "All runs", ""]
+        for measured in report.get("fastest_solo_proofs", []):
+            if measured["observed_proof_ratio"] is not None:
+                lines.append(f"{measured['model']} seed {measured['seed']} repeat {measured['repeat']}: "
+                             f"{measured['mode']} {measured['observed_proof_ratio']:.2f}x vs faster solo "
+                             f"({measured['fastest_solo']}) on completed proofs in this block.")
     rows = [["MODEL", "MODE", "WORKER", "SEED", "STATUS", "BEST", "UPPER", "FIRST", "PROOF", "ACTIVE", "INTERRUPTS"]]
     for item in report["cases"]:
         best = "-" if item["objective"] is None else f"{item['objective']:g}"
@@ -741,6 +911,24 @@ def write_summary(report, folder):
             values = [str(counters[key]) if counters.get(key) is not None else "-"
                       for key in ("imported_solutions", "imported_cutoffs", "imported_bounds", "rejected")]
             lines.append(f"{item['model']} {item['mode']} seed {item['seed']} {name}: " + " / ".join(values))
+    if report.get("configuration", {}).get("stage"):
+        lines += ["", "Mechanism counters. A missing count is unavailable."]
+        for item in report["cases"]:
+            seeds = ", ".join(f"{w}={v}" for w, v in item["worker_seeds"].items())
+            counters = {**item.get("native_imports", {}), **item.get("mechanism_counts", {})}
+            data = " ".join(f"{k}={v}" for k, v in counters.items() if v is not None)
+            lines.append(f"Case {item['case_number']:03d} {item['mode']} repeat {item['repeat']}, seeds {seeds}. {data}")
+            if item["mode"] in {"cutoff", "solutions", "bounds", "domains", "clauses"}:
+                channel = {"cutoff": "imported_cutoffs", "solutions": "imported_solutions",
+                           "bounds": "imported_bounds", "domains": "imported_variable_bounds",
+                           "clauses": "imported_clauses"}[item["mode"]]
+                if counters.get(channel) == 0:
+                    lines.append(f"  {channel}=0 on {item['model']}. This run measures the enabled policy. "
+                                 "It provides no timing evidence for using an imported item.")
+            for name, receipts in item.get("assignment_receipts", {}).items():
+                if receipts:
+                    lines.append(f"  {name} recent assignment receipts: " + ", ".join(
+                        f"{score} {action}" for score, action in receipts))
     lines += ["", "Target times are client-observed wall seconds; a dash is not a completed target."]
     for item in report["cases"]:
         targets = [f"{target}: " + (f"{item['target_observed_seconds'][str(target)]:.2f}s"
@@ -789,6 +977,9 @@ def write_summary(report, folder):
         bounds = budget["upper_bound_comparison"]
         lines.append(f"  End-budget bounds shared-tighter/equal/baseline-tighter: "
                      f"{bounds['shared_tighter']}/{bounds['equal']}/{bounds['baseline_tighter']}")
+        if report.get("configuration", {}).get("stage") and item["mean_capped_proof_active_seconds_saved"] is not None:
+            lines.append(f"  Mean capped proof seconds saved: {item['mean_capped_proof_active_seconds_saved']:+.1f} "
+                         f"over {item['capped_proof_pairs']} pairs. Full-budget timeouts contribute the budget.")
         for target, results in item["target_pairs"].items():
             hits = results["outcomes"]
             lines.append(f"  Target {target} ({results['valid_pairs']} pairs): both/shared-only/baseline-only/neither "
@@ -836,6 +1027,10 @@ def write_summary(report, folder):
         for item, reason in exclusions:
             if reason:
                 lines.append(f"{item['model']} {item['mode']} {item['worker']} seed {item['seed']}: {reason}")
+    if report.get("skipped_cases"):
+        lines += ["", "Screen arms skipped after the solo qualification:"]
+        for number, skipped in report["skipped_cases"].items():
+            lines.append(f"  {number} {skipped['model']} {skipped['mode']} — {skipped['reason']}")
     temporary = folder / "summary.txt.tmp"
     temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
     temporary.replace(folder / "summary.txt")
@@ -866,6 +1061,8 @@ def reanalyze(folder):
 
 
 def make_plan(args, specifications):
+    if getattr(args, "stage", None):
+        return trials.plan(args, specifications)
     plan = []
     number = 0
     def add_wave(spec, jobs, seed, limit, warmup=False, **metadata):
@@ -926,6 +1123,7 @@ def restore_records(report, folder):
                                   returncode=0 if job.get("state") == "succeeded" else 1)
                     if output.exists():
                         solution = json.loads(output.read_text(encoding="utf-8"))["solution"]
+                        check_schedule(record, solution)
                         record.update(status=solution["status"], objective=solution["objective"],
                                       upper_bound=solution.get("best_bound"), result=output.name)
                     finish_record(record)
@@ -1010,22 +1208,46 @@ def run_plan(args, report, folder):
     warmups = sum(case["warmup"] for wave in plan for case in wave)
     print(f"Results: {folder}\n{total - warmups} comparison runs and {warmups} measured warmup runs in {len(plan)} waves.")
     print(f"Maximum active wall budget: {budget / 3600:.2f} hours plus queuing, startup and communication.")
+    if getattr(args, "stage", None):
+        print(f"Stage {args.stage}. Each host requests {args.threads} CP-SAT threads. "
+              f"Maximum total host time {budget * 2 / 3600:.2f} host-hours across both computers.")
+        print("A wave is one simultaneous batch. The next batch waits until both computers finish.")
     print("Single-worker baselines run together on separate computers. Each cooperative run has its own wave.")
     print("Primary comparison: each sharing mode versus the matched two-computer portfolio. Singles provide context.")
     print("Model/solver-seed blocks and waves use a frozen randomized order; randomness does not guarantee position balance.")
     print("Keep these workers free of unrelated solves. Warmups measure initial/repeat sensitivity; caches are not flushed.")
     for wave_number, wave in enumerate(plan, 1):
-        cases = "; ".join(f"{case['number']:03d} {case['model']} {case['mode']} {case['worker']} seed {case['seed']}" for case in wave)
+        cases = "; ".join(f"{case['number']:03d} {case['model']} {case['mode']} {case['worker']} "
+                          f"seed {case.get('requested_seed', case['seed'])}" for case in wave)
         stage = (f" warmup repeat {wave[0]['warmup_repeat']}" if wave[0].get("warmup_repeat") else
                  " shared warmup" if wave[0]["warmup"] else f" block {wave[0].get('block', '?')}")
         print(f"Wave {wave_number:02d} ({wave[0]['time_limit']}s{stage}): {cases}")
     if args.plan:
         return 0
+    if getattr(args, "stage", None):
+        finished = {item["case_number"] for item in report["cases"] + report["warmups"] if item.get("completed")}
+        if any(case["number"] not in finished for wave in plan for case in wave):
+            require_idle = not any(not item.get("completed") for item in report["cases"] + report["warmups"])
+            report["worker_preflight"] = trials.check_workers(args, args.modes or ["portfolio"],
+                                                               report.get("revision"), require_idle=require_idle)
+            atomic_json(folder / "results.json", report)
     for record in report["cases"] + report.get("warmups", []):
         if record.get("completed") and case_error(record):
             raise ValueError(f"Case {record['case_number']} remains blocked: {case_error(record)}. "
                              "Resuming must not bypass a failed validation")
     for wave in plan:
+        if getattr(args, "stage", None) == "screen" and not wave[0]["warmup"] and not wave[0].get("qualification"):
+            pilot = [r for r in report["cases"] if r.get("qualification") and r["block"] == wave[0]["block"]]
+            issue = trials.qualification_issue(pilot) if len(pilot) == 2 else None
+            if len(pilot) != 2:
+                raise ValueError("Incomplete qualification wave; refusing to compare an unqualified case")
+            if issue:
+                skipped = report.setdefault("skipped_cases", {})
+                for case in wave:
+                    skipped[str(case["number"])] = {"model": case["model"], "mode": case["mode"], "reason": issue}
+                print(f"Skipping {wave[0]['model']} {wave[0]['mode']}. Qualification found {issue}.")
+                write_summary(report, folder)
+                continue
         records, interrupted = execute_wave(args, wave, specifications, folder, report)
         if interrupted:
             print("Benchmark detached from all clients in this wave; remote jobs were not cancelled.")
@@ -1041,30 +1263,44 @@ def run_plan(args, report, folder):
             return 130
         for record in records:
             if case_error(record):
-                print(f"Case {record['case_number']} needs inspection before further comparisons; results and logs are retained.")
+                detail = (record.get("validation_error") or record.get("result_read_error")
+                          or record.get("report_read_error") or case_error(record))
+                print(f"Case {record['case_number']} needs inspection: {detail}. Results and logs are retained.")
                 print(f"Results: {folder / 'results.json'}")
                 return 1
+    if getattr(args, "stage", None) == "screen" and report.get("skipped_cases"):
+        print(f"Qualification skipped {len(report['skipped_cases'])} planned cases. Reasons are in summary.txt.")
+        if not any(item["mode"] != "single" for item in report["cases"]):
+            print("No policies could be compared on the qualifying cases. Review the inputs and time limit.")
+            return 1
+    if getattr(args, "stage", None) == "qualify":
+        for issue in trials.qualification_results(report["cases"]):
+            print("Qualification: " + issue)
     print(f"Completed {len(report['cases'])} comparison runs. Summary: {folder / 'summary.txt'}")
     return 0
 
 
 def main(argv=None):
     arguments = parser()
-    args = arguments.parse_args(argv)
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    args = arguments.parse_args(raw)
     if args.reanalyze and args.resume:
         arguments.error("choose --reanalyze or --resume")
     if args.reanalyze or args.resume:
         allowed = {"--reanalyze" if args.reanalyze else "--resume", "--plan"}
-        raw = list(argv) if argv is not None else sys.argv[1:]
         if any(value.startswith("--") and value.split("=", 1)[0] not in allowed for value in raw):
             arguments.error("saved reports retain their original settings; use only --resume/--reanalyze and optionally --plan")
         folder = result_folder(args.reanalyze or args.resume)
         if not folder.is_dir():
             arguments.error("the saved results directory does not exist")
     else:
-        if bool(args.model) == args.suite:
-            arguments.error("choose a model or --suite")
-        if args.cases and not args.suite or args.suite and (args.targets or args.optimum is not None):
+        try:
+            trials.configure(args, {token.partition("=")[0] for token in raw if token.startswith("--")})
+        except ValueError as error:
+            arguments.error(str(error))
+        if sum(map(bool, [args.model, args.suite, args.stage])) != 1:
+            arguments.error("choose a model, --suite or --stage")
+        if (args.cases and not (args.suite or args.stage)) or (args.suite and (args.targets or args.optimum is not None)):
             arguments.error("--cases requires --suite; --targets and --optimum apply to a single model")
         if not args.workers or len(args.workers) < 2 or len(set(args.workers)) != len(args.workers):
             arguments.error("--workers requires at least two distinct names")
@@ -1106,6 +1342,8 @@ def main(argv=None):
                     "hint_policy": "retain identical embedded schedule" if args.use_hint else "remove embedded solutions from all inputs",
                     "plan": make_plan(args, specifications), "cases": [], "warmups": []
                 }
+                if args.stage:
+                    report["configuration"].update(stage=args.stage, candidate=args.candidate, repeats=args.repeats)
             write_summary(report, folder)
             return run_plan(args, report, folder)
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:

@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import functools
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
@@ -21,6 +22,7 @@ import time
 import uuid
 import unicodedata
 
+from trial_modes import MODE_DESCRIPTIONS, NATIVE_PROTOCOL, SCREEN_MODES, trial_revision
 from remote_worker import SolveWorker, parse_problem_json, saved_upper_bound, worker_identity_lock
 from remote_config import DEFAULT_WORKER, checked_server, checked_worker, config_path, display_server, resolve_remote, save_remote
 
@@ -216,6 +218,17 @@ def oversized(error):
     return False
 
 
+def native_trial_modes(executable):
+    try:
+        reply = subprocess.run([str(executable), "--cooperative-capabilities"],
+                               capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return ()
+    if reply.returncode == 0 and reply.stdout.strip() == NATIVE_PROTOCOL:
+        return SCREEN_MODES
+    return ()
+
+
 def run_worker(args):
     events = queue.Queue(maxsize=128)
     stopping = threading.Event()
@@ -271,6 +284,9 @@ def run_worker(args):
             from cooperative_worker import CooperativeWorker
 
             base = SolveWorker(args.executable, max_jobs=args.max_jobs, max_payload=transport.max_payload)
+
+            base.trial_capabilities = functools.cache(lambda: native_trial_modes(args.executable))
+            base.trial_revision = trial_revision()
 
             def peer_call(name, payload):
                 if name == messenger.name:
@@ -756,13 +772,7 @@ class Progress:
         strategy = cooperative.get("strategy") if isinstance(cooperative, dict) else None
         if strategy and strategy != self.strategy:
             self.strategy = strategy
-            descriptions = {"shared": "continuous CP-SAT searches with live sharing",
-                            "solutions": "continuous CP-SAT searches sharing schedules and cutoffs only",
-                            "bounds": "continuous CP-SAT searches sharing proof bounds only",
-                            "portfolio": "continuous CP-SAT searches without sharing (benchmark control)",
-                            "partition": "experimental partition reference",
-                            "neighborhood": "experimental neighborhood reference"}
-            print("Search: " + descriptions.get(strategy, str(strategy)), flush=True)
+            print("Search: " + MODE_DESCRIPTIONS.get(strategy, str(strategy)), flush=True)
         label = state_label(job)
         if label != self.state:
             print("State: " + styled(label, state_color(job)), flush=True)
@@ -795,15 +805,17 @@ class Progress:
             if fields:
                 print("  ".join(fields), flush=True)
         counters = cooperative.get("sharing", {}) if isinstance(cooperative, dict) else {}
-        keys = ("imported_solutions", "imported_cutoffs", "imported_bounds")
+        keys = ("imported_solutions", "imported_cutoffs", "imported_bounds", "imported_variable_bounds",
+                "imported_conditional_bounds", "imported_clauses")
         counts = (tuple(counters.get(key, 0) for key in keys) +
                   (counters.get("rejected", 0) + counters.get("rejected_envelopes", 0),)
-                  if isinstance(counters, dict) else (0, 0, 0, 0))
+                  if isinstance(counters, dict) else (0,) * (len(keys) + 1))
         now = time.monotonic()
-        if (strategy in {"shared", "solutions", "bounds"} and counts != self.sharing and any(counts)
+        if (strategy in MODE_DESCRIPTIONS and counts != self.sharing and any(counts)
                 and (now - self.sharing_shown >= 2.0 or job.get("state") in TERMINAL)):
             self.sharing, self.sharing_shown = counts, now
-            labels = ("schedules", "cutoffs", "bounds", "rejected")
+            labels = ("schedules", "cutoffs", "bounds", "variable bounds", "of those conditional",
+                      "clauses", "rejected")
             fields = [f"{label} {count}" for label, count in zip(labels, counts) if count]
             print("Shared imports: " + "; ".join(fields), flush=True)
 
@@ -828,7 +840,7 @@ def show_cooperation(job):
     if not isinstance(shared, dict):
         return
     strategy = shared.get("strategy")
-    if strategy in {"shared", "portfolio", "solutions", "bounds"}:
+    if strategy in SCREEN_MODES or strategy == "shared":
         print("Role: supervisor; participant searches run on the workers below")
         if strategy == "portfolio":
             print("Sharing: disabled for benchmark comparison")
@@ -858,6 +870,9 @@ def show_cooperation(job):
                 if isinstance(counters, dict):
                     labels = (("received", "received"), ("imported_solutions", "schedules"),
                               ("imported_cutoffs", "cutoffs"), ("imported_bounds", "bounds"),
+                              ("imported_variable_bounds", "variable bounds"), ("imported_conditional_bounds", "of those conditional"),
+                              ("imported_clauses", "clauses"),
+                              ("pool_selections", "solution pool selections"),
                               ("rejected", "rejected"), ("rejected_envelopes", "rejected envelopes"))
                     values = [f"{label} {counters[key]}" for key, label in labels if key in counters]
                     if values:
@@ -1470,6 +1485,10 @@ def run_client(args):
                     settings["threads"] = args.threads
                 if args.seed is not None:
                     settings["seed"] = args.seed
+                if getattr(args, "presolve_seed", None) is not None:
+                    if selected_workers:
+                        raise RemoteError("Cooperative runs already derive the common presolve seed from --seed.")
+                    settings["presolve_seed"] = args.presolve_seed
                 if args.uniqueness:
                     settings["uniqueness"] = True
                 payload = {"op": "submit", "instance": instance, "job_id": job_id,
@@ -1642,7 +1661,7 @@ def parser():
             part.add_argument("input", type=Path, help="problem JSON or Echo source")
             part.add_argument("--workers", action=WorkerNames, nargs="+", metavar="NAME",
                               help="experimental cooperative search; first worker supervises unless --supervisor is given")
-            part.add_argument("--cooperative-strategy", choices=("shared", "solutions", "bounds", "portfolio", "partition", "neighborhood"), default="shared",
+            part.add_argument("--cooperative-strategy", choices=tuple(MODE_DESCRIPTIONS), default="shared",
                               help="shared: live CP-SAT cooperation (default); portfolio: no-sharing benchmark control; "
                                    "solutions/bounds: isolate the sharing channel; "
                                    "partition/neighborhood: experimental references")
@@ -1653,6 +1672,7 @@ def parser():
                               help="solver threads (omit or use 0 for automatic selection; "
                                    "positive counts supported by CP-SAT, HiGHS and SCIP)")
             part.add_argument("--seed", type=nonnegative)
+            part.add_argument("--presolve-seed", type=nonnegative, help=argparse.SUPPRESS)
             part.add_argument("--time-limit", type=nonnegative, default=0, metavar="SECONDS",
                               help="whole-job active seconds, including uniqueness; queued and paused time "
                                    "do not count (default: 0, unlimited); stop gracefully and keep the best answer")
@@ -1725,7 +1745,7 @@ def main(argv=None):
                     if args.worker is not None:
                         raise RemoteError("Use --workers for shared search; --worker selects a single worker. "
                                           "Use --supervisor to override the first listed worker's supervisor role.")
-                    if args.cooperative_strategy in {"shared", "solutions", "bounds", "portfolio"} and args.backend != "cp_sat":
+                    if args.cooperative_strategy not in {"partition", "neighborhood"} and args.backend != "cp_sat":
                         raise RemoteError("Continuous cooperative search currently requires --backend cp_sat. "
                                           "Other backends remain available for ordinary single-worker runs.")
                     # A shared run has its own explicit list; the unrelated

@@ -1,6 +1,6 @@
 # Cooperative CP-SAT search
 
-The `feature/cooperative_search` branch runs one problem on several computers.
+ORCAS can run one problem on several computers.
 It is experimental. Correctness tests and measured performance are separate
 requirements; successful coordination alone does not establish a speedup.
 Keep all clients and workers on the same build.
@@ -77,11 +77,36 @@ distinguish those effects. Presolve remains enabled.
 | `bounds` | No | Yes |
 | `portfolio` | No | No |
 
-All four use identical full models and the same seed allocation. An original
+These four strategies use identical full models and the same seed allocation. An original
 user-supplied hint is treated identically; `bounds` and `portfolio` never receive
 a hint or objective cutoff learned by another worker. The supervisor collects
 scores and proofs in every mode so it can report the best answer and recognize
 completion. The table controls imports into each native search.
+
+On the trials branch, `domains` sends bounds on individual variables, and
+`clauses` sends selected binary logical deductions. Both use original variable
+indices and a bounded proof check. This can discard valid deductions that
+would be expensive to verify. A receiver checks the imported deduction in its
+own model. A donor may also suggest a variable bound it could not certify.
+The receiver may narrow that variable only after proving that its own incumbent
+and every solution at least as good satisfy the proposed bound. The benchmark
+records these acceptances separately. A region's local deductions can travel with that region into its
+descendants. A region's proof bound applies only to the work it covers.
+
+The staged benchmark gives all arms the same initial presolve seed. Each
+participant then uses its assigned search seed. Its solo baseline uses that
+same pair. This improves the chance of matching variable layouts while allowing
+two different searches.
+
+For schedules, the donor can also send its presolved assignment. When the
+receiver's coordinates match, ORCAS checks feasibility and objective value
+before inserting it into CP-SAT. Per-worker receipts distinguish native
+insertion, projection, an already-known candidate, and cutoff-only use.
+Selection by a neighborhood search is a further event. A run can receive a
+score of 300 while still having no imported assignment in its solution pool.
+
+The full [trial matrix and commands](../benchmarks/README.md) cover the
+independent channels, work division, threshold probes and combinations.
 
 Proof bounds come from the selected workers solving the same model; the bridge
 checks their numeric range and consistency with known schedules, not independent

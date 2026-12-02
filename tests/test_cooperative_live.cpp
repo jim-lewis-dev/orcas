@@ -61,6 +61,8 @@ void check_bridge(const std::filesystem::path &folder) {
     ProblemStatement problem;
     const auto model = cooperative_task::build(root, problem);
     SolveOptions options;
+    options.share_variable_bounds = true;
+    options.share_clauses = true;
     const auto spec = request(folder);
     cooperative_task::LiveBridge bridge(root, problem, model, options, spec, Clock::now());
     Solution candidate;
@@ -84,7 +86,18 @@ void check_bridge(const std::filesystem::path &folder) {
     require(progress["last_improvement_monotonic"] == initial["improvement_monotonic"], "progress timestamp differs");
     require(initial["values"].array_items().size() == model.var_bounds.size(), "full assignment missing");
     require(initial["problem_json"].is_string(), "validated answer missing");
-    const auto candidate_revision = initial["candidate_revision"];
+    candidate.presolved_id = "layout-A";
+    candidate.presolved_values = {3, 5};
+    bridge.candidate(candidate);
+    const auto upgraded = await_file(folder / "live.json", [](const Json &value) {
+        return value["presolved_id"] == Json("layout-A");
+    });
+    require(upgraded["presolved_values"] == values({3, 5}) &&
+            upgraded["improvement_monotonic"] == initial["improvement_monotonic"] &&
+            upgraded["sharing"]["exported_candidates"] == Json(1) &&
+            upgraded["sharing"]["upgraded_candidates"] == Json(1),
+            "same-score native coordinate upgrade changed score history or lost the witness");
+    const auto candidate_revision = upgraded["candidate_revision"];
     bridge.bound(1);
     const auto improved = await_file(folder / "live.json", [](const Json &value) {
         return value["upper_bound"] == Json(1);
@@ -93,12 +106,18 @@ void check_bridge(const std::filesystem::path &folder) {
     require(improved["improvement_monotonic"] == initial["improvement_monotonic"], "bound update changed improvement age");
 
     cooperative_task::write(folder / "exchange.json", Json::object{{"version", 1}, {"revision", 1},
-        {"objective", 1}, {"values", values(candidate.var_values)}, {"upper_bound", 2}});
+        {"objective", 1}, {"values", values(candidate.var_values)}, {"upper_bound", 2},
+        {"presolved_id", "layout-A"}, {"presolved_values", values({3, 5})},
+        {"facts", Json::object{{"identity", "original-v1-0123456789abcdef"},
+            {"bounds", Json::array{Json::array{0, 0, 4}}}, {"clauses", Json::array{Json::array{1, -3}}},
+            {"suggestions", Json::array{Json::array{0, 2, 2}}}}}});
     await_file(folder / "live.json", [](const Json &value) {
         return value["sharing"]["received_envelopes"] == Json(1);
     });
     cooperative_task::write(folder / "exchange.json", Json::object{{"version", 1}, {"revision", 2},
-        {"objective", Json()}, {"values", Json()}, {"upper_bound", 1}});
+        {"objective", Json()}, {"values", Json()}, {"upper_bound", 1},
+        {"facts", Json::object{{"identity", "original-v1-0123456789abcdef"},
+            {"bounds", Json::array{Json::array{0, 1, 3}}}, {"clauses", Json::array{}}}}});
     await_file(folder / "live.json", [](const Json &value) {
         return value["sharing"]["received_envelopes"] == Json(2);
     });
@@ -106,6 +125,12 @@ void check_bridge(const std::filesystem::path &folder) {
     require(update && update->revision == 2 && update->objective == 1 && update->upper_bound == 1,
             "new bound lost the pending validated candidate");
     require(update->values == candidate.var_values, "pending assignment changed");
+    require(update->presolved_id == "layout-A" && update->presolved_values == candidate.presolved_values,
+            "coalescing discarded the exact native witness");
+    require(update->facts.bounds.size() == 1 && std::get<1>(update->facts.bounds.front()) == 1 &&
+            std::get<2>(update->facts.bounds.front()) == 3 && update->facts.clauses.size() == 1 &&
+            update->facts.suggestions.size() == 1 && std::get<1>(update->facts.suggestions.front()) == 2,
+            "coalescing discarded facts or regressed a tighter domain");
     require(!bridge.poll(), "mailbox update was delivered twice");
 
     auto corrupt = candidate.var_values;
@@ -118,12 +143,22 @@ void check_bridge(const std::filesystem::path &folder) {
     require(!bridge.poll(), "invalid assignment entered native import mailbox");
     require(!rejected["sharing"]["last_rejection"].string_value().empty(), "rejection reason missing");
 
+    SharedSearchStats receipts;
+    receipts.last_candidate_score = -5;
+    receipts.last_candidate_action = "already_known";
+    bridge.stats(receipts);
+    receipts.last_candidate_score = 1;
+    receipts.last_candidate_action = "inserted_native";
+    bridge.stats(receipts);
     const auto final = bridge.finish(Json::object{{"version", 1}, {"task_id", "live_test"},
         {"status", "unknown"}, {"objective", Json()}, {"values", Json()},
         {"problem_json", Json()}, {"upper_bound", 1}, {"message", "Stopped"}});
     require(final["status"] == Json("feasible") && final["objective"] == Json(1),
             "shutdown lost a published validated incumbent");
     require(final["candidate_revision"] == candidate_revision, "shutdown changed incumbent revision");
+    require(final["sharing"]["candidate_receipts"] ==
+            Json(Json::array{Json::array{-5, "already_known"}, Json::array{1, "inserted_native"}}),
+            "per-score native receipts were lost");
     require(final["sharing"]["rejected_envelopes"] == Json(1), "final counters missing");
 }
 

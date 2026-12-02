@@ -70,13 +70,42 @@ def generate(source):
         "  // ORCAS: retain presolve, search state and the native portfolio.\n"
         "  auto orcas_exchange = orcas_cp_sat::start_live_exchange(\n"
         "      model_proto, *new_cp_model_proto, postsolve_mapping,\n"
-        "      shared_response_manager, model);\n\n" + anchor, 1)
+        "      shared_response_manager, model, shared.bounds.get(), shared.clauses.get());\n\n" + anchor, 1)
+    for marker, presolving in (
+            ("  AdaptGlobalParameters(model_proto, model);", "true"),
+            ("  SharedClasses shared(new_cp_model_proto, model);", "false")):
+        if text.count(marker) != 1:
+            raise ValueError("Pinned CP-SAT root presolve boundary changed")
+        text = text.replace(marker, f"  orcas_cp_sat::set_phase_seed(model, {presolving});\n" + marker)
     for call, model in (
             ("  LaunchSubsolvers(params, shared, subsolvers, name_filter.AllIgnored());", "global_model"),
             ("      LaunchSubsolvers(params, &shared, subsolvers, {});", "model")):
         if text.count(call) != 1:
             raise ValueError("Pinned CP-SAT search activation location changed")
         text = text.replace(call, f"  orcas_cp_sat::activate_live_exchange({model});\n" + call, 1)
+    # Record a native neighborhood's actual selection of an imported pool member.
+    # Multiple LNS generators use the same LnsSolver class in this pinned source.
+    first = text.index("class LnsSolver : public SubSolver {")
+    last = text.index("\n};", first)
+    lns = text[first:last]
+    for before, after in (
+            ("NeighborhoodGeneratorHelper* helper, SharedClasses* shared)",
+             "NeighborhoodGeneratorHelper* helper, SharedClasses* shared, std::atomic<uint64_t>* selections)"),
+            ("shared_(shared) {}", "shared_(shared), orcas_selections_(selections) {}"),
+            ("SharedClasses* shared_;", "SharedClasses* shared_;\n  std::atomic<uint64_t>* orcas_selections_;"),
+            ("solution = repo.GetRandomBiasedSolution(random);",
+             "solution = repo.GetRandomBiasedSolution(random);\n"
+             '          if (orcas_selections_ && solution->info == "remote_incumbent") '
+             "orcas_selections_->fetch_add(1, std::memory_order_relaxed);")):
+        if lns.count(before) != 1:
+            raise ValueError("Pinned CP-SAT LNS selection hook changed")
+        lns = lns.replace(before, after)
+    text = text[:first] + lns + text[last:]
+    callers = "lns_params_stalling, helper, shared))"
+    if text.count(callers) != text.count("std::make_unique<LnsSolver>"):
+        raise ValueError("Pinned CP-SAT LNS construction changed")
+    text = text.replace(callers, "lns_params_stalling, helper, shared, "
+                        "orcas_cp_sat::selection_counter(global_model)))")
     return text.encode("utf-8")
 
 

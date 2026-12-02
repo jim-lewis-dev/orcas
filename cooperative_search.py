@@ -11,7 +11,87 @@ import threading
 from dataclasses import dataclass, field
 
 
-CONTINUOUS_STRATEGIES = frozenset({"shared", "solutions", "bounds", "portfolio"})
+from trial_modes import SCREEN_MODES as TRIAL_MODES
+TRIAL_STRATEGIES = frozenset(TRIAL_MODES)
+REGIONAL_STRATEGIES = frozenset({"split", "split_trail", "split_all", "probe", "all"})
+CONTINUOUS_STRATEGIES = frozenset({"shared", "solutions", "bounds", "portfolio", "cutoff",
+                                   "domains", "clauses", "all_info"})
+LIVE_STRATEGIES = CONTINUOUS_STRATEGIES | REGIONAL_STRATEGIES
+
+
+def enable_channels(task, strategy):
+    if strategy == "cutoff":
+        task["strategy"] = "cutoff"
+    if strategy in {"domains", "all_info", "split_all", "all", "split_trail"}:
+        task["share_variable_bounds"] = True
+    if strategy in {"clauses", "all_info", "split_all", "all"}:
+        task["share_clauses"] = True
+    # Keep the established native requests stable for older regular modes.
+    if strategy in TRIAL_STRATEGIES - {"portfolio"}:
+        task["accept_candidate"] = strategy in {"cutoff", "solutions", "all_info", "split_all", "all"}
+        task["accept_upper_bound"] = strategy in {"bounds", "all_info", "split_all", "all"}
+    return task
+
+
+class FactRelay:
+    """Latest bounded native fact snapshot per donor and revision per recipient.
+    Batches are retransmitted on lease replacement. A receiver checks each
+    deduction against its own model before using it.
+    """
+
+    def __init__(self):
+        self._by_source = {}
+        self._seen = {}
+
+    def record(self, worker, facts):
+        if not facts or not (facts.get("bounds") or facts.get("clauses") or facts.get("suggestions")):
+            return
+        previous = self._by_source.get(worker)
+        if previous is None or previous[1] != facts:
+            self._by_source[worker] = (1 if previous is None else previous[0] + 1, copy.deepcopy(facts))
+
+    def next(self, task_id, worker, donors=None):
+        for source, (version, facts) in self._by_source.items():
+            if source == worker or (donors is not None and source not in donors):
+                continue
+            key = (task_id, source)
+            if self._seen.get(key, 0) < version:
+                self._seen[key] = version
+                return copy.deepcopy(facts)
+        return None
+
+    def forget(self, task_id):
+        self._seen = {key: value for key, value in self._seen.items() if key[0] != task_id}
+
+
+def candidate_fields(result):
+    if not result:
+        return {}
+    fields = {}
+    if "presolved_id" in result and "presolved_values" in result:
+        fields["presolved_id"] = result["presolved_id"]
+        fields["presolved_values"] = result["presolved_values"]
+    return fields
+
+
+def better_representation(candidate, incumbent):
+    """A score can arrive before its usable original/presolved assignment."""
+    if not incumbent or candidate.get("objective") != incumbent.get("objective"):
+        return False
+    if candidate.get("values") is None:
+        return False
+    if incumbent.get("values") is None:
+        return True
+    return (candidate.get("values") == incumbent.get("values") and
+            candidate.get("presolved_id") is not None and incumbent.get("presolved_id") is None)
+
+
+def needs_candidate(incumbent, objective, presolved_id):
+    if not incumbent or incumbent.get("values") is None:
+        return False
+    return (objective is None or incumbent["objective"] > objective or
+            (incumbent["objective"] == objective and incumbent.get("presolved_id") is not None and
+             incumbent.get("presolved_id") != presolved_id))
 
 
 def _integer(value, name):
@@ -351,6 +431,7 @@ class FullModelLedger:
         self._revision = 1
         self._incumbent_updates = 0
         self._bound_updates = 0
+        self._facts = FactRelay()
 
     def claim(self, worker, settings=None):
         with self._lock:
@@ -367,6 +448,7 @@ class FullModelLedger:
             task = {"version": 1, "task_id": task_id, "bounds": [],
                     "cutoff": None, "settings": task_settings,
                     "strategy": "portfolio" if self.strategy == "portfolio" else "shared"}
+            enable_channels(task, self.strategy)
             self._leases[task_id] = (worker, copy.deepcopy(task))
             self._worker_tasks[worker] = task_id
             return task
@@ -377,7 +459,7 @@ class FullModelLedger:
             lease = self._leases.get(task_id)
             if lease is None:
                 return False
-            _, task = lease
+            worker, task = lease
             region = self._validator._regions[0]
             status, objective, bound = self._validator._validate_response(task_id, result, task, region)
             if self._infeasible and objective is not None:
@@ -394,10 +476,13 @@ class FullModelLedger:
                 raise ValueError("full-model discovery contradicts the established global objective or bound")
             if status == "infeasible" and candidate_best is not None:
                 raise ValueError("full-model infeasibility contradicts a validated feasible schedule")
+            if task.get("share_variable_bounds") or task.get("share_clauses"):
+                self._facts.record(worker, result.get("facts"))
             changed = False
-            if objective is not None and (self.objective is None or objective > self.objective):
+            improved = objective is not None and (self.objective is None or objective > self.objective)
+            if improved or better_representation(result, self._incumbent):
                 self._incumbent = copy.deepcopy(result)
-                self._incumbent_updates += 1
+                self._incumbent_updates += int(improved)
                 changed = True
             if candidate_bound is not None and (self._upper_bound is None or candidate_bound < self._upper_bound):
                 self._upper_bound = candidate_bound
@@ -414,6 +499,7 @@ class FullModelLedger:
         with self._lock:
             if not self.update(task_id, result):
                 return False
+            self._facts.forget(task_id)
             worker, _ = self._leases.pop(task_id)
             self._worker_tasks.pop(worker, None)
             self._completed.add(worker)
@@ -424,12 +510,13 @@ class FullModelLedger:
             lease = self._leases.pop(task_id, None)
             if lease is None:
                 return False
+            self._facts.forget(task_id)
             self._worker_tasks.pop(lease[0], None)
             # Already established full-model bounds remain valid after a lost
             # process. A replacement resumes searching from those discoveries.
             return True
 
-    def exchange(self, objective=None, upper_bound=None):
+    def exchange(self, objective=None, upper_bound=None, task_id=None, presolved_id=None):
         """Return only the discoveries enabled by this controlled strategy.
 
         Keep this filtering at the supervisor boundary: a bound-only run must
@@ -441,17 +528,28 @@ class FullModelLedger:
             if self.strategy == "portfolio":
                 return None
             incumbent = self._incumbent
-            new_candidate = (self.strategy in {"shared", "solutions"}
-                             and incumbent is not None and incumbent.get("values") is not None
-                             and (objective is None or incumbent["objective"] > objective))
-            new_bound = (self.strategy in {"shared", "bounds"} and self._upper_bound is not None
+            new_candidate = (self.strategy in {"shared", "solutions", "cutoff", "all_info"}
+                             and needs_candidate(incumbent, objective, presolved_id)
+                             and (self.strategy != "cutoff" or objective is None or incumbent["objective"] > objective))
+            new_bound = (self.strategy in {"shared", "bounds", "all_info"} and self._upper_bound is not None
                          and (upper_bound is None or self._upper_bound < upper_bound))
-            if not new_candidate and not new_bound:
+            facts = None
+            if task_id in self._leases:
+                worker, _ = self._leases[task_id]
+                facts = self._facts.next(task_id, worker)
+            if not new_candidate and not new_bound and facts is None:
                 return None
-            return {"version": 1, "revision": self._revision,
+            if facts is not None:
+                self._revision += 1
+            delta = {"version": 1, "revision": self._revision,
                     "objective": incumbent["objective"] if new_candidate else None,
                     "values": copy.deepcopy(incumbent["values"]) if new_candidate else None,
                     "upper_bound": self._upper_bound if new_bound else None}
+            if new_candidate and self.strategy != "cutoff":
+                delta.update(candidate_fields(incumbent))
+            if facts is not None:
+                delta["facts"] = facts
+            return delta
 
     @property
     def incumbent(self):

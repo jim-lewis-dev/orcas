@@ -10,6 +10,7 @@
 #include <optional>
 #include <functional>
 #include <stop_token>
+#include <tuple>
 
 //---------------------------------------------------------------------
 // 1. Core Solver API Definitions
@@ -31,11 +32,22 @@ struct Solution;
 
 // Live cooperation exchanges use the original NeutralModel variable order.
 // A candidate is checked again by the receiving native solver before use.
+struct SharedSearchFacts {
+	std::string identity;
+	std::vector<std::tuple<int, std::int64_t, std::int64_t>> bounds;
+	std::vector<std::pair<int, int>> clauses;
+	// Unproven until the receiver certifies the suggested range under its own objective cutoff.
+	std::vector<std::tuple<int, std::int64_t, std::int64_t>> suggestions;
+};
+
 struct SharedSearchUpdate {
 	std::uint64_t revision = 0;
 	std::optional<std::int64_t> objective;
 	std::optional<double> upper_bound;
 	std::vector<std::int64_t> values;
+	std::vector<std::int64_t> presolved_values;
+	std::string presolved_id;
+	SharedSearchFacts facts;
 };
 
 struct SharedSearchStats {
@@ -45,6 +57,20 @@ struct SharedSearchStats {
 	std::uint64_t imported_cutoffs = 0;
 	std::uint64_t rejected_updates = 0;
 	std::uint64_t stale_updates = 0;
+	std::uint64_t imported_variable_bounds = 0;
+	std::uint64_t imported_clauses = 0;
+	std::uint64_t fact_candidates = 0;
+	std::uint64_t fact_certified = 0;
+	std::uint64_t fact_suggestions = 0;
+	std::uint64_t imported_conditional_bounds = 0;
+	std::uint64_t conditional_probes = 0;
+	std::uint64_t conditional_proofs = 0;
+	std::uint64_t suggestions_already_known = 0;
+	std::uint64_t mismatched_facts = 0;
+	std::uint64_t pool_selections = 0;
+	std::optional<std::int64_t> last_candidate_score;
+	std::string last_candidate_action;
+	bool operator==(const SharedSearchStats&) const = default;
 };
 
 struct SolveOptions {
@@ -52,6 +78,7 @@ struct SolveOptions {
 	int threads = 0;			   // 0 = solver default
 	double time_limit_seconds = 0;	// 0 = unlimited; fractional remaining budget allowed
 	std::optional<int> random_seed; // unset = backend default
+	std::optional<int> common_presolve_seed; // cooperative presolve uses common coordinates; search keeps its own seed
 	// NEW: logging controls
 	bool log_search_progress = false;	   // huge per-iteration feed
 	bool log_subsolver_statistics = false;  // the long Task timing / SAT stats blocks
@@ -61,11 +88,15 @@ struct SolveOptions {
 	std::function<void(double)> on_best_bound;
 	// Opt-in owned CP-SAT assignment. The observer must not retain callback state.
 	std::function<void(Solution)> on_solution;
-	// Called by a dedicated bridge thread, never while a native solver mutex
-	// is held. Only full-model CP-SAT solves may enable live imports.
+	// Each cooperative CP-SAT task polls its own mailbox. A region can import
+	// only information valid under that task's restrictions.
 	std::function<std::optional<SharedSearchUpdate>()> poll_shared;
 	std::function<void(const SharedSearchStats&)> on_shared_stats;
 	std::stop_token stop_token;
+	bool import_schedule = true;
+	bool share_variable_bounds = false;
+	bool share_clauses = false;
+	std::function<void(const SharedSearchFacts&)> on_shared_facts;
 };
 
 struct VarId {
@@ -169,6 +200,8 @@ struct Solution {
 	std::string solver_version;
 	std::optional<int> applied_threads;
 	std::optional<int> applied_seed;
+	std::vector<std::int64_t> presolved_values;
+	std::string presolved_id;
 
 	bool has_solution() const {
 		return status == SolveStatus::Optimal || status == SolveStatus::Feasible;
