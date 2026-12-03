@@ -39,13 +39,20 @@ orcas-remote config --server nats://BROKER_HOST:4222 --worker orcas-worker
 orcas-remote config
 ```
 
-Replace `BROKER_HOST` with the hostname of your NATS broker.
+Replace `BROKER_HOST` with the broker's reachable LAN address. A stable IP avoids
+hostname lookup. A `.local` hostname requires working multicast name resolution
+on each computer. Neither remote solving nor the broker needs internet access
+once installed; keep all computers connected to the same reachable LAN.
 
 Settings are per user, in `$XDG_CONFIG_HOME/orcas/remote.json` or
 `~/.config/orcas/remote.json`. An explicit `--server` or `--worker` wins over
 `ORCAS_NATS_SERVER` or `ORCAS_WORKER`, which win over saved settings. Without
 any setting, the defaults are `nats://127.0.0.1:4222` and `orcas-worker`.
 `127.0.0.1` always refers to the computer running that command.
+Installed worker services read the saved broker when they start. Changing the
+saved address does not move or restart a running worker or discard its queue.
+An older service with an explicit `--server` must be reconfigured once; `config`
+reports these services when saving a broker. See [worker startup](install.md#optional-automatic-worker-startup).
 
 On a solving computer, start the worker and keep its terminal open:
 
@@ -315,7 +322,7 @@ setting `NO_COLOR` disables color in a terminal as well.
 Credentials-file authentication also needs the optional signing dependency:
 
 ```bash
-.venv/bin/python -m pip install 'nats-py[nkeys]>=2.15,<3'
+.venv/bin/python -m pip install 'nats-py[nkeys]==2.17.0'
 ```
 
 ORCAS uses the actual broker payload limit, including the Messenger envelope.
@@ -326,12 +333,19 @@ broker's configured limit before submitting workloads that need larger documents
 
 | Symptom | Check |
 |---|---|
-| Hostname cannot resolve | Use the broker's reachable LAN hostname or IP. |
-| Connection refused or connection timeout | Broker address, port and network. |
+| Broker name lookup fails, or hostname times out while IP works | Check the OS resolver or use the broker's stable LAN IP. |
+| Broker connection fails by IP too | Broker address, listener, LAN route and firewall/VPN rules. |
+| Worker process is active but absent from discovery | Its startup broker and connection log; a running process need not be connected. |
 | Broker connects but worker does not reply | Worker ready message and exact registered name. |
 | Job capacity reached | Receive retained outcomes or finish/cancel unwanted jobs and receive their outcomes. |
 | Worker restarted | Previous session was lost; deliberately decide which jobs to run again. |
 | No best answer yet | Let the search continue, or provide a valid hint in a new run. |
+
+Broker connection errors happen before worker discovery and do not identify a
+failed solver. Discovery errors and requests to a particular worker are labeled
+separately. The worker waits if the broker is unavailable at startup. After a
+connection loss it keeps the same worker session and queue while reconnecting;
+its log reports loss and recovery. Reconnection does not resubmit jobs.
 
 ## Run the integration checks
 
@@ -339,6 +353,7 @@ With remote dependencies and a `nats-server` executable available:
 
 ```bash
 REQUIRE_NATS_SERVER=1 .venv/bin/python -m unittest discover -s tests -p 'test_remote*.py' -v
+REQUIRE_NATS_SERVER=1 .venv/bin/python -m unittest discover -s tests -p 'test_worker_connection.py' -v
 ```
 
 The tests start isolated loopback brokers; they do not contact your configured workers. Set

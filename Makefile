@@ -2,6 +2,10 @@
 CXX      := g++
 PYTHON   ?= python3
 CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -pedantic -MMD -MP
+WARNINGS_AS_ERRORS ?= 0
+ifeq ($(WARNINGS_AS_ERRORS),1)
+CXXFLAGS += -Werror
+endif
 
 # Project include dirs
 CXXFLAGS += -Iinclude -Ithird_party/json11
@@ -11,20 +15,20 @@ ORTOOLS_DIR   := third_party/or-tools
 ORTOOLS_BUILD := $(ORTOOLS_DIR)/build
 
 # OR-Tools / deps include dirs
-CXXFLAGS += -I$(ORTOOLS_DIR) \
-            -I$(ORTOOLS_BUILD) \
-            -I$(ORTOOLS_BUILD)/_deps/protobuf-src/src \
-            -I$(ORTOOLS_BUILD)/_deps/absl-src \
-            -I$(ORTOOLS_BUILD)/_deps/glpk-src/src \
-            -I$(ORTOOLS_BUILD)/_deps/highs-src/highs \
-            -I$(ORTOOLS_BUILD)/_deps/highs-build \
-            -I$(ORTOOLS_BUILD)/_deps/cbc-src/Cbc/src \
-            -I$(ORTOOLS_BUILD)/_deps/clp-src/Clp/src \
-            -I$(ORTOOLS_BUILD)/_deps/clp-src/Clp/src/OsiClp \
-            -I$(ORTOOLS_BUILD)/_deps/osi-src/Osi/src/Osi \
-            -I$(ORTOOLS_BUILD)/_deps/coinutils-src/CoinUtils/src \
-            -I$(ORTOOLS_BUILD)/_deps/scip-src/src \
-            -I$(ORTOOLS_BUILD)/_deps/scip-build
+CXXFLAGS += -isystem $(ORTOOLS_DIR) \
+            -isystem $(ORTOOLS_BUILD) \
+            -isystem $(ORTOOLS_BUILD)/_deps/protobuf-src/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/absl-src \
+            -isystem $(ORTOOLS_BUILD)/_deps/glpk-src/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/highs-src/highs \
+            -isystem $(ORTOOLS_BUILD)/_deps/highs-build \
+            -isystem $(ORTOOLS_BUILD)/_deps/cbc-src/Cbc/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/clp-src/Clp/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/clp-src/Clp/src/OsiClp \
+            -isystem $(ORTOOLS_BUILD)/_deps/osi-src/Osi/src/Osi \
+            -isystem $(ORTOOLS_BUILD)/_deps/coinutils-src/CoinUtils/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/scip-src/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/scip-build
 
 # Required because cp_model.pb.h uses OR_PROTO_DLL for DLL exports.
 # When we build OR-Tools ourselves like this, that macro is normally
@@ -87,6 +91,10 @@ SOLVER_OBJS := $(filter $(OBJDIR)/source/solver_%.o,$(OBJS))
 
 # === Default target ===
 all: $(TARGET) $(WAYFINDER_TARGET) $(ECHO_TARGET)
+
+# Rebuild cached objects when the adapter interface or build flags change.
+$(OBJS): include/solver_api.hpp Makefile
+$(WAYFINDER_OBJS) $(ECHO_OBJS): Makefile
 
 # A normal make/update repairs the pinned native dependency before using it.
 # Order-only keeps verified shared-library reuse from forcing ORCAS relinks.

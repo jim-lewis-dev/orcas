@@ -140,7 +140,7 @@ void check_highs_integer_substitution() {
     model.var_bounds = {{0, 2}, {0, 1}, {0, 2}, {1, 2}};
     model.constraints[0].rhs = 0; // x3 = 4*z also has an empty domain.
     check();
-    for (const auto bounds : std::vector<std::pair<long long, long long>>{
+    for (const auto &bounds : std::vector<std::pair<long long, long long>>{
              {0, 1}, {1, 2}, {-2, -1}, {-3, 3}, {0, 0}, {1, 1}}) {
         model.var_bounds = {{-1, 2}, {0, 1}, {-1, 2}, bounds};
         for (int rhs = -5; rhs <= 8; ++rhs) {

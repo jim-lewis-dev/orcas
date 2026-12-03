@@ -56,17 +56,40 @@ def destination_label(args):
     return f"{args.worker} via {display_server(args.server)}"
 
 
-def network_message(args, error):
+def redacted_error(args, error):
     text = str(error) or type(error).__name__
     text = text.replace(args.server, display_server(args.server))
+
+    def redact_url(match):
+        # Exception prose commonly puts a colon or closing parenthesis after
+        # the URL. Keep that punctuation out of the port being parsed.
+        value = match.group()
+        url = value.rstrip(".,;:)")
+        return display_server(url) + value[len(url):]
+
     text = re.sub(r"(?:nats|tls|ws|wss)://[^\s'\"<>]+",
-                  lambda match: display_server(match.group()), text)
+                  redact_url, text)
     for name in ("NATS_TOKEN", "NATS_CREDS"):
         if os.environ.get(name):
             text = text.replace(os.environ[name], "[redacted]")
+    return text
+
+
+def network_message(args, error, *, phase="request"):
+    text = redacted_error(args, error)
+    server = display_server(args.server)
+    if phase in {"connect", "setup", "discovery", "shutdown"}:
+        if phase == "connect" and text.startswith("Broker ") and server in text:
+            return text
+        labels = {"connect": "Broker connection failed", "setup": "Messaging setup failed",
+                  "discovery": "Worker discovery failed", "shutdown": "Connection shutdown failed"}
+        # Transport errors normally already identify the broker. Do not repeat
+        # its URL or name a default worker before discovery has even started.
+        location = "" if server in text else f" ({server})"
+        return f"{labels[phase]}{location}: {text}"
     target = args.name if args.command == "worker" else args.worker
-    return (f"{target} via {display_server(args.server)} "
-            f"(request timeout {args.request_timeout:g} s): {text}")
+    return (f"Request to worker {target} via {server} failed "
+            f"(reply limit {args.request_timeout:g} s): {text}")
 
 
 def encode(value):
@@ -88,14 +111,17 @@ def decode(text):
     return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
 
 
-def messaging():
+def messaging(*, worker=False):
     global NETWORK_ERRORS
     try:
         from agent_messenger import AgentMessenger, AgentMessengerError, RequestTimeout
         from nats_transport import NatsTransport, NatsTransportError
     except ImportError as error:
-        raise RemoteError("Install remote dependencies first: "
-                          ".venv/bin/python -m pip install -r requirements-remote.txt") from error
+        raise RemoteError("Remote dependencies are missing. Run ./install.py --remote-only "
+                          "from the ORCAS checkout.") from error
+    if worker and not all(hasattr(NatsTransport, name) for name in ("is_connected", "is_closed")):
+        raise RemoteError("The installed NATS transport lacks the connection state needed by this worker. "
+                          "Run ./install.py --remote-only from the ORCAS checkout.")
     NETWORK_ERRORS = (OSError, TimeoutError, AgentMessengerError, NatsTransportError)
 
     class BoundedTransport(NatsTransport):
@@ -120,12 +146,15 @@ def check_worker_available(args, request_timeout_error):
     # subscribes. Any application reply proves the identity is already occupied.
     probe_args = argparse.Namespace(**vars(args))
     probe_args.command, probe_args.worker = "probe", args.name
-    probe_args.request_timeout = min(args.request_timeout, 0.5)
+    # A quiet worker name should not cost a full request timeout to check, but
+    # reaching the broker still needs the configured connection allowance.
+    reply_args = argparse.Namespace(**vars(probe_args))
+    reply_args.request_timeout = min(args.request_timeout, 0.5)
     conflict = (f"Worker name {args.name!r} is already in use. "
                 "Stop the existing worker or choose a distinct --name.")
     with connection(probe_args) as (probe, _transport):
         try:
-            probe.request(args.name, encode({"op": "ping"}), timeout=probe_args.request_timeout)
+            probe.request(args.name, encode({"op": "ping"}), timeout=reply_args.request_timeout)
         except request_timeout_error as error:
             # The pinned Messenger also wraps publish failures at its deadline in
             # RequestTimeout. Those are transport failures, not proof of absence.
@@ -135,14 +164,15 @@ def check_worker_available(args, request_timeout_error):
             raise RemoteError(conflict)
         # Messenger discovery responds independently of the application loop, so
         # a registered worker with a stalled solve/request handler still counts.
-        if args.name in discovery_names(probe, probe_args):
+        if args.name in discovery_names(probe, reply_args):
             raise RemoteError(conflict)
 
 
 @contextlib.contextmanager
 def connection(args, on_event=None):
-    AgentMessenger, Transport, errors, request_timeout_error = messaging()
+    AgentMessenger, Transport, errors, request_timeout_error = messaging(worker=args.command == "worker")
     owner = None
+    phase = "connect"
     # Keep the local identity lock until Messenger and its transport have closed.
     with contextlib.ExitStack() as lifetime:
         try:
@@ -150,6 +180,10 @@ def connection(args, on_event=None):
                 lifetime.enter_context(worker_identity_lock(args.server, args.name))
                 check_worker_available(args, request_timeout_error)
             options = {}
+            if args.command == "worker":
+                # A broker outage must not permanently strand a live worker
+                # after the client's finite default reconnect allowance.
+                options["max_reconnect_attempts"] = -1
             if os.environ.get("NATS_TOKEN"):
                 options["token"] = os.environ["NATS_TOKEN"]
             if os.environ.get("NATS_CREDS"):
@@ -157,20 +191,22 @@ def connection(args, on_event=None):
             owner = Transport(args.server, connect_timeout=args.request_timeout,
                               operation_timeout=args.request_timeout, **options)
             transport = owner
+            phase = "setup"
             name = args.name if args.command == "worker" else "orcas-client-" + uuid.uuid4().hex[:12]
             owner = AgentMessenger(name, transport, prefix="agents", on_event=on_event,
                                    discovery_groups=("orcas-workers",) if args.command == "worker" else ())
+            phase = "request"
             yield owner, transport
         except NETWORK_ERRORS as error:
-            raise ConnectionFailure(network_message(args, error)) from error
+            raise ConnectionFailure(network_message(args, error, phase=phase)) from error
         finally:
             if owner is not None:
                 try:
                     owner.close()
                 except errors as error:
                     if args.command == "probe":
-                        raise ConnectionFailure(network_message(args, error)) from error
-                    print(f"Messenger shutdown: {network_message(args, error)}", file=sys.stderr)
+                        raise ConnectionFailure(network_message(args, error, phase="shutdown")) from error
+                    print(network_message(args, error, phase="shutdown"), file=sys.stderr)
 
 
 def oversized(error):
@@ -212,10 +248,45 @@ def run_worker(args):
     for sig in (signal.SIGINT, signal.SIGTERM):
         previous[sig] = signal.signal(sig, lambda signum, frame: stopping.set())
     try:
-        with connection(args, incoming) as (messenger, transport):
+        with contextlib.ExitStack() as lifetime:
+            last_connection_error = None
+            last_connection_warning = -math.inf
+            while True:
+                try:
+                    messenger, transport = lifetime.enter_context(connection(args, incoming))
+                    break
+                except ConnectionFailure as error:
+                    # No worker or queue exists yet. Waiting here lets boot
+                    # startup tolerate a broker that comes online later without
+                    # creating a stream of failed systemd service restarts.
+                    now = time.monotonic()
+                    message = str(error)
+                    if message != last_connection_error or now - last_connection_warning >= 60:
+                        print(f"Waiting for broker: {message}. Retrying in 5 s; "
+                              "no jobs have been accepted.", file=sys.stderr, flush=True)
+                        last_connection_error, last_connection_warning = message, now
+                    if stopping.wait(5):
+                        return 0
+            if stopping.is_set():
+                return 0
             worker = SolveWorker(args.executable, max_jobs=args.max_jobs, max_payload=transport.max_payload)
-            print(f"{messenger.name} ready; priority queue, one running solve.", flush=True)
+            broker = display_server(args.server)
+            print(f"{messenger.name} ready; broker {broker}; priority queue, one solve at a time.", flush=True)
+            connected = True
             while not stopping.is_set():
+                if transport.is_closed:
+                    raise RemoteError(f"Broker connection closed permanently: {broker}. "
+                                      "The worker is shutting down; its in-memory queue "
+                                      "does not survive a worker restart.")
+                now_connected = transport.is_connected
+                if now_connected != connected:
+                    connected = now_connected
+                    if connected:
+                        print(f"Broker connection restored: {broker}; "
+                              f"{messenger.name} kept the same worker session.", flush=True)
+                    else:
+                        print(f"Broker connection lost: {broker}; reconnecting. "
+                              "The worker process and its queue are retained.", file=sys.stderr, flush=True)
                 try:
                     event = events.get(timeout=0.1)
                 except queue.Empty:
@@ -250,10 +321,10 @@ def run_worker(args):
                                            "The job and its result remain retained on this worker.",
                             }))
                         except Exception as fallback_error:
-                            print(f"Could not reply: {fallback_error}", file=sys.stderr)
+                            print(f"Could not reply: {redacted_error(args, fallback_error)}", file=sys.stderr)
                     else:
                         # A lost/expired reply does not undo a submission or cancel a solve.
-                        print(f"Could not reply: {error}", file=sys.stderr)
+                        print(f"Could not reply: {redacted_error(args, error)}", file=sys.stderr)
                 finally:
                     finished = time.monotonic()
                     if queued + finished - started >= 1:
@@ -797,7 +868,7 @@ def discovery_names(messenger, args):
         # Completion and startup probes explicitly supply shorter allowances.
         names = messenger.discover(timeout=args.request_timeout, group="orcas-workers")
     except NETWORK_ERRORS as error:
-        raise ConnectionFailure(network_message(args, error)) from error
+        raise ConnectionFailure(network_message(args, error, phase="discovery")) from error
     if (not isinstance(names, (tuple, list)) or any(not isinstance(name, str) or not name
             or not name.isprintable() for name in names)):
         raise RemoteError("Discovery returned invalid worker names")
@@ -949,7 +1020,7 @@ def run_discovery(messenger, args):
             try:
                 messenger.close()
             except NETWORK_ERRORS as error:
-                monitoring_note(f"Monitoring shutdown: {network_message(args, error)}", error=True)
+                monitoring_note(network_message(args, error, phase="shutdown"), error=True)
             finally:
                 executor.shutdown(wait=True, cancel_futures=True)
 
@@ -1350,6 +1421,30 @@ def parser():
     return result
 
 
+def show_config_notices(args):
+    if args.server is None:
+        return
+    inherited = os.environ.get("ORCAS_NATS_SERVER")
+    if inherited and inherited != args.server:
+        print("This shell still has ORCAS_NATS_SERVER set. Unset it or update it; "
+              "it overrides the saved broker in later commands.")
+    services = config_path().parent.parent / "systemd/user"
+    for path in sorted(services.glob("orcas-worker-*.service")):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        if not text.startswith("# Generated by ORCAS install.py\n"):
+            continue
+        if any(line.startswith("ExecStart=") and "--server" in line for line in text.splitlines()):
+            print(f"Worker service {path.name} still pins its broker address. "
+                  "Reconfigure that service after saving wanted results and stopping it; "
+                  "changing this client setting does not update its startup command.")
+        else:
+            print(f"Worker service {path.name} reads the saved broker when it starts. "
+                  "A running worker keeps its current connection; restart it only when its queue can be discarded.")
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
@@ -1358,7 +1453,8 @@ def main(argv=None):
                 path = save_remote(server=args.server, worker=args.worker)
                 print(f"Saved configuration: {path}")
             server, worker = resolve_remote(server=args.server, worker=args.worker)
-            print(f"Server: {display_server(server)}\nWorker: {worker}\nConfig: {config_path()}")
+            print(f"Broker: {display_server(server)}\nDefault worker: {worker}\nConfig: {config_path()}")
+            show_config_notices(args)
             return 0
         if args.command == "worker":
             args.name = checked_worker(args.name)

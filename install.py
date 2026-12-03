@@ -5,6 +5,7 @@ import argparse
 import codecs
 from collections import deque
 from contextlib import contextmanager
+from importlib import metadata
 import json
 import os
 from pathlib import Path
@@ -289,19 +290,64 @@ def ensure_python(root=ROOT, *, remote=False):
         run([sys.executable, "-m", "venv", venv], cwd=root)
     if not python.is_file():
         raise InstallError(f"{venv} is incomplete. Repair or remove that environment, then rerun.")
-    requirements = ["-r", root / "requirements.txt"]
-    imports = "import tkinter; import matplotlib"
-    if remote:
-        requirements += ["-r", root / "requirements-remote.txt"]
-        imports += "; from agent_messenger import AgentMessenger; from nats_transport import NatsTransport"
-    run([python, "-m", "pip", "install", "--disable-pip-version-check", *requirements], cwd=root)
+    run([python, "-m", "pip", "install", "--disable-pip-version-check",
+         "-r", root / "requirements.txt"], cwd=root)
     # Import works without a display; an actual window needs a desktop session.
-    run([python, "-c", imports], cwd=root)
+    run([python, "-c", "import tkinter; import matplotlib"], cwd=root)
+    if remote:
+        ensure_remote_python(root, python)
     env = os.environ.copy()
     env["PATH"] = str(venv / "bin") + os.pathsep + env.get("PATH", "")
     # The test suite renders figures without requiring a desktop session.
     env["MPLBACKEND"] = "Agg"
     return python, env
+
+
+def installed_remote_pins_match(root=ROOT):
+    """Check installed Git receipts and the pinned NATS client in the target interpreter."""
+    try:
+        requirements = (root / "requirements-remote.txt").read_text().splitlines()
+    except (OSError, UnicodeError):
+        return False
+    nats_pin = next((match.group(1) for line in requirements
+                     if (match := re.fullmatch(r"nats-py\s*==\s*([^\s;]+)", line.strip(), re.I))), None)
+    if not nats_pin:
+        return False
+    for name in ("agent-messenger", "nats-transport-wrapper"):
+        pin = next((line.rsplit("@", 1)[-1] for line in requirements
+                    if re.match(rf"^{name}\s*@\s*git\+", line, re.I)), None)
+        if not pin or not re.fullmatch(r"[0-9a-f]{40}", pin):
+            return False
+        try:
+            package = metadata.distribution(name)
+            receipt = json.loads(package.read_text("direct_url.json") or "{}")
+            next_requirements = package.requires or []
+        except (metadata.PackageNotFoundError, OSError, ValueError):
+            return False
+        vcs = receipt.get("vcs_info") if isinstance(receipt, dict) else None
+        if not isinstance(vcs, dict) or vcs.get("commit_id") != pin:
+            return False
+        requirements = next_requirements
+    try:
+        return metadata.version("nats-py") == nats_pin
+    except (metadata.PackageNotFoundError, OSError, ValueError):
+        return False
+
+
+def ensure_remote_python(root, python):
+    # pip can retain an older Git commit when the distribution version is
+    # unchanged. Only refresh the small remote stack, never native or GUI deps.
+    query = "from install import installed_remote_pins_match; print(installed_remote_pins_match())"
+    current = run([python, "-c", query], cwd=root, capture=True).strip() == "True"
+    options = [] if current else ["--force-reinstall"]
+    run([python, "-m", "pip", "install", "--disable-pip-version-check", *options,
+         "-r", root / "requirements-remote.txt"], cwd=root)
+    verify = ("from install import installed_remote_pins_match; "
+              "from agent_messenger import AgentMessenger; from nats_transport import NatsTransport; "
+              "NatsTransport.is_connected; NatsTransport.is_closed; "
+              "raise SystemExit(0 if installed_remote_pins_match() else "
+              "'Installed remote dependencies differ from the required pins.')")
+    run([python, "-c", verify], cwd=root)
 
 
 def install_remote_dependencies(root):
@@ -311,10 +357,7 @@ def install_remote_dependencies(root):
             or not native.is_file() or not os.access(native, os.X_OK)):
         raise InstallError("--remote-only requires an installed ORCAS project. "
                            "For a fresh installation, run ./install.py --remote.")
-    run([python, "-m", "pip", "install", "--disable-pip-version-check",
-         "-r", root / "requirements-remote.txt"], cwd=root)
-    run([python, "-c", "from agent_messenger import AgentMessenger; "
-         "from nats_transport import NatsTransport"], cwd=root)
+    ensure_remote_python(root, python)
 
 
 def read_cache(path):
@@ -573,24 +616,31 @@ def worker_service_user():
 def install_worker_service(root, name, server=None, *, environment_file=None,
                            no_system_packages=False):
     """Opt-in user service; never restart or reconfigure a running worker."""
-    from remote_config import checked_server, checked_worker, config_path, resolve_remote
+    from remote_config import DEFAULT_SERVER, checked_server, checked_worker, config_path, read_config, save_remote
 
     uid = worker_service_user()
     name = checked_worker(name)
     if len(name) > 200:
         raise InstallError("Worker service names must be at most 200 characters.")
-    server = checked_server(server if server is not None else resolve_remote(worker=name)[0], saving=True)
+    # Boot services use the same saved broker as clients, not a second copy in
+    # ExecStart or an environment value left in the user's systemd manager.
+    settings = read_config()
+    saved_server = checked_server(settings.get("server", DEFAULT_SERVER), saving=True)
+    server = checked_server(server if server is not None else saved_server, saving=True)
+    configuration = config_path()
     root = root.resolve()
     if any(char in str(root) for char in "\\\"'"):
         raise InstallError("Use a project path without quotes or backslashes for a worker service.")
     header = f"# Generated by ORCAS install.py\n# Installation: {root}\n"
     command = [root / ".venv/bin/python", root / "remote.py", "worker", "--name", name,
-               "--server", server, "--executable", root / "bin/orcas"]
+               "--executable", root / "bin/orcas"]
     text = (header + f"[Unit]\nDescription=ORCAS worker {name}\nStartLimitIntervalSec=0\n\n"
             "[Service]\nType=exec\n"
             f"WorkingDirectory={systemd_path(root)}\n"
             "ExecStart=" + " ".join(systemd_quote(arg, command=index > 0)
                                      for index, arg in enumerate(command)) + "\n"
+            "Environment=" + systemd_quote("XDG_CONFIG_HOME=" + str(configuration.parent.parent)) + "\n"
+            "UnsetEnvironment=ORCAS_NATS_SERVER ORCAS_WORKER\n"
             # A login shell's credentials are not a durable boot configuration.
             "Environment=NATS_TOKEN= NATS_CREDS=\n")
     if environment_file is not None:
@@ -610,7 +660,7 @@ def install_worker_service(root, name, server=None, *, environment_file=None,
     text += ("Restart=on-failure\nRestartSec=5\nKillMode=control-group\nTimeoutStopSec=30\n"
              "UMask=0077\n\n[Install]\nWantedBy=default.target\n")
     unit = f"orcas-worker-{name}.service"
-    path = config_path().parent.parent / "systemd/user" / unit
+    path = configuration.parent.parent / "systemd/user" / unit
     existing = None
     if os.path.lexists(path):
         info = path.lstat()
@@ -640,7 +690,7 @@ def install_worker_service(root, name, server=None, *, environment_file=None,
         raise InstallError(f"An unrelated, overridden, or masked {unit} already exists; leaving it unchanged.")
     running = (properties["LoadState"] != "not-found"
                and properties.get("ActiveState") not in ("inactive", "failed"))
-    if existing != text and running:
+    if running and (existing != text or server != saved_server):
         raise InstallError(f"{unit} is running with different settings. Retrieve wanted results, then "
                            f"run systemctl --user stop {unit} and rerun this installer. "
                            "Stopping loses its in-memory queue.")
@@ -652,6 +702,8 @@ def install_worker_service(root, name, server=None, *, environment_file=None,
         run(["sudo", "loginctl", "enable-linger", str(uid)])
         if run(linger, capture=True).strip() != "yes":
             raise InstallError("User lingering is still disabled; worker service was not installed.")
+    if "server" not in settings or server != saved_server:
+        save_remote(server=server)
     if existing != text:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = None
@@ -671,6 +723,8 @@ def install_worker_service(root, name, server=None, *, environment_file=None,
         run(["systemctl", "--user", "start", unit])
     print(f"Worker service enabled for boot: {unit}. "
           + ("Existing worker left running." if running else "Start requested."))
+    print(f"Worker broker comes from {configuration} at startup. "
+          "Saved changes do not move a running worker or its queue.")
     print(f"Check broker readiness: journalctl --user -u {unit} -n 30 --no-pager")
     return path
 
@@ -678,7 +732,7 @@ def install_worker_service(root, name, server=None, *, environment_file=None,
 def setup_remote(root, args, first_install=False):
     # Delay this import until after the source preflight so an incomplete download
     # still gets the installer's full recovery instructions.
-    from remote_config import DEFAULT_SERVER, DEFAULT_WORKER, config_path, save_remote, RemoteConfigError
+    from remote_config import DEFAULT_SERVER, DEFAULT_WORKER, checked_worker, config_path, save_remote, RemoteConfigError
 
     server, worker = args.remote_server, args.remote_worker
     link_commands = args.install_command
@@ -702,8 +756,10 @@ def setup_remote(root, args, first_install=False):
         except EOFError:
             pass
     try:
+        if worker is not None:
+            worker = checked_worker(worker)
         launcher = install_remote_launcher(root)
-        if server is not None or worker is not None:
+        if worker_service is None and (server is not None or worker is not None):
             path = save_remote(server, worker)
             print(f"Remote settings: {path}")
         if link_commands:
@@ -714,6 +770,8 @@ def setup_remote(root, args, first_install=False):
             install_worker_service(root, worker_service, server,
                                    environment_file=getattr(args, "worker_service_env_file", None),
                                    no_system_packages=getattr(args, "no_system_packages", False))
+            if worker is not None:
+                save_remote(worker=worker)
     except RemoteConfigError as error:
         raise InstallError(str(error)) from error
 

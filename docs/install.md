@@ -81,6 +81,12 @@ For remote solving, use an existing reachable NATS server and install the option
 remote support described below. A plain local install does not install messaging
 packages, create a remote launcher, or ask for a broker address.
 
+Remote installation verifies the exact Agent Messenger and NATS Transport Git
+revisions recorded by pip, plus the pinned `nats-py` version. If an older
+revision is still installed under the same package version, the installer
+refreshes the remote dependencies and checks the required transport features
+before reporting success.
+
 ## Commands and remote defaults
 
 To install a user-local command link for local solving:
@@ -180,10 +186,13 @@ Project paths must not contain spaces, quotes or backslashes.
 
 The service name is `orcas-worker-orcas-worker.service`. Choose a unique worker
 registration name for each machine; it is separate from `--remote-worker`, which
-selects a client's default target. The installer pins the resolved broker in the
-unit: an explicit `--remote-server` wins over `ORCAS_NATS_SERVER`, saved settings,
-and finally `nats://127.0.0.1:4222`. Later changes to client defaults do not redirect
-the service. The broker URL must not contain credentials, a query or a fragment.
+selects a client's default target. The service reads the saved broker from
+`remote.json` at each startup. `--remote-server` saves that address; without it,
+service setup uses the saved address or `nats://127.0.0.1:4222`. Services clear
+inherited `ORCAS_NATS_SERVER` and `ORCAS_WORKER` so a forgotten shell override
+does not change their boot destination. Manual commands still honor those
+environment overrides. The broker URL must not contain credentials, a query or
+a fragment. Use a stable LAN IP if hostname resolution is unreliable.
 
 The user unit is saved under `$XDG_CONFIG_HOME/systemd/user`, normally
 `~/.config/systemd/user`. Opting in enables user lingering so the user service
@@ -222,18 +231,27 @@ journalctl --user -u orcas-worker-orcas-worker.service -n 30 --no-pager
 ```
 
 The installer requests startup; that does not prove broker connectivity. Look
-for the worker's ready message and its appearance in discovery. Failed starts
-retry every five seconds, including when the broker is unavailable during boot.
+for the worker's ready message, which includes the broker, and its appearance in
+discovery. The worker waits and retries every five seconds if the broker is
+unavailable during boot. Once connected, it retains its session and queue while
+reconnecting after a network outage. Systemd's `active` means the process is
+running, not that it currently has a broker connection.
 Boot before login also requires the project and credentials to be accessible;
 a home directory unlocked only at login cannot supply those files at boot.
 
 Ordinary installer reruns leave active workers running. Repeating the same
-service configuration does not restart it. Changing an active service's broker
-or environment-file path is refused. Retrieve wanted results and stop
+service configuration does not restart it. Saving a new broker with
+`orcas-remote config --server ...` takes effect on the next worker startup;
+it never moves a live queue. Reconfiguring an active service through the
+installer is refused when its settings differ. Retrieve wanted results and stop
 the worker explicitly before reconfiguring it. Following a source update, restart
 it explicitly when it is safe to discard the old process. Worker queues and
 undelivered results are in memory: stopping, restarting, crashing or rebooting
 loses them; automatic startup begins with a new queue.
+
+Older generated services embedded the broker address in their startup command.
+After saving wanted results, stop that worker and rerun the service installation
+above to migrate it. Changing the client setting alone cannot update such a unit.
 
 To stop and disable the service:
 

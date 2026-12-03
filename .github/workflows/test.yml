@@ -18,6 +18,7 @@ jobs:
     timeout-minutes: 90
     env:
       REQUIRE_NATS_SERVER: "1"
+      WARNINGS_AS_ERRORS: "1"
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

@@ -1167,10 +1167,10 @@ class RemoteIntegrationTests(unittest.TestCase):
                 # Close this in-process observer before test cleanup stops the
                 # replacement broker, so teardown does not emit another outage.
                 worker["client"].close()
-        expected_prefix = f"NATS connection failed for {server}: "
+        expected_prefixes = (f"Broker NATS connection failed for {server}: UnexpectedEOF:",
+                             f"Broker TCP connection failed for {server}: ConnectionRefusedError:")
         unexpected = [record.getMessage() for record in diagnostics.records
-                      if not any(record.getMessage().startswith(expected_prefix + kind)
-                                 for kind in ("UnexpectedEOF:", "ConnectionRefusedError:"))]
+                      if not record.getMessage().startswith(expected_prefixes)]
         self.assertEqual(unexpected, [], "Unexpected transport diagnostic during broker restart")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process signals")

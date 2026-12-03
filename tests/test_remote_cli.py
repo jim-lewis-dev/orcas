@@ -54,7 +54,7 @@ class WorkerIdentityConnectionTests(unittest.TestCase):
 
     @contextlib.contextmanager
     def probe_context(self, request_error="timeout", reply="{}", discovered=(), discovery_error=None,
-                      close_error=None, timeout=5):
+                      close_error=None, timeout=5, connect_seconds=0):
         events, transports, messengers = [], [], []
         case = self
         args = remote.argparse.Namespace(command="worker", name="solver-one", worker="solver-one",
@@ -70,6 +70,8 @@ class WorkerIdentityConnectionTests(unittest.TestCase):
 
         class Transport:
             def __init__(self, server, **options):
+                if connect_seconds > options["connect_timeout"]:
+                    raise case.NetworkError("broker connection exceeded its allowance")
                 self.number = len(transports)
                 self.options = options
                 transports.append(self)
@@ -123,12 +125,30 @@ class WorkerIdentityConnectionTests(unittest.TestCase):
                     self.assertIs(transport, transports[1])
                     self.assertEqual(messengers[0].options["discovery_groups"], ())
                     self.assertEqual(messengers[1].options["discovery_groups"], ("orcas-workers",))
-                    self.assertEqual(transports[0].options["connect_timeout"], min(timeout, 0.5))
+                    self.assertEqual(transports[0].options["connect_timeout"], timeout)
                     events.append("worker body")
                 self.assertEqual(events, ["lock acquired", "transport 0 opened", "probe registered", "probe ping",
                                           "probe discovery", "probe closed", "transport 0 closed",
                                           "transport 1 opened", "worker registered", "worker body", "worker closed",
                                           "transport 1 closed", "lock released"])
+
+    def test_worker_can_start_when_broker_connection_exceeds_name_probe_budget(self):
+        # A one-second connection is valid under the configured five-second
+        # allowance. Only waiting for a duplicate name uses the shorter budget.
+        with self.probe_context(connect_seconds=1) as (args, events, transports, _):
+            with remote.connection(args) as (worker, _transport):
+                self.assertEqual(worker.name, args.name)
+            self.assertEqual(len(transports), 2)
+            self.assertIn("probe ping", events)
+            self.assertIn("probe discovery", events)
+            self.assertIn("worker registered", events)
+
+    def test_worker_connection_still_obeys_explicit_short_timeout(self):
+        with self.probe_context(timeout=0.1, connect_seconds=1) as (args, events, _, _):
+            with self.assertRaisesRegex(remote.ConnectionFailure, "connection exceeded"):
+                with remote.connection(args):
+                    self.fail("worker started after its connection timeout")
+            self.assertNotIn("worker registered", events)
 
     def test_any_ping_reply_rejects_duplicate_even_if_malformed(self):
         for reply in ("{}", "not JSON", ""):
@@ -1206,7 +1226,7 @@ class RemoteClientTests(unittest.TestCase):
         with patch.dict(sys.modules, {"agent_messenger": None}), \
                 contextlib.redirect_stderr(self.stderr):
             self.assertEqual(remote.main(["list"]), 1)
-        self.assertIn("requirements-remote.txt", self.stderr.getvalue())
+        self.assertIn("./install.py --remote-only", self.stderr.getvalue())
         self.assertNotIn("Traceback", self.stderr.getvalue())
 
     def test_removed_commands_and_switches_are_rejected_before_connecting(self):
@@ -1552,7 +1572,7 @@ class RemoteClientTests(unittest.TestCase):
         message = self.stderr.getvalue()
         self.assertIn("chosen-worker", message)
         self.assertIn("broker.example:4222", message)
-        self.assertIn("timeout 2 s", message)
+        self.assertIn("reply limit 2 s", message)
         self.assertNotIn("secret", message)
         self.assertNotIn("password", message)
 
