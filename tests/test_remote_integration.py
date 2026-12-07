@@ -14,9 +14,12 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
+
+from remote_transfer import DocumentClient
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +31,7 @@ TERMINAL = {"succeeded", "failed", "cancelled"}
 class RemoteIntegrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        missing = [name for name in ("agent_messenger", "nats_transport", "nats")
+        missing = [name for name in ("agent_messenger", "nats_transport", "nats_file_transfer", "nats")
                    if importlib.util.find_spec(name) is None]
         cls.broker_binary = os.environ.get("NATS_SERVER_BIN") or shutil.which("nats-server")
         if not cls.broker_binary or not os.access(cls.broker_binary, os.X_OK):
@@ -123,7 +126,8 @@ class RemoteIntegrationTests(unittest.TestCase):
     def client(self, server):
         transport = self.transport_type(server, connect_timeout=2, operation_timeout=2,
                                         close_timeout=2)
-        client = self.messenger_type("client-" + uuid.uuid4().hex, transport, prefix=self.prefix)
+        messenger = self.messenger_type("client-" + uuid.uuid4().hex, transport, prefix=self.prefix)
+        client = DocumentClient(messenger, transport)
         self.addCleanup(client.close)
         return client
 
@@ -1089,9 +1093,24 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(self.result(worker, job_id)["job"]["state"], "succeeded")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux pause/resume")
+    def large_camera(self):
+        model = json.loads(self.camera_text)
+        model["event_dictionary"]["events"][0]["name"] = 'Quoted "event" ' * 3500
+        return model
+
     def test_get_paused_incumbent_preserves_search_and_control_responsiveness(self):
+        # Generate a real matching incumbent and final answer larger than a broker frame.
+        source = self.folder / "source.json"
+        candidate = self.folder / "candidate.json"
+        self.camera_text = json.dumps(self.large_camera())
+        source.write_text(self.camera_text)
+        subprocess.run([str(ROOT / "bin/orcas"), source, "--threads", "1", "--incumbent-file", candidate,
+                        "--progress-file", self.folder / "progress.json", "--stop-file", self.folder / "stop"],
+                       capture_output=True, check=True, timeout=15)
+        self.primary_text = source.read_text()
+        self.candidate_text = candidate.read_text()
         executable, stages = self.incumbent_executable()
-        worker = self.start_worker(self.start_broker(), executable=executable)
+        worker = self.start_worker(self.start_broker(max_payload=8192), executable=executable)
         job_id, _, _ = self.submit(worker, priority=7)
         pid = self.wait_for_pid(stages / "pid")
         self.assertEqual(self.cli(worker, "pause", "1").returncode, 0)
@@ -1107,6 +1126,7 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(observed["job"]["state"], "paused")
         (stages / "export-release").touch()
         self.assertEqual(copier.wait(timeout=10), 0, log.read_text())
+        self.assertGreater(output.stat().st_size, 8192)
         saved = json.loads(output.read_text())["solution"]
         self.assertEqual((saved["status"], saved["objective"]), ("feasible", 26))
         after = self.wait_state(worker, job_id, "paused")
@@ -1270,11 +1290,13 @@ class RemoteIntegrationTests(unittest.TestCase):
         output.write_text("existing result\n")
         result = self.cli(worker, "run", source, "-o", output)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertRegex((result.stdout + result.stderr).lower(), r"payload|too large|exceed|broker limit")
+        self.assertIn("too small for file transfer", result.stderr)
+        self.assertNotIn("uncertain", result.stderr)
+        self.assertEqual(self.jobs(worker), [])
         self.assertEqual(output.read_text(), "existing result\n")
         self.assertTrue(self.request(worker, {"op": "ping"})["ok"])
 
-    def test_oversize_result_returns_small_error_without_discarding_the_job(self):
+    def test_result_that_only_overflows_after_encoding_is_transferred_and_acknowledged(self):
         # The raw answer fits; its Messenger-encoded reply exceeds the broker limit.
         worker = self.start_worker(self.start_broker(max_payload=14 * 1024))
         # Compact requirements expand into a large public event timeline.
@@ -1294,17 +1316,105 @@ class RemoteIntegrationTests(unittest.TestCase):
         else:
             self.fail("Expanded-timeline solve did not finish")
         self.assertEqual(status["job"]["state"], "succeeded", status)
-        reply = self.request(worker, self.job_request(worker, "result", job_id))
-        self.assertFalse(reply["ok"], reply)
-        self.assertEqual(reply["error"], "reply_too_large")
-        self.assertNotIn("problem_json", reply)
+        # Interrupt the first receiver after one genuine block. Only the final
+        # result acknowledgement may retire the job, even with two receivers.
+        from nats_file_transfer import NatsFileTransfer, NatsFileTransferCancelled
+        raw = worker["client"].messenger
+        offer = self.request(worker, self.job_request(worker, "result", job_id), client=raw)
+        self.assertEqual(offer["_orcas_file"], "preparing")
+        ticket = offer["ticket"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and offer["_orcas_file"] == "preparing":
+            offer = self.request(worker, {"_orcas_file": "fetch", "ticket": ticket}, client=raw)
+            time.sleep(0.02)
+        self.assertEqual(offer["_orcas_file"], "download")
+        receiver = NatsFileTransfer(raw.transport, "orcas.files." + uuid.uuid4().hex)
+        stopped = threading.Event()
+        previous = self.folder / "interrupted.json"
+        previous.write_text("keep this file")
+
+        def interrupt(progress):
+            if progress.phase == "receiving":
+                stopped.set()
+
+        try:
+            with self.assertRaises(NatsFileTransferCancelled):
+                receiver.receive_file(offer["offer"], previous, block_size=512, overwrite=True,
+                                      progress=interrupt, stopped=stopped)
+        finally:
+            receiver.close()
+        self.assertEqual(previous.read_text(), "keep this file")
+        self.assertEqual(self.request(worker, self.job_request(worker, "status", job_id))["job"]["state"], "succeeded")
         output = self.folder / "previous.json"
         output.write_text("previous result\n")
         fetched = self.cli(worker, "result", status["job"]["name"], "-o", output)
-        self.assertEqual(fetched.returncode, 1, fetched.stdout + fetched.stderr)
-        self.assertEqual(output.read_text(), "previous result\n")
-        retained = self.request(worker, self.job_request(worker, "status", job_id))
-        self.assertEqual(retained["job"]["state"], "succeeded")
+        self.assertEqual(fetched.returncode, 0, fetched.stdout + fetched.stderr)
+        self.assertEqual(json.loads(output.read_text())["solution"]["objective"], 1)
+        self.assert_removed(worker, job_id)
+
+    def test_multi_block_model_embedded_hint_and_expanded_answer_on_an_eight_kib_broker(self):
+        worker = self.start_worker(self.start_broker(max_payload=8192))
+        source = self.folder / "large.json"
+        problem = self.large_camera()
+        source.write_text(json.dumps(problem))
+        answer = self.folder / "answer.json"
+        result = self.cli(worker, "run", source, "-o", answer)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first = json.loads(answer.read_text())
+        self.assertGreater(answer.stat().st_size, 8192)
+        self.assertEqual(first["event_dictionary"], problem["event_dictionary"])
+        self.assertEqual(first["solution"]["objective"], 26)
+        again = self.folder / "with-hint.json"
+        result = self.cli(worker, "run", answer, "--uniqueness", "-o", again)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        solved = json.loads(again.read_text())
+        self.assertEqual(solved["solution"]["objective"], 26)
+        self.assertIn("uniqueness", solved["solution"])
+        self.assertEqual(self.jobs(worker), [])
+
+    def test_large_queue_and_status_survive_diagnostic_output(self):
+        executable = self.folder / "failed-solver"
+        executable.write_text(f"#!{sys.executable}\nimport sys\n"
+                              "sys.stderr.write('diagnostic line\\n' * 2000)\nsys.exit(1)\n")
+        executable.chmod(0o755)
+        worker = self.start_worker(self.start_broker(max_payload=8192), executable=executable)
+        ids = [self.submit(worker, filename=f"case-{index}.json")[0] for index in range(2)]
+        for job_id in ids:
+            status = self.wait_state(worker, job_id, "failed")
+            self.assertGreater(len(status["stderr"]), 7500)
+        self.assertEqual({job["job_id"] for job in self.jobs(worker)}, set(ids))
+        listed = self.cli(worker, "list", "--all")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        for index in range(2):
+            self.assertIn(f"case-{index}-", listed.stdout)
+
+    def test_corrupt_upload_and_foreign_ticket_do_not_submit_a_job(self):
+        from nats_file_transfer import NatsFileTransfer
+
+        worker = self.start_worker(self.start_broker(max_payload=8192))
+        raw = worker["client"].messenger
+        other = self.client(worker["server"]).messenger
+        files = NatsFileTransfer(raw.transport, "orcas.files." + uuid.uuid4().hex)
+        self.addCleanup(files.close)
+        source = self.folder / "request.json"
+        source.write_text(json.dumps(self.job_request(worker, "submit", uuid.uuid4().hex,
+                                                     filename="camera.json", problem_json=self.camera_text,
+                                                     settings={}, priority=0)) + " " * 20000)
+        bad_offer = dict(files.offer_file(source), sha256="0" * 64)
+        staged = self.request(worker, {"_orcas_file": "stage", "offer": bad_offer}, client=raw)
+        use = {"_orcas_file": "use", "ticket": staged["ticket"]}
+        stranger = self.request(worker, use, client=other)
+        self.assertFalse(stranger["ok"])
+        self.assertIn("Unknown", stranger["message"])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            rejected = self.request(worker, use, client=raw)
+            if "error" in rejected:
+                break
+            time.sleep(0.05)
+        self.assertEqual(rejected.get("error"), "upload_failed", rejected)
+        self.assertIn("SHA-256", rejected["message"])
+        self.assertEqual(self.jobs(worker), [])
 
 
 if __name__ == "__main__":

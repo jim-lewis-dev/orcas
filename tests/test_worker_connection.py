@@ -52,7 +52,7 @@ class WorkerConnectionTests(unittest.TestCase):
                     transport.is_connected = False
                 elif isinstance(step, dict):
                     return {"request_id": str(len(state["requests"])),
-                            "payload": json.dumps(step), "queued_at": time.monotonic(),
+                            "peer": "client", "payload": json.dumps(step), "queued_at": time.monotonic(),
                             "deadline": time.monotonic() + 60}
                 raise queue.Empty
 

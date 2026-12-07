@@ -382,7 +382,7 @@ class RemoteWorkerTests(unittest.TestCase):
         self.assertEqual(self.worker.handle({"op": "ping"})["retained_jobs"], 0)
         self.assertEqual(self.snapshot(), copy)
 
-    def test_snapshot_validates_candidate_and_enforces_payload_size(self):
+    def test_snapshot_validates_candidate_and_preserves_large_output(self):
         self.gated("test")
         self.wait_file(self.folder / "test-heartbeat")
         self.snapshot_fixture("test", best_bound=-1)
@@ -393,8 +393,7 @@ class RemoteWorkerTests(unittest.TestCase):
         candidate.write_text(json.dumps(doc))
         self.assertIn("requirements", self.snapshot(token="different")["message"])
         self.snapshot_fixture("test", padding="x" * 2000)
-        self.worker.max_payload = 1024
-        self.assertEqual(self.snapshot(token="bigger")["error"], "reply_too_large")
+        self.assertGreater(len(self.snapshot(token="bigger")["problem_json"]), 1024)
         self.assertEqual(self.state()["state"], "running")
 
     def test_shutdown_terminates_independent_snapshot_helper(self):
@@ -898,10 +897,7 @@ class RemoteWorkerTests(unittest.TestCase):
                 self.assertEqual(retained["job"]["outcome"], "optimal")
 
     def test_bad_publications_never_signal_uniqueness_or_break_scheduler(self):
-        self.worker.close()
-        self.worker = SolveWorker(self.executable, max_payload=2048)
-        self.addCleanup(self.worker.close)
-        for fault in ("missing", "unchanged", "alter", "malformed", "oversize", "badreport", "feasible"):
+        for fault in ("missing", "unchanged", "alter", "malformed", "badreport", "feasible"):
             with self.subTest(fault=fault):
                 between, release, _ = self.primary_gated(fault, primary_fault=fault)
                 self.wait_file(between)
@@ -1025,16 +1021,14 @@ class RemoteWorkerTests(unittest.TestCase):
                 if mode == "badbound":
                     self.assertIn("upper bound", result["job"]["message"])
 
-    def test_payload_output_and_retained_job_limits(self):
+    def test_large_saved_output_obeys_retained_job_count(self):
         self.worker.close()
-        self.worker = SolveWorker(self.executable, max_jobs=1, max_payload=2048)
+        self.worker = SolveWorker(self.executable, max_jobs=1)
         self.addCleanup(self.worker.close)
-        self.assertEqual(self.request("submit", problem_json="x" * 2049)["error"], "document_too_large")
         self.submit("oversize")
         result = self.done()
-        self.assertEqual(result["job"]["state"], "failed")
-        self.assertIn("broker payload limit is 2048 bytes", result["job"]["message"])
-        self.assertNotIn("problem_json", result)
+        self.assertEqual(result["job"]["state"], "succeeded")
+        self.assertGreater(len(result["problem_json"]), 100000)
         self.assertEqual(self.submit(job_id="next")["error"], "capacity")
         self.assertTrue(self.request("ack")["ok"])
         self.assertTrue(self.request("status")["ok"])
@@ -1165,33 +1159,25 @@ class RemoteWorkerTests(unittest.TestCase):
             self.assertNotIn("problem_json", self.request("result", job_id))
             self.assertTrue(self.request("ack", job_id)["ok"])
 
-    def test_oversized_final_keeps_the_deliverable_completed_answer(self):
-        self.worker.close()
-        self.worker = SolveWorker(self.executable, max_payload=2048)
-        self.addCleanup(self.worker.close)
-        between, release, _ = self.primary_gated(final_mode="oversize")
+    def test_large_primary_and_final_reports_are_both_deliverable(self):
+        between, release, _ = self.primary_gated(primary_fault="oversize", final_mode="oversize")
         self.wait_file(between)
         primary = self.wait_primary()
+        self.assertGreater(len(primary["problem_json"]), 100000)
+        self.assertEqual(primary["result_kind"], "primary")
         release.touch()
-        failed = self.done()
-        self.assertEqual(failed["job"]["state"], "failed")
-        self.assertIn("broker payload limit is 2048 bytes", failed["job"]["message"])
-        self.assertEqual(failed["problem_json"], primary["problem_json"])
-        self.assertEqual(failed["result_kind"], "primary")
+        final = self.done()
+        self.assertEqual(final["job"]["state"], "succeeded")
+        self.assertEqual(final["result_kind"], "final")
+        self.assertGreater(len(final["problem_json"]), 100000)
         self.assertTrue(self.request("ack")["ok"])
 
-    def test_document_size_follows_broker_limit_without_an_independent_one_mib_cap(self):
-        self.worker.close()
-        self.worker = SolveWorker(self.executable, max_payload=2 * 1024 * 1024)
-        self.addCleanup(self.worker.close)
+    def test_worker_accepts_large_valid_documents(self):
         original = self.model(padding="x" * (1024 * 1024 + 1))
         self.assertTrue(self.request("submit", problem_json=original)["ok"])
         result = self.done()
         self.assertEqual(result["job"]["state"], "succeeded")
         self.assertGreater(len(result["problem_json"]), 1024 * 1024)
-        for limit in (0, -1, True, 1.5, "2048"):
-            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "max_payload"):
-                SolveWorker(self.executable, max_payload=limit)
 
     def test_validation_and_stale_worker_instance_have_no_side_effects(self):
         for request in (None, [], {}, {"op": "unknown"}, {"op": "ping", "unexpected": 1}):

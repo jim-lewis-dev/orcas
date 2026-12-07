@@ -345,7 +345,7 @@ def _live_progress(job, now=None):
 class SolveWorker:
     """Schedule bounded, session-local jobs; only the scheduler touches children."""
 
-    def __init__(self, executable: Path, max_jobs=16, max_payload=None):
+    def __init__(self, executable: Path, max_jobs=16):
         if sys.platform != "linux":
             raise ValueError("The remote solver worker currently requires Linux")
         self.executable = Path(executable).expanduser().resolve()
@@ -353,10 +353,7 @@ class SolveWorker:
             raise ValueError(f"ORCAS executable is missing or not executable: {self.executable}")
         if type(max_jobs) is not int or max_jobs < 1:
             raise ValueError("max_jobs must be a positive integer")
-        if max_payload is not None and (type(max_payload) is not int or max_payload < 1):
-            raise ValueError("max_payload must be a positive integer")
         self.max_jobs = max_jobs
-        self.max_payload = max_payload
         self.instance = uuid.uuid4().hex
         self._condition = threading.Condition(threading.RLock())
         self._jobs: dict[str, _Job] = {}
@@ -637,8 +634,6 @@ class SolveWorker:
                     errors.seek(0)
                     raise ValueError(errors.read(1000).decode("utf-8", errors="replace").strip()
                                      or "Could not validate the incumbent schedule")
-            if self.max_payload is not None and output.stat().st_size > self.max_payload:
-                raise _RequestError("reply_too_large", "Snapshot exceeds the broker payload limit")
             saved = output.read_text(encoding="utf-8")
             outcome, _, uniqueness, _ = _checked_output(original, saved)
             if outcome != "feasible" or uniqueness is not None:
@@ -654,9 +649,6 @@ class SolveWorker:
             encoded = original.encode("utf-8")
         except UnicodeError:
             raise _RequestError("invalid_request", "problem_json must be valid UTF-8 text") from None
-        if self.max_payload is not None and len(encoded) > self.max_payload:
-            raise _RequestError("document_too_large", f"Problem is {len(encoded)} bytes; "
-                                f"the broker payload limit is {self.max_payload} bytes")
         settings = _settings(request.get("settings", {}))
         priority = _priority(request.get("priority", 0))
         fingerprint = hashlib.sha256(encoded + b"\0" + json.dumps(
@@ -789,13 +781,8 @@ class SolveWorker:
             identity = os.fstat(stream.fileno())
             if job.original_identity == (identity.st_dev, identity.st_ino):
                 raise ValueError("ORCAS did not replace the input with a newly saved result")
-            if self.max_payload is not None and identity.st_size > self.max_payload:
-                raise ValueError(f"Saved result is {identity.st_size} bytes; "
-                                 f"the broker payload limit is {self.max_payload} bytes")
-            data = stream.read(-1 if self.max_payload is None else self.max_payload + 1)
+            data = stream.read()
             after = os.fstat(stream.fileno())
-        if self.max_payload is not None and len(data) > self.max_payload:
-            raise ValueError(f"Saved result exceeds the broker payload limit of {self.max_payload} bytes")
         if (identity.st_size, identity.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise ValueError("Saved result changed while being read")
         return data.decode("utf-8")

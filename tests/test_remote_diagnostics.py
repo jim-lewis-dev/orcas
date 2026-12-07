@@ -22,7 +22,7 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         clock = [0.0]
         state = {"index": -1, "handled": [], "replied": [], "closed": False, "starting": True}
         original = [
-            {"type": "in_request", "request_id": str(index),
+            {"type": "in_request", "peer": "client", "request_id": str(index),
              "payload": payload, "deadline": deadlines[index]}
             for index, payload in enumerate(payloads)
         ]
@@ -134,17 +134,15 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         self.assertIn("Could not reply: reply deadline expired", errors)
         self.assertIn("Worker delay: pause; queue=0.00s; handling=0.00s; reply=2.00s", errors)
 
-    def test_failed_reply_and_oversized_reply_fallback_hide_credentials(self):
+    def test_failed_reply_hides_credentials(self):
         message = "nats://name:secret@broker.example:4222 private-token /private/credentials"
         with patch.dict(os.environ, {"NATS_TOKEN": "private-token", "NATS_CREDS": "/private/credentials"}):
-            for error_type in (TimeoutError, remote.MessageTooLarge):
-                with self.subTest(error=error_type.__name__):
-                    state, _, errors = self.run_requests(['{"op":"status"}'], reply_error=error_type(message))
-                    self.assertEqual(len(state["handled"]), 1)
-                    self.assertIn("Could not reply:", errors)
-                    self.assertIn("broker.example:4222", errors)
-                    for secret in ("name:secret", "private-token", "/private/credentials"):
-                        self.assertNotIn(secret, errors)
+            state, _, errors = self.run_requests(['{"op":"status"}'], reply_error=TimeoutError(message))
+            self.assertEqual(len(state["handled"]), 1)
+            self.assertIn("Could not reply:", errors)
+            self.assertIn("broker.example:4222", errors)
+            for secret in ("name:secret", "private-token", "/private/credentials"):
+                self.assertNotIn(secret, errors)
 
 
 if __name__ == "__main__":

@@ -325,11 +325,19 @@ Credentials-file authentication also needs the optional signing dependency:
 .venv/bin/python -m pip install 'nats-py[nkeys]==2.17.0'
 ```
 
-ORCAS uses the actual broker payload limit, including the Messenger envelope.
-Transfers are not split into chunks. A model can fit while its larger result
-does not. An oversized reply does not acknowledge or discard a retained answer;
-an oversized native output can prevent successful result capture. Increase the
-broker's configured limit before submitting workloads that need larger documents.
+Small requests and replies travel in one message. When a model, embedded hint,
+live snapshot, result or queue listing outgrows a message, ORCAS automatically
+transfers it in checked blocks over the same NATS connection. Both ends need
+temporary disk space. The receiver verifies the complete SHA-256 before using
+the data. A worker accepts a submission after verification, and keeps a final
+answer until the client saves and acknowledges it. If a download is interrupted,
+retrieve the answer again with `orcas-remote result JOB`.
+
+The file protocol needs a broker payload limit greater than 4096 bytes. The
+default NATS configuration supports it. On a broker with subject permissions, allow both clients
+and workers to publish and subscribe on `orcas.files.>` in addition to their
+Agent Messenger subjects. Each request has its own reply deadline. Large file
+transfers can take longer while their blocks continue to arrive.
 
 | Symptom | Check |
 |---|---|

@@ -139,10 +139,10 @@ The queue and retained results belong to the worker's current process. They do
 not survive worker exit. Temporary files support the native executable
 interface and do not turn the queue into a durable database.
 
-Requests and responses, including their envelopes, must fit the connected
-NATS server's payload limit. A solved document can be larger than its input.
-Oversize data produces an explicit error rather than silent loss. Network
-request timeouts limit individual communications, not solver runtime.
+Small requests and replies use one broker message. Larger documents travel in
+verified blocks on the same connection. The client acknowledges a terminal
+result after saving it. Network reply deadlines apply to individual requests.
+See the [remote guide](remote_execution.md) for broker permissions and limits.
 
 Memory admission rules, active-time budgets, automatic worker placement,
 migration, and splitting one solve across computers are outside this interface.

@@ -1,3 +1,3 @@
 # Reviewed Agent Messenger revision; its own dependency pins NATS transport.
-agent-messenger @ git+https://github.com/jim-lewis-dev/agent_messenger.git@b3184ae8c655c1836a64faa3b9b3f2e5ada5a3c3
+agent-messenger @ git+https://github.com/jim-lewis-dev/agent_messenger.git@5c109cbdad3b45e6f6ae45ff9c32b72f9252a9bb
 nats-py==2.17.0

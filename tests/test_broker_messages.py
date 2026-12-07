@@ -19,10 +19,11 @@ class BrokerMessageTests(unittest.TestCase):
         return argparse.Namespace(command=command, server="nats://broker.example:4222",
                                   worker="default-worker", request_timeout=5)
 
-    def test_stale_transport_stops_worker_before_registration_but_allows_clients(self):
+    def test_stale_transport_reports_the_install_fix_before_registration_or_client_requests(self):
         modules = {
             "agent_messenger": SimpleNamespace(AgentMessenger=object, AgentMessengerError=OSError,
                                               RequestTimeout=TimeoutError),
+            "nats_file_transfer": SimpleNamespace(NatsFileTransfer=object),
             "nats_transport": SimpleNamespace(NatsTransport=object, NatsTransportError=OSError)
         }
         with patch.dict(sys.modules, modules), patch.object(remote, "NETWORK_ERRORS"), \
@@ -31,7 +32,9 @@ class BrokerMessageTests(unittest.TestCase):
                 with remote.connection(self.arguments("worker")):
                     self.fail("stale worker registered")
             lock.assert_not_called()
-            remote.messaging(worker=False)
+            with self.assertRaisesRegex(remote.RemoteError, r"\./install\.py --remote-only"):
+                with remote.connection(self.arguments()):
+                    self.fail("stale client connected")
 
     def test_initial_failure_does_not_blame_the_default_worker(self):
         args = self.arguments()

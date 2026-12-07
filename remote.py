@@ -4,7 +4,6 @@
 import argparse
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
-import json
 import math
 import os
 from pathlib import Path
@@ -21,6 +20,7 @@ import time
 import uuid
 import unicodedata
 
+from remote_transfer import MARKER, DocumentClient, TransferError, UploadError, WorkerDocuments, decode, encode
 from remote_worker import SolveWorker, parse_problem_json, saved_upper_bound, worker_identity_lock
 from remote_config import DEFAULT_WORKER, checked_server, checked_worker, config_path, display_server, resolve_remote, save_remote
 
@@ -42,10 +42,6 @@ class WorkerError(RemoteError):
     def __init__(self, code, message):
         self.code = code
         super().__init__(f"{code}: {message}")
-
-
-class MessageTooLarge(RemoteError):
-    pass
 
 
 class ConnectionFailure(RemoteError):
@@ -92,53 +88,23 @@ def network_message(args, error, *, phase="request"):
             f"(reply limit {args.request_timeout:g} s): {text}")
 
 
-def encode(value):
-    return json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-
-
-def decode(text):
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate JSON field: " + key)
-            result[key] = value
-        return result
-
-    def constant(value):
-        raise ValueError("non-finite JSON value: " + value)
-
-    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
-
-
-def messaging(*, worker=False):
+def messaging():
     global NETWORK_ERRORS
     try:
         from agent_messenger import AgentMessenger, AgentMessengerError, RequestTimeout
+        from nats_file_transfer import NatsFileTransfer
         from nats_transport import NatsTransport, NatsTransportError
     except ImportError as error:
         raise RemoteError("Remote dependencies are missing. Run ./install.py --remote-only "
                           "from the ORCAS checkout.") from error
-    if worker and not all(hasattr(NatsTransport, name) for name in ("is_connected", "is_closed")):
-        raise RemoteError("The installed NATS transport lacks the connection state needed by this worker. "
+    if not all(hasattr(NatsTransport, name) for name in ("is_connected", "is_closed", "max_payload")):
+        raise RemoteError("The installed NATS transport lacks required connection or payload support. "
                           "Run ./install.py --remote-only from the ORCAS checkout.")
     NETWORK_ERRORS = (OSError, TimeoutError, AgentMessengerError, NatsTransportError)
 
-    class BoundedTransport(NatsTransport):
-        @property
-        def max_payload(self):
-            return self._nc.max_payload
-
-        def publish(self, topic, data, *, timeout=None):
-            # The reviewed, pinned transport owns this nats-py connection.
-            # Inspect its negotiated limit, including Messenger's encoded envelope.
-            limit = self.max_payload
-            if len(data) > limit:
-                raise MessageTooLarge(f"Encoded message is {len(data)} bytes; "
-                                      f"the broker limit is {limit} bytes")
-            return super().publish(topic, data, timeout=timeout)
-
-    return AgentMessenger, BoundedTransport, (AgentMessengerError, NatsTransportError), RequestTimeout
+    if not all(hasattr(NatsFileTransfer, name) for name in ("offer_file", "receive_file", "revoke_file")):
+        raise RemoteError("The installed NATS transport lacks file transfer support. Run ./install.py --remote-only.")
+    return AgentMessenger, NatsTransport, (AgentMessengerError, NatsTransportError), RequestTimeout
 
 
 def check_worker_available(args, request_timeout_error):
@@ -170,7 +136,7 @@ def check_worker_available(args, request_timeout_error):
 
 @contextlib.contextmanager
 def connection(args, on_event=None):
-    AgentMessenger, Transport, errors, request_timeout_error = messaging(worker=args.command == "worker")
+    AgentMessenger, Transport, errors, request_timeout_error = messaging()
     owner = None
     phase = "connect"
     # Keep the local identity lock until Messenger and its transport have closed.
@@ -195,6 +161,8 @@ def connection(args, on_event=None):
             name = args.name if args.command == "worker" else "orcas-client-" + uuid.uuid4().hex[:12]
             owner = AgentMessenger(name, transport, prefix="agents", on_event=on_event,
                                    discovery_groups=("orcas-workers",) if args.command == "worker" else ())
+            if args.command not in ("worker", "probe"):
+                owner = DocumentClient(owner, transport)
             phase = "request"
             yield owner, transport
         except NETWORK_ERRORS as error:
@@ -207,14 +175,6 @@ def connection(args, on_event=None):
                     if args.command == "probe":
                         raise ConnectionFailure(network_message(args, error, phase="shutdown")) from error
                     print(network_message(args, error, phase="shutdown"), file=sys.stderr)
-
-
-def oversized(error):
-    while error is not None:
-        if isinstance(error, MessageTooLarge):
-            return True
-        error = error.__cause__
-    return False
 
 
 def run_worker(args):
@@ -269,7 +229,10 @@ def run_worker(args):
                         return 0
             if stopping.is_set():
                 return 0
-            worker = SolveWorker(args.executable, max_jobs=args.max_jobs, max_payload=transport.max_payload)
+            worker = SolveWorker(args.executable, max_jobs=args.max_jobs)
+            documents = WorkerDocuments(transport, messenger.name, worker.instance,
+                                        lambda error: redacted_error(args, error))
+            lifetime.callback(documents.close)
             broker = display_server(args.server)
             print(f"{messenger.name} ready; broker {broker}; priority queue, one solve at a time.", flush=True)
             connected = True
@@ -287,6 +250,7 @@ def run_worker(args):
                     else:
                         print(f"Broker connection lost: {broker}; reconnecting. "
                               "The worker process and its queue are retained.", file=sys.stderr, flush=True)
+                documents.expire()
                 try:
                     event = events.get(timeout=0.1)
                 except queue.Empty:
@@ -304,27 +268,18 @@ def run_worker(args):
                             "ping", "list", "submit", "status", "result", "stop",
                             "cancel", "ack", "pause", "resume", "priority", "snapshot"):
                         operation = request["op"]
-                    reply = worker.handle(request)
+                    elif isinstance(request, dict) and request.get(MARKER) in ("stage", "use", "fetch", "touch", "release"):
+                        operation = "file " + request[MARKER]
+                    reply = documents.reply(event["peer"], request, worker.handle)
                 except (ValueError, TypeError, RecursionError) as error:
-                    reply = {"ok": False, "instance": worker.instance,
-                             "error": "invalid_request", "message": str(error)[:1000]}
+                    reply = encode({"ok": False, "instance": worker.instance,
+                                    "error": "invalid_request", "message": str(error)[:200]})
                 handled = time.monotonic()
                 try:
-                    messenger.respond(event["request_id"], encode(reply))
+                    messenger.respond(event["request_id"], reply)
                 except Exception as error:
-                    if oversized(error):
-                        try:
-                            messenger.respond(event["request_id"], encode({
-                                "ok": False, "instance": worker.instance,
-                                "error": "reply_too_large",
-                                "message": "The encoded reply exceeds the broker payload limit. "
-                                           "The job and its result remain retained on this worker.",
-                            }))
-                        except Exception as fallback_error:
-                            print(f"Could not reply: {redacted_error(args, fallback_error)}", file=sys.stderr)
-                    else:
-                        # A lost/expired reply does not undo a submission or cancel a solve.
-                        print(f"Could not reply: {redacted_error(args, error)}", file=sys.stderr)
+                    # Losing a reply never undoes an accepted operation.
+                    print(f"Could not reply: {redacted_error(args, error)}", file=sys.stderr)
                 finally:
                     finished = time.monotonic()
                     if queued + finished - started >= 1:
@@ -425,6 +380,8 @@ def matches_selector(job, selector):
 def request(messenger, args, payload):
     try:
         response = messenger.request(args.worker, encode(payload), timeout=args.request_timeout)
+    except TransferError as error:
+        raise type(error)(redacted_error(args, error)) from error
     except NETWORK_ERRORS as error:
         raise ConnectionFailure(network_message(args, error)) from error
     reply = decode(response)
@@ -1265,10 +1222,12 @@ def run_client(args):
                 pending_submission = True
                 try:
                     accepted = request(messenger, args, payload)
+                except UploadError:
+                    pending_submission = False
+                    raise
                 except WorkerError as error:
-                    # A reply-size error happens after the operation; acceptance
-                    # still needs checking when the normal acknowledgement is lost.
-                    pending_submission = error.code == "reply_too_large"
+                    # A reply transfer can fail after the submission was accepted.
+                    pending_submission = error.code == "reply_transfer_failed"
                     raise
                 pending_submission = False
                 accepted_name = accepted["job"]["name"]

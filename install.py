@@ -215,7 +215,7 @@ def require_source_tree(root):
     required = (
         "Makefile", "requirements.txt", "requirements-remote.txt",
         "native_fixes.py",
-        "remote.py", "remote_worker.py", "remote_config.py", "completion.py", "completions/orcas.bash",
+        "remote.py", "remote_worker.py", "remote_transfer.py", "remote_config.py", "completion.py", "completions/orcas.bash",
         "source/main.cpp", "source/echo.cpp",
         "source/wayfinder.cpp", "source/solver_factory.cpp",
         "include/problem_statement.hpp", "include/solver_api.hpp",
@@ -344,7 +344,9 @@ def ensure_remote_python(root, python):
          "-r", root / "requirements-remote.txt"], cwd=root)
     verify = ("from install import installed_remote_pins_match; "
               "from agent_messenger import AgentMessenger; from nats_transport import NatsTransport; "
-              "NatsTransport.is_connected; NatsTransport.is_closed; "
+              "from nats_file_transfer import NatsFileTransfer; "
+              "NatsTransport.is_connected; NatsTransport.is_closed; NatsTransport.max_payload; "
+              "NatsFileTransfer.offer_file; NatsFileTransfer.receive_file; NatsFileTransfer.revoke_file; "
               "raise SystemExit(0 if installed_remote_pins_match() else "
               "'Installed remote dependencies differ from the required pins.')")
     run([python, "-c", verify], cwd=root)

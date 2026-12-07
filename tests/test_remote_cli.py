@@ -1178,9 +1178,9 @@ class RemoteClientTests(unittest.TestCase):
         self.assertNotIn("uncertain", self.stderr.getvalue())
         self.assertNotIn("Accepted", self.stdout.getvalue())
 
-    def test_oversized_acceptance_reply_still_requires_checking_the_job_list(self):
+    def test_failed_acceptance_transfer_still_requires_checking_the_job_list(self):
         code, _ = self.run_client(["run", str(self.source), "-o", str(self.output)], lambda request: {
-            "ok": False, "instance": INSTANCE, "error": "reply_too_large", "message": "The reply is too large"})
+            "ok": False, "instance": INSTANCE, "error": "reply_transfer_failed", "message": "Could not prepare the reply file"})
         self.assertEqual(code, 1)
         self.assertIn("acceptance is uncertain", self.stderr.getvalue())
         self.assertIn("orcas-remote list", self.stderr.getvalue())
