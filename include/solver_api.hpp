@@ -41,6 +41,8 @@ struct SolveOptions {
 	// Optional CP-SAT search observers, in public objective units.
 	std::function<void(double)> on_incumbent;
 	std::function<void(double)> on_best_bound;
+    // Original-unit integer bound from a CP-SAT response. Display bounds are separate.
+    std::function<void(int64_t)> on_exact_upper;
 	// Opt-in owned CP-SAT assignment. The observer must not retain callback state.
 	std::function<void(Solution)> on_solution;
 	std::stop_token stop_token;

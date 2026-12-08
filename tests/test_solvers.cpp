@@ -90,6 +90,30 @@ void check_cooperative_stop(SolverBackend backend, int threads = 1, int variable
         require(result.sol.var_values.empty(), "Unknown interruption must not expose candidate values");
     }
 }
+void check_cp_sat_integer_certificates() {
+    // Maximize offset + 3x + 3y with x + y <= 1. Presolve can move the
+    // offset or divide by the GCD. The source integers must survive both.
+    for (const int64_t offset : {int64_t{-100}, int64_t{0}, (int64_t{1} << 53) + 2}) {
+        NeutralModel model;
+        model.var_domain = {Domain::Int, Domain::Binary, Domain::Binary};
+        model.var_bounds = {{offset, offset}, {0, 1}, {0, 1}};
+        model.objective = {{{0}, 1}, {{1}, 3}, {{2}, 3}};
+        model.constraints.push_back({{{{1}, 1}, {{2}, 1}}, 1, '<'});
+        SolveOptions opts;
+        opts.threads = 1;
+        std::vector<int64_t> bounds;
+        opts.on_exact_upper = [&](int64_t bound) { bounds.push_back(bound); };
+        auto result = solve(SolverBackend::CP_SAT, model, opts);
+        require(result.ok && result.sol.status == SolveStatus::Optimal, "CP-SAT certificate fixture: " + result.err);
+        require(!bounds.empty() && bounds.front() == offset + 6, "Missing original integer domain bound");
+        for (const int64_t bound : bounds)
+            require(bound >= offset + 3, "Integer certificate excluded the native optimum");
+        require(std::find(bounds.begin(), bounds.end(), offset + 3) != bounds.end(),
+                "CP-SAT missed the exact proof for offset " + std::to_string(offset) +
+                ", last certified upper bound " + std::to_string(bounds.back()));
+    }
+}
+
 void check_highs_integer_substitution() {
     // Presolve substitutes x3 = 4*z + 3 for this equation. Binary x3 then
     // gives rounded bounds 0 <= z <= -1: an empty domain, not a solution.
@@ -420,6 +444,7 @@ void check_backend(SolverBackend backend, const std::string &name) {
         check_glpk_large_signed_terms();
         check_glpk_native_boundaries();
     }
+    if (backend == SolverBackend::CP_SAT) check_cp_sat_integer_certificates();
     if (backend == SolverBackend::HIGHS) check_highs_integer_substitution();
     check_cooperative_stop(backend);
     if (backend == SolverBackend::SCIP) {

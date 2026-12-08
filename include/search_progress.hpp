@@ -57,6 +57,13 @@ public:
         dirty_ = true;
     }
 
+    void exact_upper(int64_t value) {
+        std::lock_guard lock(mutex_);
+        if (!maximize_ || (exact_upper_ && *exact_upper_ <= value)) return;
+        exact_upper_ = value;
+        dirty_ = true;
+    }
+
     std::optional<double> best_bound() {
         std::lock_guard lock(mutex_);
         return bound_;
@@ -67,8 +74,10 @@ private:
         auto number = [](std::optional<double> v) {
             return v ? json11::Json(*v) : json11::Json();
         };
-        return json11::Json::object{{"objective", number(objective_)}, {"best_bound", number(bound_)},
+        json11::Json::object result{{"objective", number(objective_)}, {"best_bound", number(bound_)},
                                     {"last_improvement_monotonic", number(improved_at_)}};
+        if (exact_upper_) result["exact_upper"] = std::to_string(*exact_upper_);
+        return result;
     }
 
     // link() for the initial publication refuses to overwrite an existing file.
@@ -120,6 +129,7 @@ private:
     const std::filesystem::path progress_path_, stop_path_;
     const bool maximize_;
     std::stop_source stop_;
+    std::optional<int64_t> exact_upper_;
     std::mutex mutex_;
     std::condition_variable_any wake_;
     std::optional<double> objective_, bound_, improved_at_;

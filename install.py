@@ -215,7 +215,7 @@ def require_source_tree(root):
     required = (
         "Makefile", "requirements.txt", "requirements-remote.txt",
         "native_fixes.py",
-        "remote.py", "remote_worker.py", "remote_transfer.py", "remote_config.py", "completion.py", "completions/orcas.bash",
+        "remote.py", "remote_worker.py", "remote_transfer.py", "portfolio.py", "remote_config.py", "completion.py", "completions/orcas.bash",
         "source/main.cpp", "source/echo.cpp",
         "source/wayfinder.cpp", "source/solver_factory.cpp",
         "include/problem_statement.hpp", "include/solver_api.hpp",

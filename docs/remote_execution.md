@@ -176,6 +176,60 @@ check is interrupted. There is a short polling delay, and solver shutdown,
 validation and saving can take additional time: the budget does not impose a
 hard kill deadline. The worker continues to deliver the final outcome normally.
 
+## Run a CP-SAT portfolio
+
+```bash
+orcas-remote run problems/camera_mission/problem_statement.echo --workers alpha beta --threads 8
+orcas-remote list --all --live
+```
+
+Each listed worker gets the same complete input and hint. Each chooses its own
+schedule using the usual local CP-SAT search. `--threads 8` gives **each**
+worker eight solver threads. Omit it for automatic selection. With `--seed 7`,
+the workers in the example receive seeds 7 and 8. The default starts at 1 and
+the sequence wraps to zero after 2147483647. The submission, detailed status
+and saved result identify the workers and seeds. A speedup depends on the model.
+
+The first listed worker supervises. Use `--supervisor NAME` to select a
+different coordinator. A supervisor runs a search only if it also appears in
+`--workers`. It must be reachable to accept the submission. Available workers
+start immediately. Busy workers join when their queues allow. Each machine
+runs one native solver at a time.
+
+Use the supervisor's job number for the usual controls. For example, if
+`alpha` prints job 1:
+
+```bash
+orcas-remote status 1 --supervisor alpha --live
+orcas-remote get 1 --supervisor alpha -o best.json
+orcas-remote pause 1 --supervisor alpha
+orcas-remote priority 1 10 --supervisor alpha
+orcas-remote resume 1 --supervisor alpha
+orcas-remote stop 1 --supervisor alpha -o final.json
+```
+
+The supervisor retains a validated schedule before ending the race. A native
+optimal result proves the score directly. A validated schedule worth 400 on one
+worker and a certified integer upper bound of 400 on another also prove it.
+Participants report discoveries to the supervisor and continue their own
+search. When only a display bound matches, its worker may be asked to finish
+and return the native integer bound while the schedule owner's search continues.
+A rounded display value alone cannot prove optimality. The saved solution
+records which worker supplied the schedule and which supplied the proof.
+
+With `--uniqueness`, two different validated event-start schedules at the proved
+score establish multiple optima. Otherwise ORCAS checks for another schedule at
+that score using the remaining budget. A time limit applies once to overlapping
+search time. Queues and confirmed pauses do not consume it. On a timeout or a
+graceful stop, the supervisor returns the best validated schedule it has.
+
+A client can detach and reattach to the supervisor. A brief participant outage
+retries the same job and worker session. A worker that loses contact with its
+supervisor for two minutes finishes its accepted search and keeps its result
+temporarily. A restarted worker has a new session. The supervisor continues
+with remaining participants. Worker queues, including the supervisor's retained
+results, live in memory.
+
 ## Progress and copying the best answer
 
 ORCAS maximizes utility. A feasible schedule's **Best** score is a lower bound

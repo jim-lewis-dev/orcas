@@ -1352,6 +1352,151 @@ class RemoteIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(output.read_text())["solution"]["objective"], 1)
         self.assert_removed(worker, job_id)
 
+    def test_portfolio_requires_integer_certificate_and_pins_the_live_witness(self):
+        server = self.start_broker()
+        executable, files = self.incumbent_executable()
+        (files / "export-release").touch()
+        candidate = json.loads(self.candidate_text)
+        seed = candidate["settings"]["random_seed"]
+        first = self.start_worker(server, executable=executable, name="witness")
+        proof_program = self.folder / "proof-solver"
+        certificate = self.folder / "certificate"
+        match = self.folder / "bound-match"
+        proof_program.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys, time\nfrom pathlib import Path\n"
+            "path = Path(sys.argv[sys.argv.index('--progress-file') + 1])\n"
+            "while True:\n"
+            f"    update = {{'best_bound': 26.0 if Path({str(match)!r}).exists() else 27.0}}\n"
+            f"    if Path({str(certificate)!r}).exists(): update['exact_upper'] = '26'\n"
+            "    tmp = path.with_suffix('.tmp')\n"
+            "    tmp.write_text(json.dumps(update))\n"
+            "    os.replace(tmp, path)\n"
+            "    time.sleep(0.05)\n")
+        proof_program.chmod(0o755)
+        second = self.start_worker(server, executable=proof_program, name="proof")
+        identity = uuid.uuid4().hex
+        submission = self.job_request(first, "submit", identity, filename="camera.json",
+                          workers=[first["name"], second["name"]], problem_json=self.camera_text,
+                          settings={"backend": "cp_sat", "seed": seed, "threads": 1, "time_limit": 20})
+        accepted = self.request(first, submission)
+        self.assertTrue(accepted["ok"], accepted)
+        self.assertEqual(self.request(first, submission)["job"]["number"], accepted["job"]["number"])
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            row = self.request(first, self.job_request(first, "status", identity))["job"]
+            if row.get("best_score") == 26 and row["participants"][1]["best_bound"] == 27:
+                break
+            time.sleep(0.05)
+        self.assertEqual(row.get("best_score"), 26, row)
+        self.assertEqual(row["state"], "running")
+        self.assertNotIn("proof", row)
+        status = self.cli(first, "get", str(row["number"]), "-o", self.folder / "copy.json")
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+        self.assertEqual(json.loads((self.folder / "copy.json").read_text())["solution"]["status"], "feasible")
+        self.assertTrue(self.request(first, self.job_request(first, "pause", identity))["ok"])
+        paused = self.wait_state(first, identity, "paused")
+        before = paused["active_seconds"]
+        time.sleep(0.45)
+        again = self.request(first, self.job_request(first, "status", identity))["job"]
+        self.assertAlmostEqual(again["active_seconds"], before, delta=0.15)
+        self.assertTrue(self.request(first, self.job_request(first, "priority", identity, priority=9))["ok"])
+        self.assertTrue(self.request(first, self.job_request(first, "resume", identity))["ok"])
+        match.touch()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            row = self.request(first, self.job_request(first, "status", identity))["job"]
+            if row["participants"][1]["checking_bound"]:
+                break
+            time.sleep(0.05)
+        self.assertTrue(row["participants"][1]["checking_bound"], row)
+        self.assertNotIn("proof", row)
+        certificate.touch()
+        final = self.result(first, identity)
+        self.assertEqual(final["job"]["state"], "succeeded", final)
+        saved = json.loads(final["problem_json"])["solution"]
+        self.assertEqual(saved["portfolio"]["proof"], {
+            "method": "combined", "schedule_worker": first["name"], "bound_worker": second["name"]})
+        self.assertEqual((saved["status"], saved["objective"], saved["best_bound"]), ("optimal", 26, 26))
+        self.assertEqual([j["job_id"] for j in self.jobs(first)], [identity])
+        self.assertEqual(self.jobs(second), [])
+        self.assertTrue(self.request(first, self.job_request(first, "ack", identity))["ok"])
+        self.assertEqual(self.result(first, identity)["problem_json"], final["problem_json"])
+
+    def test_portfolio_waits_for_busy_member_and_keeps_identity_through_broker_restart(self):
+        server = self.start_broker()
+        executable, _ = self.slow_executable(delay=45)
+        alpha = self.start_worker(server, executable=executable, name="portfolio-alpha")
+        beta = self.start_worker(server, executable=executable, name="portfolio-beta")
+        blocker, _, _ = self.submit(beta, priority=8)
+        self.wait_state(beta, blocker, "running")
+        parent = uuid.uuid4().hex
+        submitted = self.request(alpha, self.job_request(alpha, "submit", parent, filename="input.json",
+            workers=[alpha["name"], beta["name"]], problem_json=self.camera_text, settings={"threads": 1}))
+        self.assertTrue(submitted["ok"], submitted)
+
+        def member(worker, expected):
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                rows = [row for row in self.jobs(worker) if row.get("parent", {}).get("job_id") == parent]
+                if rows and rows[0]["state"] == expected:
+                    self.assertEqual(len(rows), 1)
+                    return rows[0]
+                time.sleep(0.08)
+            self.fail(f"Participant on {worker['name']} did not become {expected}")
+
+        a = member(alpha, "running")
+        b = member(beta, "queued")
+        observer, log = self.start_cli(alpha, "status", str(submitted["job"]["number"]), "--live")
+        self.wait_log(observer, log, "Phase: Solving")
+        broker, config, broker_log = self.brokers[server]
+        with self.assertLogs("nats_transport", level="WARNING"):
+            try:
+                self.stop_process(broker)
+                self.wait_log(observer, log, "Monitoring interrupted:", timeout=10)
+            finally:
+                replacement = subprocess.Popen([self.broker_binary, "-c", str(config)],
+                                               stdout=broker_log, stderr=broker_log)
+                self.addCleanup(self.stop_process, replacement)
+                self.addCleanup(alpha["client"].close)
+                self.addCleanup(beta["client"].close)
+            self.wait_log(observer, log, "Monitoring resumed:", timeout=20)
+        self.assertEqual(member(alpha, "running")["pid"], a["pid"])
+        self.assertEqual(member(beta, "queued")["job_id"], b["job_id"])
+        self.assertTrue(self.request(alpha, self.job_request(alpha, "priority", parent, priority=12))["ok"])
+        self.assertEqual(member(beta, "running")["job_id"], b["job_id"])
+        self.wait_state(beta, blocker, "paused")
+        self.assertTrue(self.request(alpha, self.job_request(alpha, "cancel", parent))["ok"])
+        self.assertEqual(self.result(alpha, parent)["job"]["state"], "cancelled")
+        self.wait_state(beta, blocker, "running")
+        self.assertEqual([row["job_id"] for row in self.jobs(beta)], [blocker])
+        self.assertEqual([row["job_id"] for row in self.jobs(alpha)], [parent])
+
+    def test_portfolio_transfers_large_problem_and_runs_uniqueness(self):
+        server = self.start_broker(max_payload=8192)
+        first = self.start_worker(server, name="portfolio-a")
+        second = self.start_worker(server, name="portfolio-b")
+        supervisor = self.start_worker(server, name="portfolio-supervisor")
+        problem = self.large_camera()
+        source = self.folder / "large.json"
+        source.write_text(json.dumps(problem))
+        answer = self.folder / "answer.json"
+        result = subprocess.run([
+            sys.executable, str(REMOTE), "run", str(source), "--workers", first["name"], second["name"],
+            "--supervisor", supervisor["name"], "--server", server, "--threads", "2", "--seed", "7",
+            "--uniqueness", "--time-limit", "25", "-o", str(answer)],
+            cwd=self.folder, env=self.test_env, capture_output=True, text=True, timeout=40)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        saved = json.loads(answer.read_text())
+        self.assertEqual(saved["event_dictionary"], problem["event_dictionary"])
+        sol = saved["solution"]
+        self.assertEqual((sol["status"], sol["objective"], sol["best_bound"]), ("optimal", 26, 26))
+        self.assertEqual(sol["uniqueness"]["status"], json.loads(self.final_text)["solution"]["uniqueness"]["status"])
+        self.assertEqual([p["seed"] for p in sol["portfolio"]["workers"]], [7, 8])
+        self.assertIn(sol["portfolio"]["proof"]["method"], {"native", "integer", "combined"})
+        for worker in first, second, supervisor:
+            self.assertEqual(self.jobs(worker), [])
+
     def test_multi_block_model_embedded_hint_and_expanded_answer_on_an_eight_kib_broker(self):
         worker = self.start_worker(self.start_broker(max_payload=8192))
         source = self.folder / "large.json"

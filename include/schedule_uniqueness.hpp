@@ -108,6 +108,33 @@ inline bool public_variables(const NeutralModel &model, std::set<int> &variables
 
 } // namespace detail
 
+// The caller has validated the public schedule and its integer score.
+template <typename IsSelected>
+inline bool exclude_public_starts(const NeutralModel &base, IsSelected selected,
+                                  std::int64_t objective, NeutralModel &check, std::string &err) {
+    std::set<int> variables;
+    if (!detail::public_variables(base, variables, err)) return false;
+
+    NeutralModel candidate = base;
+    candidate.solution_hint.clear(); // The primary assignment is now excluded.
+    candidate.constraints.push_back({base.objective, objective, '='});
+    LinearConstraint different{{}, 1, '>'};
+    different.terms.reserve(variables.size());
+    for (int variable : variables) {
+        if (selected(variable)) {
+            different.terms.push_back({{variable}, -1});
+            --different.rhs;
+        } else {
+            different.terms.push_back({{variable}, 1});
+        }
+    }
+    // With no public variables, the empty schedule is the only schedule.
+    // The resulting 0 >= 1 row also expresses this to a solver.
+    candidate.constraints.push_back(std::move(different));
+    check = std::move(candidate);
+    return true;
+}
+
 // Keep the proven integer objective and exclude only the public start decisions.
 // Resource levels, reward-credit variables and other auxiliaries may differ
 // without constituting a second schedule. Failed builds leave `check` unchanged.
@@ -121,27 +148,8 @@ inline bool build_unique_check(const NeutralModel &base, const Solution &optimum
     if (!detail::assignment(base, optimum.var_values, actual, err)) return false;
     if (actual != objective)
         return detail::fail(err, "uniqueness check: primary integer objective does not match its schedule score");
-    std::set<int> variables;
-    if (!detail::public_variables(base, variables, err)) return false;
-
-    NeutralModel candidate = base;
-    candidate.solution_hint.clear(); // The primary assignment is now excluded.
-    candidate.constraints.push_back({base.objective, objective, '='});
-    LinearConstraint different{{}, 1, '>'};
-    different.terms.reserve(variables.size());
-    for (int variable : variables) {
-        if (optimum.var_values[variable] == 1) {
-            different.terms.push_back({{variable}, -1});
-            --different.rhs;
-        } else {
-            different.terms.push_back({{variable}, 1});
-        }
-    }
-    // With no public variables, the empty schedule is the only schedule.
-    // The resulting 0 >= 1 row also expresses this to a solver.
-    candidate.constraints.push_back(std::move(different));
-    check = std::move(candidate);
-    return true;
+    return exclude_public_starts(base, [&](int variable) { return optimum.var_values[variable] == 1; },
+                                 objective, check, err);
 }
 
 // A witness needs no optimality proof from the second solve: the equality

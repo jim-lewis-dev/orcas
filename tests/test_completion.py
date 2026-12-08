@@ -98,6 +98,16 @@ class CompletionTests(unittest.TestCase):
             self.assertEqual(self.complete(line, len("orcas-remote list --worker al")), ["alpha"])
             self.assertEqual(query.call_args.args, ("workers", {"server": "nats://one:4222"}))
 
+    def test_portfolio_worker_lists_and_supervisor_job_completion(self):
+        with patch.object(completion, "live_candidates", return_value=["alpha", "beta", "bravo"]):
+            self.assertEqual(self.complete("orcas-remote run a.json --workers alpha b"), ["beta", "bravo"])
+            self.assertNotIn("alpha", self.complete("orcas-remote run a.json --workers alpha "))
+            self.assertIn("--threads", self.complete("orcas-remote run a.json --workers alpha beta --th"))
+            self.assertEqual(self.complete("orcas-remote run a.json --workers alpha beta --supervisor br"), ["bravo"])
+        with patch.object(completion, "live_candidates", return_value=["2", "camera-00002"]) as candidates:
+            self.assertEqual(self.complete("orcas-remote status --supervisor beta cam"), ["camera-00002"])
+            self.assertEqual(candidates.call_args.args, ("jobs", {"supervisor": "beta"}))
+
     def test_all_job_commands_offer_numbers_and_full_names_without_mutation(self):
         commands = ("status", "result", "get", "pause", "resume", "priority", "cancel", "stop")
         for command in commands:

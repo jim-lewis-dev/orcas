@@ -32,6 +32,7 @@ LOG_LIMIT = 8192
 PRIMARY_POLL_SECONDS = 0.1
 INT_MAX = 2147483647
 COPY_RETENTION_SECONDS = 120
+PARTICIPANT_LEASE = 120
 
 
 def _worker_lock_key(server, name):
@@ -119,6 +120,10 @@ class _Job:
     exit_seen: float | None = None
     folder: tempfile.TemporaryDirectory | None = None
     model: Path | None = None
+    portfolio: object | None = None
+    parent: dict | None = None
+    lease_until: float = 0.0
+    exact_upper: int | None = None
     original_fd: int | None = None
     original_identity: tuple | None = None
     tails: list = field(default_factory=lambda: [bytearray(), bytearray()])
@@ -335,6 +340,11 @@ def _live_progress(job, now=None):
             job.progress_objective = score
             job.improvement_active_seconds = _active_at(job, changed, now)
             result["seconds_since_improvement"] = _improvement_age(job, now)
+    certificate = values.get("exact_upper")
+    if isinstance(certificate, str) and re.fullmatch(r"-?(?:0|[1-9][0-9]{0,18})", certificate):
+        value = int(certificate)
+        if -(1 << 63) <= value < (1 << 63):
+            job.exact_upper = value if job.exact_upper is None else min(job.exact_upper, value)
     bound = values.get("best_bound")
     if (type(bound) in {int, float} and -sys.float_info.max <= bound <= sys.float_info.max
             and ("best_score" not in result or bound >= score)):
@@ -365,6 +375,8 @@ class SolveWorker:
         self._delivered: dict[str, tuple[_Job, float]] = {}
         self._next_receipt_cleanup = 0.0
         self._observed_versions = {}
+        self.peer_connection = None
+        self.name = None
         self._exports = ThreadPoolExecutor(max_workers=1, thread_name_prefix="orcas-snapshot")
         self._export_lock = threading.Lock()
         self._export_child = None
@@ -410,6 +422,15 @@ class SolveWorker:
                 result["objective"] = job.objective
             if job.uniqueness is not None:
                 result["uniqueness"] = job.uniqueness
+        if job.portfolio:
+            result.update(job.portfolio.details())
+        if job.parent:
+            result.update(parent=job.parent)
+            if job.exact_upper is not None and job.parent["stage"] == "search":
+                result["exact_upper"] = job.exact_upper
+            result["active_periods"] = [
+                [start - job.submitted, None if end is None else end - job.submitted]
+                for start, end, _ in job.active_periods]
         return result
 
     def _reply(self, **fields):
@@ -427,14 +448,14 @@ class SolveWorker:
                     raise _RequestError("invalid_request", "Request must be an object")
                 op = request.get("op")
                 if not isinstance(op, str) or op not in {
-                        "ping", "list", "submit", "status", "result", "stop", "cancel", "ack", "pause", "resume", "priority", "snapshot"}:
+                        "ping", "list", "submit", "status", "result", "stop", "cancel", "ack", "pause", "resume", "priority", "snapshot", "release_snapshot"}:
                     raise _RequestError("invalid_request", "Unknown operation")
                 fields = {"op"} if op == "ping" else {"op", "instance"}
                 if op == "submit":
-                    fields |= {"job_id", "problem_json", "settings", "priority", "filename"}
+                    fields |= {"job_id", "problem_json", "settings", "priority", "filename", "workers", "parent"}
                 elif op == "ack":
                     fields.add("job_id")
-                elif op == "snapshot":
+                elif op in {"snapshot", "release_snapshot"}:
                     fields |= {"job_id", "request_id"}
                 elif op not in {"ping", "list"}:
                     fields |= {"job_id", "job"}
@@ -445,10 +466,13 @@ class SolveWorker:
                 if op == "ping":
                     counts = {"running": 0, "queued": 0, "paused": 0, "held": 0}
                     for job in self._jobs.values():
-                        if job.state in counts:
+                        if not job.portfolio and job.state in counts:
                             counts["held" if job.held and job.state != "running" else job.state] += 1
-                    return self._reply(active_job=self._active, retained_jobs=len(self._jobs),
+                    return self._reply(active_job=self._active, retained_jobs=sum(
+                                       not (j.parent and j.parent["instance"] == self.instance)
+                                       for j in self._jobs.values()),
                                        max_jobs=self.max_jobs, keep_best=True, snapshot=True,
+                                       portfolio=self.peer_connection is not None,
                                        hardware=_hardware(), job_counts=counts, backend_options=sorted(BACKENDS),
                                        observed_backend_versions=dict(self._observed_versions))
                 if request.get("instance") != self.instance:
@@ -458,6 +482,14 @@ class SolveWorker:
                         self._jobs.values(), key=lambda job: (-job.priority, job.order))])
                 if op == "snapshot":
                     return self._copy_snapshot(request)
+                if op == "release_snapshot":
+                    token = request.get("request_id")
+                    if not isinstance(token, str):
+                        raise _RequestError("invalid_request", "Expected a snapshot request ID")
+                    copy = self._copies.get(token)
+                    if copy and copy.job["job_id"] == request.get("job_id") and copy.future.done():
+                        del self._copies[token]
+                    return self._reply(acknowledged=token)
                 if op in {"submit", "ack"}:
                     job_id = request.get("job_id")
                     if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id):
@@ -474,7 +506,17 @@ class SolveWorker:
                     # already attached client receive the same final outcome.
                     return self._reply(acknowledged=job_id)
                 job = self._find_job(request)
-                if op == "stop" and job.state not in TERMINAL:
+                if job.parent and "job" in request and op in {"pause", "resume", "priority", "stop", "cancel"}:
+                    raise _RequestError("portfolio_member", f"Control job {job.parent['number']} "
+                                        f"on --supervisor {job.parent['worker']}")
+                if job.parent and "job_id" in request and op == "status":
+                    job.lease_until = time.monotonic() + PARTICIPANT_LEASE
+                if op == "stop" and job.portfolio and job.state not in TERMINAL:
+                    if job.state == "cancelling":
+                        raise _RequestError("job_cancelling", "Cancellation is already in progress")
+                    job.keep_best_requested = True
+                    job.held = False
+                elif op == "stop" and job.state not in TERMINAL:
                     if job.state == "cancelling":
                         raise _RequestError("job_cancelling", "Cancellation is already in progress")
                     if job.process is None:
@@ -487,11 +529,11 @@ class SolveWorker:
                         job.priority = _priority(request.get("priority"))
                     else:
                         job.held = op == "pause"
-                        if job.process is None:
+                        if job.process is None and not job.portfolio:
                             job.state = "paused" if job.held else "queued"
                 if op == "cancel" and job.state not in TERMINAL:
                     job.state = "cancelling"
-                    if job.process is None:
+                    if job.process is None and not job.portfolio:
                         self._finish(job)
                 self._condition.notify()
                 reply = self._reply(job=self._snapshot(job))
@@ -562,6 +604,8 @@ class SolveWorker:
             if len(self._copies) >= max(16, self.max_jobs):
                 raise _RequestError("snapshot_busy", "Too many recent snapshot requests; retry shortly")
             published = job.result or job.primary
+            if published is None and job.portfolio and job.portfolio.best is not None:
+                published = job.portfolio._document()
             if published is not None:
                 future = Future()
                 future.set_result(published)
@@ -651,8 +695,13 @@ class SolveWorker:
             raise _RequestError("invalid_request", "problem_json must be valid UTF-8 text") from None
         settings = _settings(request.get("settings", {}))
         priority = _priority(request.get("priority", 0))
+        workers, parent = request.get("workers"), request.get("parent")
+        extra = {}
+        if "workers" in request or "parent" in request:
+            from portfolio import validate_submission
+            extra = validate_submission(self, workers, parent, encoded, settings)
         fingerprint = hashlib.sha256(encoded + b"\0" + json.dumps(
-            {"settings": settings, "priority": priority, "filename": filename}, sort_keys=True).encode()).hexdigest()
+            {"settings": settings, "priority": priority, "filename": filename, **extra}, sort_keys=True).encode()).hexdigest()
         previous = self._jobs.get(job_id)
         if previous is not None:
             if previous.fingerprint != fingerprint:
@@ -661,12 +710,30 @@ class SolveWorker:
         self._expire_deliveries(time.monotonic())
         if job_id in self._delivered:
             raise _RequestError("conflict", "This job_id was already delivered; new work needs a new job_id")
-        if len(self._jobs) >= self.max_jobs:
+        # The supervisor and its own participant represent one retained user job.
+        local_group = self._jobs.get(parent["job_id"]) if parent and parent["instance"] == self.instance else None
+        local_child = local_group and local_group.portfolio and any(
+            p.job_id == job_id and p.name == self.name for p in local_group.portfolio.members)
+        if parent and parent["instance"] == self.instance and not local_child:
+            raise _RequestError("invalid_request", "This supervisor has no such participant")
+        if not local_child and sum(not (j.parent and j.parent["instance"] == self.instance)
+                                   for j in self._jobs.values()) >= self.max_jobs:
             raise _RequestError("capacity", "Job capacity reached; finish or retrieve existing jobs before submitting more")
         self._sequence += 1
         name = f"{Path(filename).stem or filename}-{self._sequence:05d}"
         job = _Job(job_id, fingerprint, settings, original, priority, self._sequence, filename, name)
+        if parent:
+            job.parent = dict(parent)
+            job.lease_until = time.monotonic() + PARTICIPANT_LEASE
         self._jobs[job_id] = job
+        if workers:
+            from portfolio import Portfolio
+            job.portfolio = Portfolio(self, job, workers)
+            try:
+                job.portfolio.start()
+            except RuntimeError as error:
+                del self._jobs[job_id]
+                raise _RequestError("worker_failed", f"Could not start portfolio: {error}") from error
         self._condition.notify()
         return self._reply(job=self._snapshot(job))
 
@@ -757,7 +824,9 @@ class SolveWorker:
             for key, flag in (("threads", "--threads"), ("seed", "--seed")):
                 if key in job.settings:
                     argv += [flag, str(job.settings[key])]
-            if job.settings.get("uniqueness"):
+            if job.parent:
+                argv.append("--portfolio-uniqueness" if job.parent["stage"] == "uniqueness" else "--portfolio-progress")
+            elif job.settings.get("uniqueness"):
                 argv.append("--uniqueness")
             if job.settings["backend"] == "cp_sat":
                 argv += ["--progress-file", "progress.json",
@@ -775,6 +844,15 @@ class SolveWorker:
             self._finish(job, str(error))
 
     def _saved_output(self, job):
+        if job.parent and job.parent["stage"] == "uniqueness":
+            from portfolio import exact_json
+            evidence = parse_problem_json((Path(job.folder.name) / "uniqueness.json").read_text())
+            document = parse_problem_json(job.original)
+            if (not isinstance(evidence, dict) or type(evidence.get("objective")) is not int
+                    or evidence["objective"] != document["solution"]["objective"]):
+                raise ValueError("Uniqueness evidence has a different score")
+            document["solution"]["uniqueness"] = evidence["uniqueness"]
+            return exact_json(document)
         # Inspect the opened file, not a pathname stat that can race the solver's
         # atomic replacements. The held original descriptor prevents inode reuse.
         with job.model.open("rb") as stream:
@@ -833,7 +911,8 @@ class SolveWorker:
                         reason = "Time limit reached" if job.stop_reason == "time_limit" else "Stopped"
                         error = f"{reason} before a feasible schedule was available; no result was saved."
                     elif any(f"Error: unknown option: {flag}" in job.stderr
-                             for flag in ("--progress-file", "--incumbent-file", "--stop-file")):
+                             for flag in ("--progress-file", "--incumbent-file", "--stop-file",
+                                          "--portfolio-progress", "--portfolio-uniqueness")):
                         error = "The worker's bin/orcas is older than remote_worker.py; rebuild bin/orcas on the worker."
                 else:
                     saved = self._saved_output(job)
@@ -872,7 +951,19 @@ class SolveWorker:
             self._expire_copies(now)
             self._expire_deliveries(now)
             self._next_receipt_cleanup = now + 1
-        for job in self._jobs.values():
+        for job in list(self._jobs.values()):
+            if job.parent and now >= job.lease_until:
+                if job.state in TERMINAL:
+                    self._remember_delivery(job)
+                    del self._jobs[job.job_id]
+                    continue
+                if job.state != "cancelling" and not job.keep_best_requested:
+                    if job.process is not None:
+                        self._request_keep_best(job)
+                    else:
+                        job.state = "cancelling"
+                        self._finish(job)
+                job.lease_until = now + PARTICIPANT_LEASE
             if job.process is None:
                 continue
             self._drain(job)
@@ -909,7 +1000,7 @@ class SolveWorker:
 
     def _schedule(self):
         eligible = [job for job in self._jobs.values()
-                    if job.state in {"queued", "running", "paused"} and not job.held]
+                    if not job.portfolio and job.state in {"queued", "running", "paused"} and not job.held]
         # A stopped search may need a short turn on the single solver slot to
         # write and validate its incumbent, even if it was previously preempted.
         candidate = min(eligible, key=lambda job: (not job.keep_best_requested, -job.priority, job.order), default=None)
@@ -970,6 +1061,14 @@ class SolveWorker:
                             self._failure += f"; could not release {job.job_id}: {cleanup_error}"
 
     def close(self):
+        with self._condition:
+            groups = [job.portfolio for job in self._jobs.values() if job.portfolio and job.state not in TERMINAL]
+            for group in groups:
+                group.shutting_down = True
+                group.job.state = "cancelling"
+            self._condition.notify_all()
+        for group in groups:
+            group.join(timeout=5)
         with self._condition:
             self._closed = True
             for job in self._jobs.values():

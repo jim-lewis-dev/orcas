@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <atomic>
 #include <string>
 #include <vector>
 #include <memory>
@@ -8,6 +9,37 @@
 #include "ortools/sat/swig_helper.h"
 #include <limits>
 #include <cmath>
+
+namespace {
+template <typename Value>
+std::optional<int64_t> exact_objective(const NeutralModel &model, Value value) {
+    __int128_t sum = 0;
+    for (const auto &term : model.objective) {
+        const auto product = static_cast<__int128_t>(term.coef) * value(term);
+        if (__builtin_add_overflow(sum, product, &sum)) return std::nullopt;
+    }
+    if (sum < std::numeric_limits<int64_t>::min() || sum > std::numeric_limits<int64_t>::max())
+        return std::nullopt;
+    return static_cast<int64_t>(sum);
+}
+
+void publish_integer_bound(const operations_research::sat::CpSolverResponse &response,
+                           const SolveOptions &options, bool observed_bound = false) {
+    using Status = operations_research::sat::CpSolverStatus;
+    if (!options.on_exact_upper || (response.status() != Status::FEASIBLE &&
+                                    response.status() != Status::OPTIMAL &&
+                                    !(observed_bound && response.status() == Status::UNKNOWN))) return;
+    // Maximize(expr) negates the original integer coefficients. OR-Tools' response
+    // maps its presolved integer bound back to that original expression, including
+    // objective substitutions and GCD scaling. A presolve-only response can lack
+    // objective metadata; require agreement before publishing a certificate.
+    const int64_t lower = response.inner_objective_lower_bound();
+    if (lower == std::numeric_limits<int64_t>::min() || (lower == 0 && !observed_bound)) return;
+    const int64_t upper = -lower;
+    if (static_cast<double>(upper) == response.best_objective_bound())
+        options.on_exact_upper(upper);
+}
+} // namespace
 
 std::string cp_sat_solver_version() {
     return "CP-SAT " + operations_research::OrToolsVersionString();
@@ -177,15 +209,27 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 	p.set_log_subsolver_statistics(opts.log_subsolver_statistics);
 	p.set_log_to_stdout(opts.log_to_stdout);	// if false, logs go to stderr
 
+    // The original objective box already gives an integer certificate before
+    // either machine finds a schedule. Overflow simply leaves it unavailable.
+    if (opts.on_exact_upper && model.maximize) {
+        const auto upper = exact_objective(model, [&](const LinearTerm &term) {
+            const auto &bounds = model.var_bounds[term.v.idx];
+            return term.coef >= 0 ? bounds.second : bounds.first;
+        });
+        if (upper) opts.on_exact_upper(*upper);
+    }
+    std::atomic<bool> observed_bound{false};
     CpSolverResponse response;
-    if (opts.stop_token.stop_possible() || opts.on_incumbent || opts.on_best_bound || opts.on_solution) {
+    if (opts.stop_token.stop_possible() || opts.on_incumbent || opts.on_best_bound || opts.on_solution || opts.on_exact_upper) {
         // SolveWrapper owns the thread-safe time limit from construction. Its
         // StopSearch() can run independently of solution/bound callbacks.
         class IncumbentObserver final : public operations_research::sat::SolutionCallback {
         public:
             IncumbentObserver(const SolveOptions &opts, const std::vector<IntVar> &vars,
-                              const Solution &metadata) : opts_(opts), vars_(vars), metadata_(metadata) {}
+                              const Solution &metadata, bool maximize, const std::atomic<bool> &observed)
+                : opts_(opts), vars_(vars), metadata_(metadata), maximize_(maximize), observed_(observed) {}
             void OnSolutionCallback() const override {
+                if (maximize_) publish_integer_bound(Response(), opts_, observed_.load(std::memory_order_relaxed));
                 if (opts_.on_solution) {
                     Solution candidate;
                     candidate.status = SolveStatus::Feasible;
@@ -206,11 +250,16 @@ bool CPSatBackend::Solve(const NeutralModel &model,
             const SolveOptions &opts_;
             const std::vector<IntVar> &vars_;
             const Solution &metadata_;
-        } observer(opts, vars, sol);
+            bool maximize_;
+            const std::atomic<bool> &observed_;
+        } observer(opts, vars, sol, model.maximize, observed_bound);
         operations_research::sat::SolveWrapper search;
         search.SetParameters(p);
-        if (opts.on_incumbent || opts.on_solution) search.AddSolutionCallback(observer);
-        if (opts.on_best_bound) search.AddBestBoundCallback(opts.on_best_bound);
+        if (opts.on_incumbent || opts.on_solution || opts.on_exact_upper) search.AddSolutionCallback(observer);
+        if (opts.on_best_bound || opts.on_exact_upper) search.AddBestBoundCallback([&](double bound) {
+            observed_bound.store(true, std::memory_order_relaxed);
+            if (opts.on_best_bound) opts.on_best_bound(bound);
+        });
         std::stop_callback interrupt(opts.stop_token, [&] { search.StopSearch(); });
         response = search.Solve(builder.Build());
     } else {
@@ -219,6 +268,7 @@ bool CPSatBackend::Solve(const NeutralModel &model,
         response = SolveCpModel(builder.Build(), &m);
     }
 
+	if (model.maximize) publish_integer_bound(response, opts, observed_bound.load(std::memory_order_relaxed));
 	switch (response.status()) {
 		case CpSolverStatus::OPTIMAL: sol.status = SolveStatus::Optimal; break;
 		case CpSolverStatus::FEASIBLE: sol.status = SolveStatus::Feasible; break;
@@ -243,6 +293,14 @@ bool CPSatBackend::Solve(const NeutralModel &model,
 		sol.var_values.clear();
 		return fail(SolveStatus::Error, "CP-SAT returned a non-finite objective");
 	}
+    if (opts.on_exact_upper && model.maximize && sol.status == SolveStatus::Optimal) {
+        // Presolve can eliminate the objective entirely. A native optimal
+        // assignment still gives its exact score in the original model.
+        const auto score = exact_objective(model, [&](const LinearTerm &term) {
+            return sol.var_values[term.v.idx];
+        });
+        if (score) opts.on_exact_upper(*score);
+    }
 	sol.best_bound = response.best_objective_bound();
 	return true;
 }

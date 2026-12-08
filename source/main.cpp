@@ -194,6 +194,7 @@ static bool solve_with_guidance(const ProblemStatement &problem, NeutralModel &m
         // candidate from this restricted search belongs in primary progress.
         seed_options.on_incumbent = {};
         seed_options.on_best_bound = {};
+        seed_options.on_exact_upper = {};
         seed_options.on_solution = {};
         seed_options.time_limit_seconds = options.time_limit_seconds > 0
             ? std::min(1.0, options.time_limit_seconds * 0.1) : 1.0;
@@ -324,7 +325,7 @@ static Json::object report_uniqueness(const ProblemStatement &problem, const Neu
                               const Solution &optimum, long long objective,
                               const EventTimeline &original, const SolveOptions &options,
                               int time_limit, ISolverBackend &backend,
-                              SolverJobControl *job = nullptr) {
+                              SolverJobControl *job = nullptr, const std::set<int> *public_starts = nullptr) {
     const auto started = Clock::now();
     auto report = [&](const char *status, const char *explanation = "",
                       const EventTimeline *alternative = nullptr) {
@@ -336,7 +337,7 @@ static Json::object report_uniqueness(const ProblemStatement &problem, const Neu
         if (alternative) result["alternative_event_timeline"] = alternative->to_json();
         return result;
     };
-    if (optimum.status != SolveStatus::Optimal) {
+    if (!public_starts && optimum.status != SolveStatus::Optimal) {
         return report("not_checked", "the primary optimum is not proved");
     }
     if ((job && job->stop_requested()) || options.stop_token.stop_requested()) {
@@ -344,7 +345,11 @@ static Json::object report_uniqueness(const ProblemStatement &problem, const Neu
     }
     std::string error;
     NeutralModel check;
-    if (!schedule_uniqueness::build_unique_check(model, optimum, objective, check, error)) {
+    const bool built = public_starts
+        ? schedule_uniqueness::exclude_public_starts(model, [&](int var) { return public_starts->count(var); },
+                                                   objective, check, error)
+        : schedule_uniqueness::build_unique_check(model, optimum, objective, check, error);
+    if (!built) {
         std::cerr << "Uniqueness analysis error: " << error << "\n";
         return report("error");
     }
@@ -357,6 +362,7 @@ static Json::object report_uniqueness(const ProblemStatement &problem, const Neu
     SolveOptions analysis_options = options;
     analysis_options.on_incumbent = {};
     analysis_options.on_best_bound = {};
+    analysis_options.on_exact_upper = {};
     analysis_options.on_solution = {};
     analysis_options.time_limit_seconds = time_limit > 0 ? time_limit - seconds_since(started) : 0;
     if (time_limit > 0 && analysis_options.time_limit_seconds <= 0) {
@@ -624,6 +630,7 @@ int main(int argc, char** argv) {
 	std::filesystem::path input_path, lock_path, progress_path, stop_path, incumbent_path;
 	bool input_set = false;
     bool uniqueness_requested = false;
+    bool portfolio_progress = false, portfolio_uniqueness = false;
     int uniqueness_time_limit = 0;
 
 	// Minimal flag parser:
@@ -736,6 +743,14 @@ int main(int argc, char** argv) {
 			continue;
 		}
 
+        if (a == "--portfolio-progress") {
+            portfolio_progress = true;
+            continue;
+        }
+        if (a == "--portfolio-uniqueness") {
+            portfolio_uniqueness = true;
+            continue;
+        }
         if (a == "--uniqueness") {
             if (uniqueness_requested) {
                 std::cerr << "Error: specify --uniqueness or --uniqueness-time-limit only once\n";
@@ -919,6 +934,7 @@ int main(int argc, char** argv) {
         }
         opts.on_incumbent = [&](double value) { progress->incumbent(value); };
         opts.on_best_bound = [&](double value) { progress->bound(value); };
+        if (portfolio_progress && model.maximize) opts.on_exact_upper = [&](int64_t value) { progress->exact_upper(value); };
     }
     std::optional<ScheduleCandidate> saved_candidate;
     if (root.object_items().count("solution")) {
@@ -1014,6 +1030,30 @@ int main(int argc, char** argv) {
 		std::cerr << "Status: error\nUnsupported backend\n";
 		return 1;
 	}
+    // A supervisor has already proved the score on the same model. Replay the
+    // witness here and solve only the existing fixed-score exclusion question.
+    if (portfolio_uniqueness) {
+        if (!saved_candidate || opts.backend != SolverBackend::CP_SAT ||
+            root["solution"]["objective"] != Json(static_cast<double>(saved_candidate->objective))) {
+            std::cerr << "Status: error\nInvalid portfolio uniqueness witness\n";
+            return 1;
+        }
+        std::set<int> selected;
+        for (const auto &[var, value] : model.solution_hint)
+            if (value == 1) selected.insert(var.idx);
+        Solution witness;
+        witness.status = SolveStatus::Feasible;
+        // This private check answers only the fixed-score question. Only the
+        // supervisor holds the independent proof that this score is optimal.
+        const auto report = report_uniqueness(init, model, witness, saved_candidate->objective,
+            saved_candidate->events, opts, 0, *backend, &job, &selected);
+        const Json evidence = Json::object{{"objective", static_cast<double>(saved_candidate->objective)},
+                                           {"uniqueness", report}};
+        if (incumbent_snapshot::atomic_write("uniqueness.json", evidence.dump() + "\n", true)) return 0;
+        std::cerr << "Status: error\nCould not publish the portfolio uniqueness evidence\n";
+        return 1;
+    }
+
 	const auto solve_start = Clock::now();
     struct LiveCandidate {
         Solution solution;

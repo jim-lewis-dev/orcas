@@ -143,6 +143,11 @@ The [remote guide](docs/remote_execution.md) covers all commands and saved defau
 [Optional startup after reboot](docs/install.md#optional-automatic-worker-startup)
 keeps a worker available without an open terminal.
 
+For a CP-SAT portfolio, give one job to several named workers with
+`orcas-remote run MODEL --workers alpha beta`. Each searches the complete model
+with its own seed. The supervisor keeps the best schedule and can combine it
+with another worker's proof. [Portfolio commands and proof rules](docs/remote_execution.md#run-a-cp-sat-portfolio)
+
 ## Compare changes with WAVE
 
 How much does a smaller battery change the camera mission? WAVE solves copies

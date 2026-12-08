@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import queue
+from types import SimpleNamespace
 import re
 import signal
 import shutil
@@ -21,7 +22,7 @@ import uuid
 import unicodedata
 
 from remote_transfer import MARKER, DocumentClient, TransferError, UploadError, WorkerDocuments, decode, encode
-from remote_worker import SolveWorker, parse_problem_json, saved_upper_bound, worker_identity_lock
+from remote_worker import _RequestError, SolveWorker, parse_problem_json, saved_upper_bound, worker_identity_lock
 from remote_config import DEFAULT_WORKER, checked_server, checked_worker, config_path, display_server, resolve_remote, save_remote
 
 
@@ -230,6 +231,32 @@ def run_worker(args):
             if stopping.is_set():
                 return 0
             worker = SolveWorker(args.executable, max_jobs=args.max_jobs)
+            worker.name = messenger.name
+
+            @contextlib.contextmanager
+            def peer_connection(name):
+                if name == worker.name:
+                    def local(payload):
+                        reply = worker.handle(payload)
+                        if not reply["ok"]:
+                            raise _RequestError(reply["error"], reply["message"])
+                        return reply
+                    yield local
+                    return
+                destination = SimpleNamespace(command="peer", server=args.server, worker=name,
+                                              request_timeout=args.request_timeout)
+                try:
+                    with connection(destination) as (client, _):
+                        def send(payload):
+                            try:
+                                return request(client, destination, payload)
+                            except WorkerError as error:
+                                raise _RequestError(error.code, str(error)) from error
+                        yield send
+                except (ConnectionFailure, TransferError) as error:
+                    raise ConnectionError(str(error)) from error
+
+            worker.peer_connection = peer_connection
             documents = WorkerDocuments(transport, messenger.name, worker.instance,
                                         lambda error: redacted_error(args, error))
             lifetime.callback(documents.close)
@@ -263,14 +290,14 @@ def run_worker(args):
                     continue
                 operation = "invalid"
                 try:
-                    request = decode(event["payload"])
-                    if isinstance(request, dict) and request.get("op") in (
+                    message = decode(event["payload"])
+                    if isinstance(message, dict) and message.get("op") in (
                             "ping", "list", "submit", "status", "result", "stop",
                             "cancel", "ack", "pause", "resume", "priority", "snapshot"):
-                        operation = request["op"]
-                    elif isinstance(request, dict) and request.get(MARKER) in ("stage", "use", "fetch", "touch", "release"):
-                        operation = "file " + request[MARKER]
-                    reply = documents.reply(event["peer"], request, worker.handle)
+                        operation = message["op"]
+                    elif isinstance(message, dict) and message.get(MARKER) in ("stage", "use", "fetch", "touch", "release"):
+                        operation = "file " + message[MARKER]
+                    reply = documents.reply(event["peer"], message, worker.handle)
                 except (ValueError, TypeError, RecursionError) as error:
                     reply = encode({"ok": False, "instance": worker.instance,
                                     "error": "invalid_request", "message": str(error)[:200]})
@@ -399,6 +426,9 @@ def request(messenger, args, payload):
     if payload["op"] == "ack":
         if reply.get("acknowledged") != payload["job_id"]:
             raise RemoteError("Worker acknowledged a different job")
+    elif payload["op"] == "release_snapshot":
+        if reply.get("acknowledged") != payload.get("request_id"):
+            raise RemoteError("Worker acknowledged a different snapshot")
     elif payload["op"] == "list":
         jobs = reply.get("jobs")
         if not isinstance(jobs, list):
@@ -721,6 +751,17 @@ def show_job(reply, details=False):
         print(f"Number: {job['number']:05d}")
         print(f"Priority: {job['priority']}")
         print(f"Backend: {job['backend']}")
+        for member in job.get("participants", []):
+            note = " (last reply stale)" if member.get("stale") else ""
+            if member.get("checking_bound"):
+                note += " (confirming integer bound)"
+            if member.get("message"):
+                note += "  " + member["message"]
+            print(f"  {member['worker']}  seed {member['seed']}  {member['stage']}  {member['state']}{note}")
+        if job.get("proof"):
+            proof = job["proof"]
+            print(f"Proof: {proof['method']}, schedule from {proof['schedule_worker']}, "
+                  f"bound from {proof['bound_worker']}")
         if job["held"]:
             print("Hold: manual; use resume to make this job eligible again")
         elif job["state"] == "paused":
@@ -754,6 +795,10 @@ def list_text(jobs):
     for job in jobs:
         score, bound = best_score(job), job.get("best_bound")
         label = state_label(job) + (f" / {job['phase']}" if job.get("phase") else "")
+        if job.get("role") == "supervisor":
+            label = "supervisor / " + label
+        elif job.get("parent"):
+            label = f"participant ({job['parent']['worker']}) / " + label
         rows.append((f"{job['number']:05d}", job["name"], label, str(job["priority"]),
                      number_text(score), number_text(bound),
                      number_text(bound - score if score is not None and bound is not None else None),
@@ -1058,6 +1103,10 @@ def finish(reply, output, require_uniqueness=False, progress=None):
         output.save(text)
         print(styled(solution["status"], "32" if solution["status"] == "optimal" else "36")
               + f": utility {solution['objective']}")
+        proof = job.get("proof")
+        if proof and job.get("role") == "supervisor":
+            print(f"Optimality: {proof['method']} proof, schedule from {proof['schedule_worker']}, "
+                  f"bound from {proof['bound_worker']}")
         if uniqueness is not None:
             print(f"Uniqueness: {uniqueness['status']}")
         elif kind == "primary":
@@ -1219,6 +1268,10 @@ def run_client(args):
                 payload = {"op": "submit", "instance": instance, "job_id": job_id,
                            "filename": args.input.name, "problem_json": problem,
                            "settings": settings, "priority": args.priority}
+                if getattr(args, "workers", None):
+                    if ready.get("portfolio") is not True:
+                        raise RemoteError(f"{args.worker} does not support portfolio; update the supervisor")
+                    payload["workers"] = args.workers
                 pending_submission = True
                 try:
                     accepted = request(messenger, args, payload)
@@ -1235,6 +1288,10 @@ def run_client(args):
                     output = AutomaticOutput(invocation_directory, accepted_name)
                 progress = Progress()
                 progress.show(accepted)
+                if getattr(args, "workers", None):
+                    print(f"Supervisor: {args.worker}", flush=True)
+                    for member in accepted["job"].get("participants", []):
+                        print(f"  {member['worker']}  seed {member['seed']}", flush=True)
                 print(f"Accepted by {destination_label(args)}.", flush=True)
                 print(f"Output (planned): {output.path}", flush=True)
                 return wait_for_result(messenger, args, instance, job_id, output, progress, initial=accepted)
@@ -1348,7 +1405,13 @@ def parser():
             part.add_argument("--max-jobs", type=positive_integer, default=16,
                               help="maximum retained jobs, including queued, paused and completed jobs")
         else:
-            part.add_argument("--worker", help="worker Messenger name (overrides environment and saved defaults)")
+            target = part.add_mutually_exclusive_group()
+            target.add_argument("--worker", help="worker for an ordinary job (overrides the default worker)")
+            if command == "run":
+                target.add_argument("--workers", nargs="+", metavar="NAME",
+                                    help="run independent CP-SAT searches on these workers")
+            if command in {"run", "list", "status", "result", "get", "pause", "resume", "priority", "cancel", "stop"}:
+                part.add_argument("--supervisor", metavar="NAME", help="worker that owns the portfolio job")
         if command == "list":
             part.add_argument("--live", action="store_true", help="keep monitoring the queue until Ctrl-C")
             part.add_argument("--all", action="store_true", help="show queues from all discovered ORCAS workers")
@@ -1424,7 +1487,21 @@ def main(argv=None):
             else:
                 args.server, args.worker = resolve_remote(worker=args.name)
         else:
-            args.server, args.worker = resolve_remote(server=args.server, worker=args.worker)
+            supervisor = getattr(args, "supervisor", None)
+            workers = getattr(args, "workers", None)
+            if supervisor and args.worker:
+                raise RemoteError("Choose either --worker or --supervisor")
+            if workers:
+                if len(workers) < 2 or len(workers) > 32 or len(set(workers)) != len(workers):
+                    raise RemoteError("--workers requires 2 to 32 distinct space-separated names")
+                for name in workers:
+                    checked_worker(name)
+                if args.backend != "cp_sat":
+                    raise RemoteError("Portfolio requires --backend cp_sat")
+                supervisor = supervisor or workers[0]
+            elif supervisor and args.command == "run":
+                raise RemoteError("--supervisor on run requires --workers")
+            args.server, args.worker = resolve_remote(server=args.server, worker=supervisor or args.worker)
         return run_worker(args) if args.command == "worker" else run_client(args)
     except (RemoteError, OSError, ValueError, TypeError, RecursionError) as error:
         print(f"orcas-remote: {error}", file=sys.stderr)
