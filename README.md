@@ -1,4 +1,4 @@
-# ORCAS -- Killer Scheduling
+# ORCAS - Killer Scheduling
 
 **Optimal Resource Constrained Activity Scheduler** finds the most valuable
 schedule your resources can support.
