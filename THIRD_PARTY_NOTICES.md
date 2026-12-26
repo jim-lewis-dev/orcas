@@ -17,7 +17,7 @@ in this repository or included in the source export. The native source revision
 is pinned in `install.py`; its dependency versions are recorded in
 [OR-Tools v9.14 Dependencies.txt](https://github.com/google/or-tools/blob/v9.14/Dependencies.txt).
 Python requirements are recorded in `requirements.txt` and
-`requirements-remote.txt`; Agent Messenger pins its transport dependency.
+`requirements-remote.txt`; Agent Messenger declares its transport dependency.
 
 | Component | Used for | License or upstream notice |
 |---|---|---|

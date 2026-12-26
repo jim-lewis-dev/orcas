@@ -81,11 +81,11 @@ For remote solving, use an existing reachable NATS server and install the option
 remote support described below. A plain local install does not install messaging
 packages, create a remote launcher, or ask for a broker address.
 
-Remote installation verifies the exact Agent Messenger and NATS Transport Git
-revisions recorded by pip, plus the pinned `nats-py` version. If an older
-revision is still installed under the same package version, the installer
-refreshes the remote dependencies and checks the required transport features
-before reporting success.
+Each explicit remote installation refreshes Agent Messenger and NATS
+Transport from their default Git branches, even when the package version
+has not changed. It checks dependencies, Git origins and required features,
+then prints the installed revisions and NATS client version. A remote-only
+refresh leaves the native solver and plotting packages alone.
 
 ## Commands and remote defaults
 
@@ -440,9 +440,9 @@ The GLPK adapter links directly to the GLPK library built with OR-Tools, so it
 can set the integer-objective comparison tolerance. Reused native builds must
 include `build/_deps/glpk-src/src/glpk.h` and `build/lib/libGLPK.so`.
 
-`requirements.txt` pins Matplotlib. `requirements-remote.txt` pins Agent
-Messenger to a reviewed Git commit, whose dependency in turn pins NATS
-Transport. Pip resolves transitive Python packages for the host interpreter.
+The installer upgrades Matplotlib on full installs. Agent Messenger selects
+NATS Transport, which declares the minimum supported `nats-py` version.
+Pip resolves the current compatible packages for the host interpreter.
 Dependency source trees retain their own license notices. See the
 [third-party notices](../THIRD_PARTY_NOTICES.md) for the project's dependency
 license inventory.

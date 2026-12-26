@@ -7,7 +7,7 @@ Install the same ORCAS version on every client and worker.
 A **worker** runs ORCAS and owns its queue. The **NATS broker** carries messages
 between clients and workers; it does not solve models. One broker can serve
 several workers, and it can run on one of those computers. Agent Messenger
-provides discovery and request/reply messaging over NATS. ORCAS uses the pinned
+provides discovery and request/reply messaging over NATS. ORCAS uses the
 [Agent Messenger](https://github.com/jim-lewis-dev/agent_messenger) dependency in
 `requirements-remote.txt`; it does not bundle or start a broker.
 
@@ -376,7 +376,7 @@ setting `NO_COLOR` disables color in a terminal as well.
 Credentials-file authentication also needs the optional signing dependency:
 
 ```bash
-.venv/bin/python -m pip install 'nats-py[nkeys]==2.17.0'
+.venv/bin/python -m pip install 'nats-py[nkeys]'
 ```
 
 Small requests and replies travel in one message. When a model, embedded hint,

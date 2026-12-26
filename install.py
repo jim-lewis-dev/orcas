@@ -291,7 +291,7 @@ def ensure_python(root=ROOT, *, remote=False):
     if not python.is_file():
         raise InstallError(f"{venv} is incomplete. Repair or remove that environment, then rerun.")
     run([python, "-m", "pip", "install", "--disable-pip-version-check",
-         "-r", root / "requirements.txt"], cwd=root)
+         "--upgrade", "-r", root / "requirements.txt"], cwd=root)
     # Import works without a display; an actual window needs a desktop session.
     run([python, "-c", "import tkinter; import matplotlib"], cwd=root)
     if remote:
@@ -303,52 +303,38 @@ def ensure_python(root=ROOT, *, remote=False):
     return python, env
 
 
-def installed_remote_pins_match(root=ROOT):
-    """Check installed Git receipts and the pinned NATS client in the target interpreter."""
-    try:
-        requirements = (root / "requirements-remote.txt").read_text().splitlines()
-    except (OSError, UnicodeError):
-        return False
-    nats_pin = next((match.group(1) for line in requirements
-                     if (match := re.fullmatch(r"nats-py\s*==\s*([^\s;]+)", line.strip(), re.I))), None)
-    if not nats_pin:
-        return False
-    for name in ("agent-messenger", "nats-transport-wrapper"):
-        pin = next((line.rsplit("@", 1)[-1] for line in requirements
-                    if re.match(rf"^{name}\s*@\s*git\+", line, re.I)), None)
-        if not pin or not re.fullmatch(r"[0-9a-f]{40}", pin):
-            return False
+def verify_remote_install():
+    """Verify the installed Git origins and report the actual resolved versions."""
+    for name, repository in (("agent-messenger", "agent_messenger"),
+                             ("nats-transport-wrapper", "nats_transport")):
+        package = metadata.distribution(name)
         try:
-            package = metadata.distribution(name)
             receipt = json.loads(package.read_text("direct_url.json") or "{}")
-            next_requirements = package.requires or []
-        except (metadata.PackageNotFoundError, OSError, ValueError):
-            return False
+        except (ValueError, OSError) as error:
+            raise InstallError(f"Cannot read the installed Git revision of {name}.") from error
         vcs = receipt.get("vcs_info") if isinstance(receipt, dict) else None
-        if not isinstance(vcs, dict) or vcs.get("commit_id") != pin:
-            return False
-        requirements = next_requirements
-    try:
-        return metadata.version("nats-py") == nats_pin
-    except (metadata.PackageNotFoundError, OSError, ValueError):
-        return False
+        if (not isinstance(vcs, dict) or vcs.get("vcs") != "git"
+                or receipt.get("url") != f"https://github.com/jim-lewis-dev/{repository}.git"
+                or vcs.get("requested_revision") or not isinstance(vcs.get("commit_id"), str)
+                or not re.fullmatch("[0-9a-f]{40}", vcs["commit_id"])):
+            raise InstallError(f"{name} was not installed from its expected default branch.")
+        print(f"{name} {package.version} at {vcs['commit_id']}")
+    print("nats-py", metadata.version("nats-py"))
 
 
 def ensure_remote_python(root, python):
-    # pip can retain an older Git commit when the distribution version is
-    # unchanged. Only refresh the small remote stack, never native or GUI deps.
-    query = "from install import installed_remote_pins_match; print(installed_remote_pins_match())"
-    current = run([python, "-c", query], cwd=root, capture=True).strip() == "True"
-    options = [] if current else ["--force-reinstall"]
-    run([python, "-m", "pip", "install", "--disable-pip-version-check", *options,
-         "-r", root / "requirements-remote.txt"], cwd=root)
-    verify = ("from install import installed_remote_pins_match; "
+    # A new Git commit can have the same package version. Always refresh
+    # the small messaging stack on explicit remote installs.
+    run([python, "-m", "pip", "install", "--disable-pip-version-check", "--upgrade",
+         "--force-reinstall", "-r", root / "requirements-remote.txt"], cwd=root)
+    run([python, "-m", "pip", "check"], cwd=root)
+    verify = ("from install import verify_remote_install; "
               "from agent_messenger import AgentMessenger; from nats_transport import NatsTransport; "
               "from nats_file_transfer import NatsFileTransfer; "
               "NatsTransport.is_connected; NatsTransport.is_closed; NatsTransport.max_payload; "
+              "NatsTransport.publish_live; "
               "NatsFileTransfer.offer_file; NatsFileTransfer.receive_file; NatsFileTransfer.revoke_file; "
-              "raise SystemExit(0 if installed_remote_pins_match() else "
-              "'Installed remote dependencies differ from the required pins.')")
+              "verify_remote_install()")
     run([python, "-c", verify], cwd=root)
 
 

@@ -287,72 +287,71 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(all(call.args[0][0] == python for call in run.call_args_list))
         self.assertEqual(run.call_args_list[0].args[0][-2:], ["-r", self.root / "requirements.txt"])
         self.assertNotIn("--force-reinstall", run.call_args_list[0].args[0])
-        self.assertIn("--force-reinstall", run.call_args_list[3].args[0])
-        self.assertEqual(run.call_args_list[3].args[0][-2:], ["-r", self.root / "requirements-remote.txt"])
+        self.assertIn("--upgrade", run.call_args_list[0].args[0])
+        self.assertIn("--force-reinstall", run.call_args_list[2].args[0])
+        self.assertEqual(run.call_args_list[3].args[0], [python, "-m", "pip", "check"])
+        self.assertEqual(run.call_args_list[2].args[0][-2:], ["-r", self.root / "requirements-remote.txt"])
         self.assertIn("from agent_messenger import AgentMessenger", run.call_args_list[-1].args[0][2])
         self.assertIn("from nats_transport import NatsTransport", run.call_args_list[-1].args[0][2])
         self.assertEqual(python.read_text(), "existing interpreter")
         self.assertEqual((venv / "pyvenv.cfg").read_text(), "existing environment")
 
-    def test_remote_revision_checks_both_same_version_vcs_distributions(self):
-        messenger_pin, transport_pin = "1" * 40, "2" * 40
-        requirements = self.root / "requirements-remote.txt"
-        requirements.write_text("agent-messenger @ git+https://example.org/m.git@" + messenger_pin
-                                + "\nnats-py==2.17.0\n")
-        messenger, transport = Mock(), Mock()
-        messenger.requires = ["nats-transport-wrapper@git+https://example.org/t.git@" + transport_pin]
-        messenger.read_text.return_value = json.dumps({"vcs_info": {"commit_id": messenger_pin}})
+    @staticmethod
+    def receipt(repo, revision="a" * 40):
+        return {"url": f"https://github.com/jim-lewis-dev/{repo}.git",
+                "vcs_info": {"vcs": "git", "commit_id": revision}}
+
+    def test_remote_install_reports_actual_revisions_even_for_identical_versions(self):
+        messenger = Mock(version="1")
+        messenger.read_text.return_value = json.dumps(self.receipt("agent_messenger"))
+        transport = Mock(version="1")
         with patch.object(install.metadata, "distribution", side_effect=lambda name:
                           {"agent-messenger": messenger, "nats-transport-wrapper": transport}[name]), \
-                patch.object(install.metadata, "version", return_value="2.17.0") as version:
-            for received, expected in ((None, False), ("f" * 40, False), (transport_pin, True)):
-                with self.subTest(received=received):
-                    transport.read_text.return_value = json.dumps({"vcs_info": {"commit_id": received}})
-                    self.assertEqual(install.installed_remote_pins_match(self.root), expected)
-            version.assert_called_with("nats-py")
-            version.return_value = "2.16.0"
-            self.assertFalse(install.installed_remote_pins_match(self.root))
-            version.return_value = "2.17.0"
-            version.side_effect = install.metadata.PackageNotFoundError("nats-py")
-            self.assertFalse(install.installed_remote_pins_match(self.root))
-            version.side_effect = OSError("unreadable package metadata")
-            self.assertFalse(install.installed_remote_pins_match(self.root))
-            version.side_effect = None
-            messenger.read_text.return_value = json.dumps({"vcs_info": {"commit_id": "0" * 40}})
-            self.assertFalse(install.installed_remote_pins_match(self.root))
+                patch.object(install.metadata, "version", return_value="2.17.0"):
+            for commit in ("1" * 40, "2" * 40):
+                transport.read_text.return_value = json.dumps(self.receipt("nats_transport", commit))
+                install.verify_remote_install()
+                self.assertIn(commit, self.console.getvalue())
+            self.assertIn("nats-py 2.17.0", self.console.getvalue())
+            transport.read_text.return_value = json.dumps(self.receipt("wrong"))
+            with self.assertRaises(install.InstallError):
+                install.verify_remote_install()
 
-    def test_remote_revision_check_repairs_missing_or_malformed_receipts(self):
-        requirements = self.root / "requirements-remote.txt"
-        requirements.write_text("agent-messenger @ git+https://example.org/m.git@" + "1" * 40
-                                + "\nnats-py==2.17.0\n")
-        package = Mock(requires=[])
+    def test_bad_or_pinned_remote_receipts_fail_verification(self):
+        pinned = self.receipt("agent_messenger")
+        pinned["vcs_info"]["requested_revision"] = "f" * 40
+        package = Mock()
         with patch.object(install.metadata, "distribution", return_value=package):
-            for receipt in (None, "{", "[]", "null", '{"vcs_info": null}', '{"vcs_info": []}'):
-                with self.subTest(receipt=receipt):
+            for receipt in (None, "{", "[]", "null", '{"vcs_info": null}', '{"vcs_info": []}',
+                            json.dumps(pinned), json.dumps(self.receipt("agent_messenger", "bad")),
+                            json.dumps(self.receipt("agent_messenger", None)), json.dumps(self.receipt("wrong"))):
+                with self.subTest(receipt=receipt), self.assertRaises(install.InstallError):
                     package.read_text.return_value = receipt
-                    self.assertFalse(install.installed_remote_pins_match(self.root))
+                    install.verify_remote_install()
             package.read_text.side_effect = OSError("unreadable receipt")
-            self.assertFalse(install.installed_remote_pins_match(self.root))
+            with self.assertRaises(install.InstallError):
+                install.verify_remote_install()
         with patch.object(install.metadata, "distribution",
                           side_effect=install.metadata.PackageNotFoundError("agent-messenger")):
-            self.assertFalse(install.installed_remote_pins_match(self.root))
+            with self.assertRaises(install.metadata.PackageNotFoundError):
+                install.verify_remote_install()
 
-    def test_remote_revision_check_requires_an_exact_nats_client_pin(self):
-        requirements = self.root / "requirements-remote.txt"
-        for line in ("", "nats-py>=2.15", "nats-py<3"):
-            with self.subTest(requirement=line):
-                requirements.write_text(line)
-                self.assertFalse(install.installed_remote_pins_match(self.root))
-
-    def test_remote_revision_check_handles_unreadable_requirements(self):
-        with patch.object(Path, "read_text", side_effect=OSError("unreadable requirements")):
-            self.assertFalse(install.installed_remote_pins_match(self.root))
-
-    def test_matching_remote_pins_do_not_force_a_reinstallation(self):
-        with patch.object(install, "run", return_value="True\n") as run:
+    def test_remote_refresh_includes_same_version_revisions_and_verifies_features(self):
+        with patch.object(install, "run") as run:
             install.ensure_remote_python(self.root, Path("python"))
-        self.assertNotIn("--force-reinstall", run.call_args_list[1].args[0])
-        self.assertIn("NatsTransport.is_connected", run.call_args_list[-1].args[0][2])
+        refresh, check, verify = [call.args[0] for call in run.call_args_list]
+        self.assertIn("--upgrade", refresh)
+        self.assertIn("--force-reinstall", refresh)
+        self.assertEqual(check[1:], ["-m", "pip", "check"])
+        self.assertIn("NatsTransport.is_connected", verify[2])
+        self.assertIn("NatsTransport.publish_live", verify[2])
+        self.assertIn("verify_remote_install()", verify[2])
+
+    def test_remote_install_stops_on_failed_resolution(self):
+        with patch.object(install, "run", side_effect=OSError("pip failed")) as run:
+            with self.assertRaisesRegex(OSError, "pip failed"):
+                install.ensure_remote_python(self.root, Path("python"))
+        run.assert_called_once()
 
     def test_source_preflight_requires_remote_files_before_installation(self):
         actual_is_file = Path.is_file

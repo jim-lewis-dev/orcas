@@ -19,7 +19,7 @@ workers use the same ORCAS version.
 
 `remote.py` implements the `orcas-remote` interface. `remote_worker.py` owns the
 solver processes and job state; `remote_config.py` stores client defaults.
-The Messenger dependency is pinned in `requirements-remote.txt`.
+The Messenger dependency is declared in `requirements-remote.txt`.
 
 Worker discovery reports observed resources and queue information. CPU count,
 load, and available RAM help a person choose a worker, but do not predict solver
