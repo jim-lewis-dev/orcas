@@ -21,8 +21,13 @@ struct ScipStopState {
     std::atomic<bool> interrupted{false};
 };
 
+// SCIPcatchEvent registers a global filter. Changes to individual row
+// coefficients and bounds require a separate subscription for each row.
 constexpr SCIP_EVENTTYPE stop_events = SCIP_EVENTTYPE_PRESOLVEROUND | SCIP_EVENTTYPE_NODEEVENT |
-    SCIP_EVENTTYPE_ROWEVENT | SCIP_EVENTTYPE_LPEVENT | SCIP_EVENTTYPE_SOLFOUND;
+    SCIP_EVENTTYPE_ROWADDEDSEPA | SCIP_EVENTTYPE_ROWDELETEDSEPA |
+    SCIP_EVENTTYPE_ROWADDEDLP | SCIP_EVENTTYPE_ROWDELETEDLP |
+    SCIP_EVENTTYPE_LPEVENT | SCIP_EVENTTYPE_SOLFOUND;
+static_assert((stop_events & (SCIP_EVENTTYPE_VARCHANGED | SCIP_EVENTTYPE_ROWCHANGED)) == 0);
 
 SCIP_RETCODE install_stop_handler(SCIP *scip, ScipStopState *state);
 
