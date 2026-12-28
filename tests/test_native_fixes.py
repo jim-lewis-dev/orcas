@@ -120,6 +120,19 @@ class NativeFixTests(unittest.TestCase):
             self.ensure()
         self.assertFalse(self.stamp.exists())
 
+    def test_second_supported_source_has_distinct_receipt(self):
+        source = b"other release\n" + native_fixes.PATCH_BEFORE
+        corrected = b"other release\n" + native_fixes.PATCH_AFTER
+        self.target.write_bytes(source)
+        with patch.object(native_fixes, "ORIGINAL_112", hashlib.sha256(source).hexdigest()), \
+                patch.object(native_fixes, "PATCHED_112", hashlib.sha256(corrected).hexdigest()):
+            self.assertTrue(native_fixes.prepare_highs_fix(self.source))
+            self.assertEqual(self.target.read_bytes(), corrected)
+            self.assertFalse(native_fixes.prepare_highs_fix(self.source))
+            native_fixes.record_fixed_build(self.source)
+            self.assertTrue(native_fixes.fixed_library_ready(self.source))
+            self.assertNotEqual(json.loads(self.stamp.read_text())["fix"], native_fixes.FIX)
+
     def test_unknown_source_is_preserved(self):
         self.target.write_bytes(b"local edits")
         with self.assertRaisesRegex(native_fixes.NativeFixError, "leaving it unchanged"):

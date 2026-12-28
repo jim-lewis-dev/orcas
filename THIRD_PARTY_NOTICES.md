@@ -13,9 +13,8 @@ and numeric handling; this copy is not an unmodified upstream release.
 ## Dependencies installed separately
 
 The installer downloads native and Python dependencies. They are not vendored
-in this repository or included in the source export. The native source revision
-is pinned in `install.py`; its dependency versions are recorded in
-[OR-Tools v9.14 Dependencies.txt](https://github.com/google/or-tools/blob/v9.14/Dependencies.txt).
+in this repository or included in the source export. The installer reports the exact selected release commit.
+The matching source tree records the solver versions in `Dependencies.txt`.
 Python requirements are recorded in `requirements.txt` and
 `requirements-remote.txt`; Agent Messenger declares its transport dependency.
 

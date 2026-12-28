@@ -17,6 +17,9 @@ import native_fixes
 
 class InstallTests(unittest.TestCase):
     def setUp(self):
+        resolver = patch.object(install, "latest_native_release", return_value=("v9.15", "a"*40))
+        self.latest = resolver.start()
+        self.addCleanup(resolver.stop)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -77,7 +80,7 @@ class InstallTests(unittest.TestCase):
                 install.ensure_native(2, self.env, self.root)
 
     def test_requires_compatible_version_all_backends_and_headers(self):
-        self.native_tree(version="9.15.0")
+        self.native_tree(version="8.15.0")
         self.assertFalse(install.native_ready(self.source))
         for flag in ("USE_GLPK", "USE_GUROBI", "BUILD_MATH_OPT"):
             with self.subTest(flag=flag):
@@ -118,19 +121,19 @@ class InstallTests(unittest.TestCase):
         self.source_tree()
         with patch.object(install.shutil, "which", return_value="/usr/bin/cmake"), \
                 patch.object(install, "run", return_value="other-revision\n") as run:
-            with self.assertRaisesRegex(install.InstallError, "not the pinned"):
+            with self.assertRaisesRegex(install.InstallError, "differs from"):
                 install.ensure_native(2, self.env, self.root)
         self.assertEqual(run.call_count, 1)
 
     def test_tracked_dependency_edits_are_preserved(self):
         self.source_tree()
         with patch.object(install.shutil, "which", return_value="/usr/bin/cmake"), \
-                patch.object(install, "run", side_effect=[install.ORTOOLS_COMMIT, " M Version.txt\n"]) as run:
+                patch.object(install, "run", side_effect=["a"*40, " M Version.txt\n"]) as run:
             with self.assertRaisesRegex(install.InstallError, "tracked edits"):
                 install.ensure_native(2, self.env, self.root)
         self.assertEqual(run.call_count, 2)
 
-    def test_fresh_build_pins_source_and_enables_all_adapters(self):
+    def test_fresh_build_verifies_release_and_enables_all_adapters(self):
         commands = []
 
         def execute(command, **kwargs):
@@ -138,11 +141,11 @@ class InstallTests(unittest.TestCase):
             if command[:2] == ["git", "clone"]:
                 self.source_tree()
             if command[:3] == ["git", "rev-parse", "HEAD"]:
-                return install.ORTOOLS_COMMIT
+                return "a"*40
             if command[:2] == ["git", "status"]:
                 return ""
             if command[:2] == ["cmake", "--build"]:
-                self.native_tree()
+                self.native_tree(version="9.15.1234")
 
         with patch.object(install.shutil, "which", return_value="/usr/bin/cmake"), \
                 patch.object(install, "run", side_effect=execute), \
@@ -158,21 +161,21 @@ class InstallTests(unittest.TestCase):
         self.assertIn("-DUSE_GUROBI=ON", configure)
         self.assertIn("-DBUILD_MATH_OPT=ON", configure)
         self.assertIn("--branch", commands[0])
-        self.assertIn(install.ORTOOLS_TAG, commands[0])
+        self.assertIn("v9.15", commands[0])
         self.assertEqual(commands[-1][-2:], ["--parallel", "3"])
 
-    def test_interrupted_pinned_build_reuses_source(self):
+    def test_interrupted_current_build_reuses_source(self):
         self.source_tree()
         commands = []
 
         def execute(command, **kwargs):
             commands.append(command)
             if command[:3] == ["git", "rev-parse", "HEAD"]:
-                return install.ORTOOLS_COMMIT
+                return "a"*40
             if command[:2] == ["git", "status"]:
                 return ""
             if command[:2] == ["cmake", "--build"]:
-                self.native_tree()
+                self.native_tree(version="9.15.1234")
 
         with patch.object(install.shutil, "which", return_value="/usr/bin/cmake"), \
                 patch.object(install, "run", side_effect=execute), \
@@ -765,6 +768,20 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(len(processes), 1)
         self.assertIsNotNone(processes[0].poll())
 
+
+class StableSelection(unittest.TestCase):
+    def test_reject_preview_and_check_tag_identity(self):
+        official = dict(tag_name="v9.15", draft=False, prerelease=False)
+        ref = {"object":{"type":"commit","sha":"a"*40}}
+        for candidate in [dict(official, draft=True), dict(official, prerelease=True),
+                          dict(official, tag_name="v9.16rc1"), official]:
+            responses = [contextlib.closing(io.BytesIO(json.dumps(row).encode())) for row in (candidate,ref)]
+            with patch.object(install.urllib.request,"urlopen",side_effect=responses):
+                if candidate == official:
+                    self.assertEqual(install.latest_native_release(), ("v9.15","a"*40))
+                else:
+                    with self.assertRaises(install.InstallError):
+                        install.latest_native_release()
 
 if __name__ == "__main__":
     unittest.main()

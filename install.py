@@ -18,12 +18,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 
 ROOT = Path(__file__).resolve().parent
 ORTOOLS_URL = "https://github.com/google/or-tools.git"
-ORTOOLS_TAG = "v9.14"
-ORTOOLS_COMMIT = "0d60e8afe450ec817f510aae965ab8898310cb41"
 NATIVE_FLAGS = (
     "BUILD_DEPS", "BUILD_SHARED_LIBS", "BUILD_CXX",
     "USE_COINOR", "USE_GLPK", "USE_HIGHS", "USE_SCIP",
@@ -359,9 +358,36 @@ def read_cache(path):
     return values
 
 
-def native_ready(source):
+def latest_native_release():
+    """Resolve one published Google release to its canonical tag and commit."""
+    def github(path):
+        req = urllib.request.Request("https://api.github.com/repos/google/or-tools/" + path,
+                                     headers={"User-Agent": "orcas-installer"})
+        with urllib.request.urlopen(req, timeout=35) as response:
+            return json.loads(response.read(2_000_000))
+    try:
+        release = github("releases/latest")
+        tag = release["tag_name"]
+        if release["draft"] or release["prerelease"] or not re.fullmatch(r"v[0-9]+[.][0-9]+", tag):
+            raise InstallError("Expected a stable OR-Tools release")
+        target = github("git/ref/tags/" + tag)["object"]
+        if target["type"] == "tag" and re.fullmatch("[0-9a-f]{40}", target["sha"]):
+            target = github("git/tags/" + target["sha"])["object"]
+        if target["type"] != "commit" or not re.fullmatch("[0-9a-f]{40}", target["sha"]):
+            raise InstallError("Expected an OR-Tools release commit")
+        return tag, target["sha"]
+    except (OSError, KeyError, ValueError, TypeError) as error:
+        raise InstallError("Cannot verify the official OR-Tools release right now") from error
+
+
+def native_ready(source, version=None):
     cache = read_cache(source / "build/CMakeCache.txt")
-    if not cache.get("CMAKE_PROJECT_VERSION", "").startswith("9.14."):
+    actual = cache.get("CMAKE_PROJECT_VERSION", "")
+    if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", actual):
+        return False
+    if version is not None and not actual.startswith(version + "."):
+        return False
+    if version is None and not actual.startswith(("9.14.", "9.15.")):
         return False
     if any(cache.get(flag) != "ON" for flag in NATIVE_FLAGS):
         return False
@@ -408,31 +434,39 @@ def ensure_native(jobs, env, root=ROOT, *, log_path=None, verbose=False):
 def _ensure_native(jobs, env, root, *, log_path=None, verbose=False):
     import native_fixes
     source = root / "third_party/or-tools"
-    if native_ready(source):
+    # A complete, archived build can be used offline. New or interrupted
+    # source builds always resolve and verify the current stable release.
+    if native_ready(source) and not (source / ".git").exists():
         native_fixes.ensure_highs_fix(source, jobs, env, run, log_path=log_path, verbose=verbose)
         version = read_cache(source / "build/CMakeCache.txt")["CMAKE_PROJECT_VERSION"]
         print(f"Reusing OR-Tools {version}; all five adapters will be tested.", flush=True)
         return
     if not shutil.which("cmake", path=env["PATH"]):
         raise InstallError("A fresh native build needs cmake. Install the system prerequisites and rerun.")
+    tag, expected = latest_native_release()
+    print(f"Selected OR-Tools {tag} at {expected}", flush=True)
     if not source.exists():
         source.parent.mkdir(parents=True, exist_ok=True)
         # Full history preserves OR-Tools' own patch-number calculation from v9.0.
-        run(["git", "clone", "--branch", ORTOOLS_TAG, "--single-branch",
+        run(["git", "clone", "--branch", tag, "--single-branch",
              ORTOOLS_URL, source], cwd=root, env=env, log_path=log_path,
             verbose=verbose, label="Downloading OR-Tools")
     if not (source / ".git").is_dir() or not (source / "CMakeLists.txt").is_file():
         raise InstallError(f"{source} is an incomplete or incompatible existing dependency tree. "
                            "It was not replaced. Restore its matching native build, or move it "
-                           "aside yourself before rerunning to build the pinned source.")
+                           "aside yourself before rerunning to build the current release.")
     revision = run(["git", "rev-parse", "HEAD"], cwd=source, env=env, capture=True).strip()
-    if revision != ORTOOLS_COMMIT:
-        raise InstallError("Existing OR-Tools source is not the pinned v9.14 revision; "
+    if revision != expected:
+        raise InstallError(f"Existing OR-Tools source differs from {tag} at {expected}; "
                            "leaving it unchanged. See docs/install.md.")
     changes = run(["git", "status", "--porcelain", "--untracked-files=no"],
                   cwd=source, env=env, capture=True)
     if changes.strip():
         raise InstallError("OR-Tools has tracked edits; leaving them unchanged.")
+    if native_ready(source, tag[1:]):
+        native_fixes.ensure_highs_fix(source, jobs, env, run, log_path=log_path, verbose=verbose)
+        print(f"Reusing verified OR-Tools {tag}.", flush=True)
+        return
     cache = read_cache(source / "build/CMakeCache.txt")
     old_source = cache.get("CMAKE_HOME_DIRECTORY")
     if old_source and Path(old_source).resolve() != source.resolve():
@@ -445,7 +479,7 @@ def _ensure_native(jobs, env, root, *, log_path=None, verbose=False):
     run(["cmake", "--build", source / "build", "--config", "Release",
          "--target", "ortools", "--parallel", jobs], cwd=root, env=env,
         log_path=log_path, verbose=verbose, label="Compiling native dependencies")
-    if not native_ready(source):
+    if not native_ready(source, tag[1:]):
         raise InstallError("Native build finished without the required headers, libraries, or solver settings.")
     native_fixes.record_fixed_build(source)
 

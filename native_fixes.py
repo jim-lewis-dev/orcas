@@ -1,4 +1,4 @@
-"""Apply and verify the narrow correction required by pinned HiGHS 1.11."""
+"""Apply and verify the narrow correction required by verified HiGHS source."""
 
 import ctypes
 import hashlib
@@ -13,6 +13,20 @@ import tempfile
 FIX = "highs-1.11-integer-substitution-bounds-1"
 ORIGINAL_SHA256 = "5eed74bf50d417f12aac651bd90304b1ed7fadff5b36e6353de5ae43f219bad6"
 PATCHED_SHA256 = "952ed2118c6deaadc806762d1e4405a207ee6e9631a706eed52b3d5d61fbaa0f"
+# A correction is only applied to a byte-for-byte recognized source.
+ORIGINAL_112 = "54b16a4e0a4b4e480aa0d5839c1b5668495693ddad96de9121930de1dee9d6b0"
+PATCHED_112 = "debc42dd12ebfa7ffe9362dfa82253a7b487acc58a211309bd8ec38a1ca17d7d"
+
+
+def corrections():
+    return {ORIGINAL_SHA256: PATCHED_SHA256, ORIGINAL_112: PATCHED_112}
+
+
+def receipt(code, library):
+    fix = FIX if code == PATCHED_SHA256 else "highs-1.12-integer-substitution-bounds-1"
+    return {"fix": fix, "source_sha256": code, "library_sha256": library}
+
+
 PATCH_BEFORE = b"""                  transformColumn(postsolve_stack, x1, d, b);
                 }
               }
@@ -56,8 +70,8 @@ def fixed_library_ready(source):
     _, library, stamp = paths(source)
     try:
         data = json.loads(stamp.read_text())
-        return (data == {"fix": FIX, "source_sha256": PATCHED_SHA256,
-                         "library_sha256": digest(library)})
+        code = data.get("source_sha256") if isinstance(data, dict) else None
+        return code in corrections().values() and data == receipt(code, digest(library))
     except (OSError, ValueError, TypeError):
         return False
 
@@ -78,24 +92,24 @@ def atomic_write(path, contents, mode=0o644):
 
 
 def prepare_highs_fix(source):
-    """Accept only the pinned source or this exact already-applied correction."""
+    """Accept only reviewed source or this exact already-applied correction."""
     target, _, _ = paths(source)
     if not target.is_file():
         raise NativeFixError("HiGHS needs its integer-bound correction, but this dependency "
                              "archive has no buildable HiGHS source. The archive was preserved. "
-                             "Use a corrected native archive or rebuild the pinned dependencies "
+                             "Use a corrected native archive or rebuild the selected dependencies "
                              "with install.py; see docs/install.md.")
     actual = digest(target)
-    if actual == PATCHED_SHA256:
+    if actual in corrections().values():
         return False
-    if actual != ORIGINAL_SHA256:
-        raise NativeFixError("HiGHS HPresolve.cpp differs from the pinned 1.11 source and "
+    if actual not in corrections():
+        raise NativeFixError("HiGHS HPresolve.cpp differs from the reviewed upstream sources and "
                              "the ORCAS correction; leaving it unchanged.")
     original = target.read_bytes()
     if original.count(PATCH_BEFORE) != 1:
         raise NativeFixError("Pinned HiGHS correction context did not match; source unchanged.")
     corrected = original.replace(PATCH_BEFORE, PATCH_AFTER, 1)
-    if hashlib.sha256(corrected).hexdigest() != PATCHED_SHA256:
+    if hashlib.sha256(corrected).hexdigest() != corrections()[actual]:
         raise NativeFixError("HiGHS correction checksum did not match; source unchanged.")
     atomic_write(target, corrected, target.stat().st_mode & 0o777)
     return True
@@ -105,8 +119,8 @@ def verify_library(library):
     """Exercise the omitted empty-domain check in a fresh native process."""
     native = ctypes.CDLL(str(Path(library).resolve()))
     native.Highs_version.restype = ctypes.c_char_p
-    if native.Highs_version() != b"1.11.0":
-        raise NativeFixError("Expected pinned HiGHS 1.11.0 for native verification")
+    if native.Highs_version() not in (b"1.11.0", b"1.12.0"):
+        raise NativeFixError("Unexpected HiGHS version for native verification")
     native.Highs_create.restype = ctypes.c_void_p
     handle = native.Highs_create()
     if not handle:
@@ -148,7 +162,8 @@ def verify_library(library):
 
 def record_fixed_build(source):
     target, library, stamp = paths(source)
-    if not target.is_file() or digest(target) != PATCHED_SHA256:
+    code = digest(target) if target.is_file() else None
+    if code not in corrections().values():
         raise NativeFixError("Cannot verify a HiGHS build without the exact corrected source")
     before = digest(library)
     checked = subprocess.run(
@@ -158,10 +173,9 @@ def record_fixed_build(source):
         detail = (checked.stderr or checked.stdout).strip()
         raise NativeFixError("Built HiGHS did not pass integer-bound verification" +
                              (": " + detail if detail else f" (exit {checked.returncode})"))
-    if digest(library) != before:
+    if digest(library) != before or digest(target) != code:
         raise NativeFixError("HiGHS library changed during verification; rerun the build")
-    atomic_write(stamp, (json.dumps({"fix": FIX, "source_sha256": PATCHED_SHA256,
-                                   "library_sha256": before}, indent=2) + "\n").encode())
+    atomic_write(stamp, (json.dumps(receipt(code, before), indent=2) + "\n").encode())
 
 
 def ensure_highs_fix(source, jobs, env, run, *, log_path=None, verbose=False):
@@ -180,7 +194,7 @@ def ensure_highs_fix(source, jobs, env, run, *, log_path=None, verbose=False):
         raise NativeFixError("HiGHS needs its integer-bound correction, but the native build "
                              "cache is missing or belongs to another location. Existing files "
                              "were preserved. Use a corrected native archive or rebuild the "
-                             "pinned dependencies with install.py; see docs/install.md.")
+                             "dependencies with install.py; see docs/install.md.")
     prepare_highs_fix(source)
     # A restored old library may have a newer timestamp than the corrected
     # source. Force this one verified compilation unit to rebuild, not a clean

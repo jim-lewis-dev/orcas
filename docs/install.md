@@ -26,7 +26,7 @@ appears in the terminal, and full build output is written to
 `build/install.log`. Rerunning the same command reuses a compatible dependency
 build and resumes an interrupted source build where possible.
 
-The pinned HiGHS 1.11 build includes a narrow correction for contradictory
+Reviewed HiGHS 1.11 and 1.12 sources receive a narrow correction for contradictory
 integer bounds during preprocessing. Installation and ordinary `make` updates
 apply it automatically to the matching source and rebuild HiGHS once. A small
 native check verifies the corrected behavior before that library is reused.
@@ -52,7 +52,7 @@ The installer performs five stages:
 1. Install missing Ubuntu build tools and Python/Tk prerequisites.
 2. Create `.venv` and install plotting dependencies. Remote messaging is added only
    when requested with `--remote`.
-3. Reuse a compatible OR-Tools 9.14 build, or build its pinned source with
+3. Reuse a verified native archive or build the current stable OR-Tools source with
    CP-SAT, CBC, HiGHS, GLPK and SCIP enabled.
 4. Build ORCAS, Echo and Wayfinder, then run the project tests.
 5. Compile and solve the washer example, checking its proven optimum of **200**.
@@ -423,12 +423,12 @@ and Matplotlib may also create normal user cache files.
 
 ## Dependency identity
 
-New native builds use Google's official `v9.14` tag, verified against commit
-`0d60e8afe450ec817f510aae965ab8898310cb41`. Full Git history lets OR-Tools compute
-its build number, **9.14.6206**. A compatible existing 9.14 build is reused when
-its required backend settings, headers and libraries are present, then checked
-by the project tests. Reuse does not claim byte-for-byte identity with the
-pinned source build.
+Fresh native builds resolve the latest official stable Google release and verify
+its tag against the checked-out commit. The installer prints the revision.
+An existing checkout at another revision is preserved. For a new native build
+use a separate clean project checkout. A complete verified native archive can
+still be used offline. A change in the upstream HiGHS correction site stops
+the build until the solver regression has been reviewed.
 
 The native configuration builds shared C++ libraries and their dependencies.
 OR-Tools 9.14 requires its Gurobi loader and MathOpt components for the complete
@@ -447,6 +447,6 @@ Dependency source trees retain their own license notices. See the
 [third-party notices](../THIRD_PARTY_NOTICES.md) for the project's dependency
 license inventory.
 
-- [OR-Tools v9.14 release](https://github.com/google/or-tools/releases/tag/v9.14)
+- [OR-Tools releases](https://github.com/google/or-tools/releases)
 - [C++ source build instructions](https://developers.google.com/optimization/install/cpp/source_linux)
 - [Pinned CMake options](https://github.com/google/or-tools/blob/0d60e8afe450ec817f510aae965ab8898310cb41/CMakeLists.txt)
