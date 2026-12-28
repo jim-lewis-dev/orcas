@@ -30,12 +30,34 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y nats-server
 
-      - name: Cache native dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Identify the stable dependency for the build cache
+        id: stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/google/or-tools/releases/latest --jq '.tag_name')
+          [[ "$tag" =~ ^v[0-9]+[.][0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Restore native dependencies
+        id: native
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: third_party/or-tools
-          key: ortools-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-${{ hashFiles('install.py') }}
+          key: ortools-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-${{ steps.stable.outputs.tag }}-${{ hashFiles('install.py', 'native_fixes.py') }}
 
       # A cache hit reuses OR-Tools only. ORCAS and every product test still run.
       - name: Install, build, test and solve the example
-        run: ./install.py --remote --jobs 2
+        run: ./install.py --remote --jobs 3
+
+      # Keep the verified native build even if a later application check fails.
+      # The installer verifies the tag, checkout, headers and solver receipt on reuse.
+      - name: Save the verified native dependencies
+        if: >-
+          !cancelled() && steps.native.outputs.cache-hit != 'true' &&
+          hashFiles('third_party/or-tools/build/orcas-native-fixes.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: third_party/or-tools
+          key: ${{ steps.native.outputs.cache-primary-key }}

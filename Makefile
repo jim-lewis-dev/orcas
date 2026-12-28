@@ -18,6 +18,7 @@ ORTOOLS_BUILD := $(ORTOOLS_DIR)/build
 CXXFLAGS += -isystem $(ORTOOLS_DIR) \
             -isystem $(ORTOOLS_BUILD) \
             -isystem $(ORTOOLS_BUILD)/_deps/protobuf-src/src \
+            -isystem $(ORTOOLS_BUILD)/_deps/protobuf-src/third_party/utf8_range \
             -isystem $(ORTOOLS_BUILD)/_deps/absl-src \
             -isystem $(ORTOOLS_BUILD)/_deps/glpk-src/src \
             -isystem $(ORTOOLS_BUILD)/_deps/highs-src/highs \
@@ -45,8 +46,8 @@ ORTOOLS_LIBDIR := $(ORTOOLS_BUILD)/lib
 LDFLAGS  := -L$(ORTOOLS_LIBDIR) -Wl,-rpath,'$$ORIGIN/../$(ORTOOLS_LIBDIR):$$ORIGIN/../../$(ORTOOLS_LIBDIR)'
 
 # Link against libortools (shared), plus the usual deps
-# Adapters use the pinned native APIs for cooperative stopping.
-LIBS     := -lortools -lGLPK -lhighs -lCbcSolver -lCbc -lOsiClp -lClp -lOsi -lCoinUtils -lscip -labsl_status -labsl_log_internal_check_op -labsl_log_internal_message -labsl_log_internal_nullguard -labsl_time -lprotobuf -lpthread -lz -ldl
+# Adapters use the native APIs for cooperative stopping.
+LIBS     := -lortools -lGLPK -lhighs -lCbcSolver -lCbc -lOsiClp -lClp -lOsi -lCoinUtils -lscip -labsl_status -labsl_log_internal_check_op -labsl_log_internal_message -labsl_log_internal_nullguard -labsl_time -lprotobuf -lutf8_range -lpthread -lz -ldl
 
 # === Outputs ===
 OBJDIR   := build
@@ -96,7 +97,7 @@ all: $(TARGET) $(WAYFINDER_TARGET) $(ECHO_TARGET)
 $(OBJS): include/solver_api.hpp Makefile
 $(WAYFINDER_OBJS) $(ECHO_OBJS): Makefile
 
-# A normal make/update repairs the pinned native dependency before using it.
+# A normal make/update repairs the verified native dependency before using it.
 # Order-only keeps verified shared-library reuse from forcing ORCAS relinks.
 native-fixes:
 	$(PYTHON) native_fixes.py
